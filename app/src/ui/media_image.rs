@@ -1571,7 +1571,7 @@ mod tests {
                 {"id": "105", "filename": "notes.txt", "url": "https://example.test/notes.txt", "size": 40},
                 {"id": "106", "content_type": "image/png", "filename": "image.png", "url": "https://example.test/image.png", "proxy_url": "https://example.test/image.png", "width": 640, "height": 480}
             ],
-            "embeds": [{"type": "rich", "thumbnail": {"url": "https://example.test/thumb.png", "width": 80, "height": 80}}],
+            "embeds": [{"type": "rich", "thumbnail": {"url": "https://example.test/thumb.png", "proxy_url": "https://images-ext-1.discordapp.net/external/fixture/https/example.test/thumb.png", "width": 80, "height": 80}}],
             "message_reference": {"type": 1, "message_id": "107", "channel_id": "102"},
             "message_snapshots": [{"message": {
                 "content": "<:static:108>",
