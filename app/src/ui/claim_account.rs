@@ -826,7 +826,7 @@ impl Root {
                 self.open_claim_account_modal(true, cx);
                 if let Some(m) = self.claim_account_modal.as_mut() {
                     m.claimed = true;
-                    m.submitted_email = "lorean@example.com".into();
+                    m.submitted_email = "sefdi@example.com".into();
                 }
                 cx.notify();
                 "claim-account: success".into()

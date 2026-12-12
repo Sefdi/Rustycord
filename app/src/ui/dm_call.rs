@@ -726,7 +726,7 @@ impl Root {
                         "type": 3,
                         "name": null,
                         "recipients": [
-                            {"id": other.to_string(), "username": "loreanxavier", "discriminator": "0"},
+                            {"id": other.to_string(), "username": "sefdi", "discriminator": "0"},
                             {"id": "1570000000000000201", "username": "sample-one", "discriminator": "0"},
                             {"id": "1570000000000000202", "username": "sample-two", "discriminator": "0"},
                         ],

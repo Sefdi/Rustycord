@@ -641,7 +641,7 @@ mod layout_tests {
                                     .min_w(px(0.))
                                     .max_w_full()
                                     .h(px(20.))
-                                    .child(truncated("lorean xavier")),
+                                    .child(truncated("sefdi")),
                             )
                             .child(
                                 sub_text().child(

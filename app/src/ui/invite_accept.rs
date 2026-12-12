@@ -396,11 +396,11 @@ impl Root {
                 InviteTarget::Guild {
                     guild_id: self.guild,
                     guild_name: "rustycord fixture".to_owned(),
-                    inviter_name: Some("LoreanXavier".to_owned()),
+                    inviter_name: Some("Sefdi".to_owned()),
                     online: Some(12),
                     total: Some(48),
                     target_type: Some(TARGET_STREAM),
-                    target_user_name: Some("LoreanXavier".to_owned()),
+                    target_user_name: Some("Sefdi".to_owned()),
                     target_app_name: None,
                     is_nickname_changeable: true,
                     is_guest: false,
@@ -410,7 +410,7 @@ impl Root {
                 InviteTarget::Guild {
                     guild_id: self.guild,
                     guild_name: "rustycord fixture".to_owned(),
-                    inviter_name: Some("LoreanXavier".to_owned()),
+                    inviter_name: Some("Sefdi".to_owned()),
                     online: Some(12),
                     total: Some(48),
                     target_type: Some(TARGET_EMBEDDED_APPLICATION),
@@ -423,11 +423,11 @@ impl Root {
             } else if arg.contains("group") {
                 InviteTarget::GroupDm {
                     channel_name: None,
-                    inviter_name: "LoreanXavier".to_owned(),
+                    inviter_name: "Sefdi".to_owned(),
                 }
             } else if arg.contains("friend") {
                 InviteTarget::Friend {
-                    inviter_name: "LoreanXavier".to_owned(),
+                    inviter_name: "Sefdi".to_owned(),
                     is_register: false,
                 }
             } else if arg.contains("error") {
@@ -436,7 +436,7 @@ impl Root {
                 InviteTarget::Guild {
                     guild_id: self.guild,
                     guild_name: "rustycord fixture".to_owned(),
-                    inviter_name: Some("LoreanXavier".to_owned()),
+                    inviter_name: Some("Sefdi".to_owned()),
                     online: Some(18),
                     total: Some(64),
                     target_type: None,

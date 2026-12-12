@@ -794,7 +794,7 @@ impl Root {
     #[cfg(feature = "capture")]
     pub(crate) fn script_verify_email(&mut self, mode: &str, cx: &mut Context<Self>) -> String {
         let base = |change_mode, resent, resend_alert| VerifyEmailModal {
-            email: "lorean@example.com".into(),
+            email: "sefdi@example.com".into(),
             password: if change_mode {
                 "password123".into()
             } else {
@@ -832,7 +832,7 @@ impl Root {
                     false,
                     true,
                     Some(VerifyResendAlert::Sent {
-                        email: "lorean@example.com".into(),
+                        email: "sefdi@example.com".into(),
                     }),
                 ));
                 cx.notify();

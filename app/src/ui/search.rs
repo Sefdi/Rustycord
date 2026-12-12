@@ -1685,7 +1685,7 @@ mod tests {
             (super::tokens::Scope::Channel("general"), "general"),
             (super::tokens::Scope::Thread("my thread"), "my thread"),
             (super::tokens::Scope::Group("a, b"), "a, b"),
-            (super::tokens::Scope::Dm("lorean"), "lorean"),
+            (super::tokens::Scope::Dm("sefdi"), "sefdi"),
             (super::tokens::Scope::Thread("say \"hi\""), "say \"hi\""),
         ] {
             let query = format!("{}hello world", super::tokens::prefill(scope));

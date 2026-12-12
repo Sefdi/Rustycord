@@ -750,7 +750,7 @@ mod tests {
 
     #[test]
     fn black_theme_matches_the_captured_variables() {
-        // design/dom/dm/loreanxavier-darker-cozy.json: both colours black.
+        // design/dom/dm/sefdi-darker-cozy.json: both colours black.
         let (base, text) = custom_theme_colours(0, 0, true);
         assert_eq!(
             hex(base),

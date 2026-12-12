@@ -1957,9 +1957,9 @@ mod tests {
 
     #[test]
     fn bans_filter_like_em() {
-        let user = serde_json::json!({"id": "903573240566399026", "username": "loreanxavier", "global_name": "Lorean"});
+        let user = serde_json::json!({"id": "903573240566399026", "username": "sefdi", "global_name": "Sefdi"});
         assert!(ban_matches(&user, ""));
-        assert!(ban_matches(&user, "LOREAN"));
+        assert!(ban_matches(&user, "SEFDI"));
         assert!(ban_matches(&user, "903573240566399026"));
         assert!(!ban_matches(&user, "mor"));
         assert_eq!(

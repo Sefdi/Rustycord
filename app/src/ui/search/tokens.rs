@@ -471,7 +471,7 @@ mod tests {
     struct Known;
     impl Names for Known {
         fn user(&self, value: &str) -> bool {
-            matches!(value, "lorean" | "@me")
+            matches!(value, "sefdi" | "@me")
         }
         fn channel(&self, name: &str) -> bool {
             matches!(name, "general" | "my thread" | "a \"b\"")
@@ -493,8 +493,8 @@ mod tests {
         );
         // The answer holds its leading space.
         assert_eq!(
-            spans("from: lorean hello"),
-            vec![("from:", true), (" lorean", false)]
+            spans("from: sefdi hello"),
+            vec![("from:", true), (" sefdi", false)]
         );
     }
 
@@ -588,7 +588,7 @@ mod tests {
     fn ctrl_f_names_the_current_place_as_the_official_client_does() {
         assert_eq!(prefill(Scope::Channel("general")), "in:#general ");
         assert_eq!(prefill(Scope::Thread("my thread")), "in:\"my thread\" ");
-        assert_eq!(prefill(Scope::Dm("lorean")), "in:lorean ");
+        assert_eq!(prefill(Scope::Dm("sefdi")), "in:sefdi ");
         assert_eq!(prefill(Scope::Group("a, b")), "in:\"a, b\" ");
         assert_eq!(prefill(Scope::Channel("my forum")), "in:#\"my forum\" ");
     }

@@ -123,7 +123,7 @@ impl GiftReadyModal {
                 gift_count: 1,
                 selected_recipients: Vec::new(),
                 sent_to_id: None,
-                sent_to_name: Some("lorean xavier".to_owned()),
+                sent_to_name: Some("sefdi".to_owned()),
                 sending: false,
                 pending_dm_targets: Vec::new(),
                 search_editor: None,

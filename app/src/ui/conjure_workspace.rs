@@ -2385,7 +2385,7 @@ impl Root {
                         ConjureSurface::VoiceChannel,
                         ConjureSurface::Bot,
                     ],
-                    creator_name: Some("Lorean".to_owned()),
+                    creator_name: Some("Sefdi".to_owned()),
                     can_remix: true,
                 }));
                 cx.notify();

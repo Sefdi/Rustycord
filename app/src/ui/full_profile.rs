@@ -3596,7 +3596,7 @@ impl Root {
             .min_h(px(0.))
             .rounded_t(px(16.))
             .overflow_hidden()
-            // `profile_s3DB6Y` has no border, only its shadow (design/dom/profile/full-loreanxavier: the avatar at
+            // `profile_s3DB6Y` has no border, only its shadow (design/dom/profile/full-sefdi: the avatar at
             // 240,160 is the card's 208,80 plus 32 and 80).
             .bg(card_bg)
             .children(palette.card_backdrop(140.))

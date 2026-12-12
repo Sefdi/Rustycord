@@ -1442,7 +1442,7 @@ mod tests {
     fn filters_become_a_query_in_the_official_order() {
         let query = filter_query(&Selection {
             from: &["onugeccen".to_owned()],
-            mentions: &["lorean".to_owned()],
+            mentions: &["sefdi".to_owned()],
             channels: &["general".to_owned()],
             has: &["link", "image"],
             dates: &[
@@ -1454,7 +1454,7 @@ mod tests {
         });
         assert_eq!(
             query,
-            "from:onugeccen mentions:lorean in:general has:link has:image before:2026-11-09 \
+            "from:onugeccen mentions:sefdi in:general has:link has:image before:2026-11-09 \
              after:2026-01-02 authorType:bot pinned:true"
         );
         let nothing = Selection {

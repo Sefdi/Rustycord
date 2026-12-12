@@ -461,7 +461,7 @@ impl Root {
             recipient_username: match arg {
                 "self" => None,
                 "generic" => Some(String::new()),
-                _ => Some("loreanxavier".to_owned()),
+                _ => Some("sefdi".to_owned()),
             },
             recipient_id: None,
             application_id: Some("700136079562375258".to_owned()),

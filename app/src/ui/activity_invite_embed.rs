@@ -1060,7 +1060,7 @@ impl Root {
                         id: "sr-live".to_owned(),
                         variant: ActivityInviteVariant::StreamRequest {
                             app_name: "Elden Ring".to_owned(),
-                            requester: "lorean xavier".to_owned(),
+                            requester: "sefdi".to_owned(),
                             is_author: false,
                             use_start_copy: true,
                             disabled: None,
@@ -1070,7 +1070,7 @@ impl Root {
                         id: "sr-disabled".to_owned(),
                         variant: ActivityInviteVariant::StreamRequest {
                             app_name: "Elden Ring".to_owned(),
-                            requester: "lorean xavier".to_owned(),
+                            requester: "sefdi".to_owned(),
                             is_author: false,
                             use_start_copy: false,
                             disabled: Some(StreamRequestDisabled::NotInVoice),

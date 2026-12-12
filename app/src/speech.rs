@@ -308,10 +308,10 @@ mod tests {
 
     #[test]
     fn reads_like_the_official_client() {
-        let resolve = |id: &str| (id == "5").then(|| "lorean".to_owned());
+        let resolve = |id: &str| (id == "5").then(|| "sefdi".to_owned());
         assert_eq!(
             utterance("onugeccen", "hi ||secret|| <@5> <:pog:12>", None, resolve),
-            "onugeccen said hi Spoiler lorean Emoji pog"
+            "onugeccen said hi Spoiler sefdi Emoji pog"
         );
         assert_eq!(
             utterance("a", "yes", Some("b"), |_| None),

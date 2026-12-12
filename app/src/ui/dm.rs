@@ -1,5 +1,5 @@
 //! Direct messages: the welcome at the start of the history (`container_w6h4R2`) and system messages
-//! (`container_bLMKT5`). Measured in `design/dom/dm/loreanxavier-darker-cozy.json`.
+//! (`container_bLMKT5`). Measured in `design/dom/dm/sefdi-darker-cozy.json`.
 
 use super::{Root, avatar_source, color, header_time, icon};
 use crate::parity::Parity;

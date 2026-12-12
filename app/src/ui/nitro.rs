@@ -93,6 +93,18 @@ fn merge_gift_codes(held: Option<&Value>, sku: &str, plan: &str, answer: &Value)
     Value::Array(rows)
 }
 
+fn user_offer_ack_body(offer: &Value) -> Value {
+    let discount = if offer["user_discount_offer"].is_object() {
+        &offer["user_discount_offer"]
+    } else {
+        &offer["user_discount"]
+    };
+    serde_json::json!({
+        "user_trial_offer_id": offer["user_trial_offer"]["id"],
+        "user_discount_offer_id": discount["id"],
+    })
+}
+
 fn user_offer_discount(offer: &Value) -> Option<&Value> {
     offer
         .get("user_discount_offer")
@@ -1073,11 +1085,12 @@ impl Root {
         self.nitro.hovered_perk = None;
         // Module 105390 / 432458: acknowledge an unacked Nitro trial/discount offer when opening Nitro.
         if self.unacknowledged_nitro_offer_count() > 0 && !crate::storage::is_capture_run() {
+            let body = self.fetched.get("user-offer").map(user_offer_ack_body);
             let _ = self.requests.send(Request::Rest {
                 key: Some("user-offer".to_owned()),
                 method: reqwest::Method::POST,
                 route: "/users/@me/billing/user-offer/ack".to_owned(),
-                body: Some(serde_json::json!({})),
+                body,
             });
         }
         self.request_nitro();
@@ -2668,7 +2681,7 @@ impl Root {
                     "nitro:affinity".to_owned(),
                     serde_json::json!([
                         { "id": "101", "username": "wren", "global_name": "Wren" },
-                        { "id": "102", "username": "loreanxavier", "global_name": "lorean xavier" },
+                        { "id": "102", "username": "sefdi", "global_name": "sefdi" },
                         { "id": "103", "username": "plu", "global_name": "plü" }
                     ]),
                 );

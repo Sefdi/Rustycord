@@ -1898,7 +1898,7 @@ impl crate::ui::Root {
                 m.card_number = "4242 4242 4242 4242".to_owned();
                 m.exp_date = "08/29".to_owned();
                 m.cvc = "424".to_owned();
-                m.cardholder_name = "Lorean Xavier".to_owned();
+                m.cardholder_name = "Sefdi".to_owned();
                 self.add_payment_method_modal = Some(Box::new(m));
                 cx.notify();
                 "add-payment: card".to_owned()

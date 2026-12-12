@@ -1256,8 +1256,8 @@ mod tests {
             "Switch to Go Live"
         );
         assert_eq!(
-            pip_switch_label(PipSwitchTarget::Stream("Lorean")),
-            "Switch to Lorean's Stream"
+            pip_switch_label(PipSwitchTarget::Stream("Sefdi")),
+            "Switch to Sefdi's Stream"
         );
     }
 

@@ -610,7 +610,7 @@ impl Root {
             channel_id: None,
             sku_name: "Starlight Vanguard Bundle".to_owned(),
             app_name: "Marvel Rivals".to_owned(),
-            sender_name: "lorean xavier".to_owned(),
+            sender_name: "sefdi".to_owned(),
             custom_message: None,
             has_already_linked: linked,
             can_start_auth: true,

@@ -823,8 +823,8 @@ mod tests {
 
     #[test]
     fn fuzzy_needs_the_characters_in_order() {
-        assert!(fuzzy("lrn", "lorean"));
-        assert!(!fuzzy("nrl", "lorean"));
+        assert!(fuzzy("sfd", "sefdi"));
+        assert!(!fuzzy("dfs", "sefdi"));
         assert!(fuzzy("", "x"));
         assert!(!fuzzy("abcd", "abc"));
         assert!(!fuzzy("abc", "abd"), "equal lengths must be equal");
@@ -843,13 +843,13 @@ mod tests {
     #[test]
     fn members_rank_prefix_matches_before_loose_ones_and_keep_their_order() {
         let people = [
-            user(1, "zed", Some("Lorean")),
+            user(1, "zed", Some("Sefdi")),
             user(2, "xyz", None),
-            user(3, "lorean", None),
-            user(4, "alore_n", None),
+            user(3, "sefdi", None),
+            user(4, "ase_fdi", None),
         ];
         let refs: Vec<(&User, Option<&str>)> = people.iter().map(|user| (user, None)).collect();
-        let ranked = rank_members("lor", &refs, 10);
+        let ranked = rank_members("sef", &refs, 10);
         let order: Vec<usize> = ranked.iter().map(|r| r.index).collect();
         assert_eq!(
             order,
@@ -858,7 +858,7 @@ mod tests {
         );
         assert_eq!(ranked[0].score, 10_000);
         assert_eq!(ranked[2].score, 1_000);
-        assert_eq!(rank_members("lor", &refs, 1).len(), 1);
+        assert_eq!(rank_members("sef", &refs, 1).len(), 1);
     }
 
     #[test]

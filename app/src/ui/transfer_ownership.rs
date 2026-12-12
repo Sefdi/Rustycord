@@ -872,8 +872,8 @@ impl Root {
             .unwrap_or(1);
         let target = User {
             id: 999_001,
-            username: "lorean_mod".into(),
-            global_name: Some("Lorean Mod".into()),
+            username: "sefdi_mod".into(),
+            global_name: Some("Sefdi Mod".into()),
             ..Default::default()
         };
         self.open_transfer_ownership_modal(guild_id, target, Some("Head Mod".into()), cx);

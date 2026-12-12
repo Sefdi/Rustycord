@@ -453,9 +453,9 @@ mod tests {
         let a = active_at(q, q.find("re has").unwrap() + 2).unwrap();
         assert_eq!((a.key, a.needle), ("from", "löre"));
         let mut next = q.to_owned();
-        next.replace_range(a.range, "from:lorean");
-        assert_eq!(next, "önce from:lorean has:image sonra");
-        assert!(active_at("from:lorean ", 12).is_none());
+        next.replace_range(a.range, "from:sefdi");
+        assert_eq!(next, "önce from:sefdi has:image sonra");
+        assert!(active_at("from:sefdi ", 11).is_none());
         assert!(active_at("https://test", 12).is_none());
     }
 }

@@ -677,7 +677,7 @@ mod tests {
 
     #[test]
     fn profile_and_untrusted_external_domains_are_not_pretrusted() {
-        assert!(!is_trusted_domain("https://patreon.com/loreanxavier"));
+        assert!(!is_trusted_domain("https://patreon.com/sefdi"));
         assert!(!is_trusted_domain("https://www.twitch.tv/mikkylautner"));
         assert!(!is_trusted_domain("https://kick.com/mikkylautner"));
         assert!(is_trusted_domain("https://discord.com/developers"));

@@ -2340,7 +2340,7 @@ impl Root {
             },
             "description": "Pre-built channels and roles for competitive squads and nightly customs.",
             "usage_count": 482,
-            "creator": { "username": "Lorean" },
+            "creator": { "username": "Sefdi" },
             "serialized_source_guild": {
                 "channels": [
                     {"id": 1, "parent_id": null, "name": "Information", "type": 4},
@@ -2638,7 +2638,7 @@ mod tests {
             "code": "abc123",
             "name": "Study Hub",
             "usage_count": 5,
-            "creator": {"username": "Lorean"},
+            "creator": {"username": "Sefdi"},
             "serialized_source_guild": {
                 "channels": [
                     {"id": 2, "parent_id": 1, "name": "general", "type": 0},

@@ -1933,7 +1933,7 @@ impl Root {
         );
         self.fetched.insert(
             "connections".to_owned(),
-            json!([{ "type": "twitch", "name": "lorean" }]),
+            json!([{ "type": "twitch", "name": "sefdi" }]),
         );
         self.onboarding_prompts_fetched(&key);
         // Straight to the connections step: the cover would move on (or complete onboarding) by itself.

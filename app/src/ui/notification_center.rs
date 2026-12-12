@@ -421,7 +421,7 @@ impl Root {
             vec![
                 NotificationRow {
                     id: "n1".to_owned(),
-                    author: "lorean xavier".to_owned(),
+                    author: "sefdi".to_owned(),
                     channel_name: Some("general".to_owned()),
                     guild_name: "rustycord fixture".to_owned(),
                     timestamp: "Today at 12:10 PM".to_owned(),

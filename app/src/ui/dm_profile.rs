@@ -1,6 +1,6 @@
 //! The profile beside a DM (module 289287, `oD` → `oM` → `oE`). The account's assignment to
 //! `2026-06-user-profile-sidebar-redesign` picks the layout, as `rD` does: the redesign is a 304px card
-//! (`user-profile-sidebar-redesign`, measured in `design/dom/dm/loreanxavier-darker-cozy.json`), the classic panel a
+//! (`user-profile-sidebar-redesign`, measured in `design/dom/dm/sefdi-darker-cozy.json`), the classic panel a
 //! 340px column (`user-profile-sidebar`, from the stylesheet only: no capture of it exists).
 //!
 //! Colours come from `profile_theme`: the sidebar wears the viewer's theme (`themeOverride`), its colours from

@@ -612,8 +612,8 @@ impl Root {
             friends: vec![
                 ReferralFriend {
                     id: "u1".to_owned(),
-                    username: "lorean xavier".to_owned(),
-                    tag: "@loreanxavier".to_owned(),
+                    username: "sefdi".to_owned(),
+                    tag: "@sefdi".to_owned(),
                     failed: false,
                 },
                 ReferralFriend {
