@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Rustycord
+GenericName=Discord Client
+Comment=Text and voice chat for gamers.
+Exec=rustycord --url -- %u
+Icon=rustycord
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=discord;chat;voice;
+MimeType=x-scheme-handler/discord;
+StartupWMClass=rustycord
+StartupNotify=true
