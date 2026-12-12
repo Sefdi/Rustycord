@@ -7,7 +7,7 @@
 pub const REPOSITORY: &str = "https://github.com/Sefdi/Rustycord";
 pub const PRODUCT: &str = "Rustycord";
 pub const COPYRIGHT: &str =
-    "Copyright (C) Sefdi and gravecord contributors. Licensed under GPL-3.0-or-later.";
+    "Copyright (C) Sefdi (Rustycord), gravecord";
 
 /// What differs between the two binaries.
 pub struct Binary<'a> {
