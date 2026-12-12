@@ -348,7 +348,7 @@ impl Root {
             .guilds
             .first()
             .map(|g| g.name.clone())
-            .unwrap_or_else(|| "gravecord fixture".to_owned());
+            .unwrap_or_else(|| "rustycord fixture".to_owned());
         let mut rows = vec![
             GuildFriendRow {
                 user_id: 201,

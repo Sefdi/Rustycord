@@ -355,7 +355,7 @@ impl Root {
         let (Some(destination), false) = (open.destination, open.busy) else {
             return;
         };
-        // Under `GRAVECORD_INERT=1` the request is refused and logged as `inert: refused Rest ...`.
+        // Under `RUSTYCORD_INERT=1` the request is refused and logged as `inert: refused Rest ...`.
         {
             open.busy = true;
             open.error = None;
@@ -1115,7 +1115,7 @@ impl Root {
 
     /// `crosspostMessage`: `POST /channels/<c>/messages/<m>/crosspost`.
     fn publish_message(&mut self, channel: Id, message: Id) {
-        // Under `GRAVECORD_INERT=1` the request is refused and logged as `inert: refused Rest ...`.
+        // Under `RUSTYCORD_INERT=1` the request is refused and logged as `inert: refused Rest ...`.
         let _ = self.requests.send(Request::Rest {
             key: Some(CROSSPOST_KEY.to_owned()),
             method: reqwest::Method::POST,

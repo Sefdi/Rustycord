@@ -4,11 +4,11 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-# The Windows installer: one native Win32 window, no runtime beyond the system's. The payload (gravecord.exe and
+# The Windows installer: one native Win32 window, no runtime beyond the system's. The payload (rustycord.exe and
 # app/assets) is appended to the end of the built exe by `cargo xtask package`, so the stub never needs a rebuild.
 
 [[bin]]
-name = "gravecord-setup"
+name = "rustycord-setup"
 path = "src/main.rs"
 
 [dependencies]
@@ -25,6 +25,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_Xps",

@@ -37,7 +37,7 @@ fn parse_clear_after(value: &Value) -> Option<u64> {
     raw.parse::<u64>().ok().filter(|ms| *ms > 0)
 }
 
-/// Parses either Gravecord's array format or Equicord's keyed map backup format.
+/// Parses either Rustycord's array format or Equicord's keyed map backup format.
 pub(crate) fn parse_presets_value(value: &Value) -> Vec<StatusPreset> {
     let mut out = Vec::new();
     match value {

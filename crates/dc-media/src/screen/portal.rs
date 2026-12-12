@@ -125,7 +125,7 @@ impl Portal {
         let portal = proxy(connection, &owner, DESKTOP, SCREENCAST).await?;
         let sender = connection.unique_name().ok_or(UNAVAILABLE)?.as_str()[1..].replace('.', "_");
         static TOKENS: AtomicU64 = AtomicU64::new(0);
-        let token = format!("gravecord{}", TOKENS.fetch_add(1, Ordering::Relaxed));
+        let token = format!("rustycord{}", TOKENS.fetch_add(1, Ordering::Relaxed));
         let session = OwnedObjectPath::try_from(format!(
             "/org/freedesktop/portal/desktop/session/{sender}/{token}"
         ))

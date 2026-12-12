@@ -56,7 +56,7 @@ function lines(items, format, limit = LIMIT) {
 function section(title, total, body, action) {
   const head = `## ${title}${total === null ? '' : ` (${total})`}\n\n`;
   if (total === 0) return `${head}No change.\n\n`;
-  return `${head}${body}${action ? `\n**gravecord:** ${action}\n` : ''}\n`;
+  return `${head}${body}${action ? `\n**Rustycord:** ${action}\n` : ''}\n`;
 }
 
 export function renderReport(d, meta) {

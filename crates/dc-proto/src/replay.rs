@@ -3,10 +3,10 @@
 //! Two switches, both set only by a capture build (`app/src/main.rs`); a normal build never sets either, and then
 //! everything here is a no-op:
 //!
-//! - **Playback** (`GRAVECORD_REPLAY=<url of the local server>`): [`rewrite`] turns every Discord URL the app asks for
+//! - **Playback** (`RUSTYCORD_REPLAY=<url of the local server>`): [`rewrite`] turns every Discord URL the app asks for
 //!   (`https://discord.com/api/...`, the CDN, `wss://gateway.discord.gg/...`) into one on the local server
 //!   (`http://127.0.0.1:<port>/<host>/<path>`), which answers from a recording (`xtask/src/replay.rs`).
-//! - **Recording** (`GRAVECORD_RECORD=<folder>`): what the real gateway and REST answered is written to the folder as it
+//! - **Recording** (`RUSTYCORD_RECORD=<folder>`): what the real gateway and REST answered is written to the folder as it
 //!   arrives, one record at a time and flushed, so a run killed at its end keeps everything. Request headers are never
 //!   kept; every value under a key that names a token, a session id or a secret is replaced ([`sanitize`]), and so are
 //!   such query parameters of the URLs ([`normalize_url`]).
@@ -42,7 +42,7 @@ pub fn endpoint() -> Option<&'static str> {
 
 static PUBLIC_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Capture only (`GRAVECORD_REPLAY_PUBLIC_LIVE=1`): during playback, addresses on hosts that are not Discord's (a GIF
+/// Capture only (`RUSTYCORD_REPLAY_PUBLIC_LIVE=1`): during playback, addresses on hosts that are not Discord's (a GIF
 /// provider's API and media) go to the real host instead of the local server, so a run measures them as they are.
 pub fn set_public_live(live: bool) {
     PUBLIC_LIVE.store(live, std::sync::atomic::Ordering::Relaxed);

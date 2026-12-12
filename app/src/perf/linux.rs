@@ -1,5 +1,5 @@
 //! The same counters read from `/proc` on Linux. Times in `/proc/<pid>/stat` are in clock ticks of `USER_HZ`, which the
-//! kernel fixes at 100 for user space on every architecture gravecord builds for.
+//! kernel fixes at 100 for user space on every architecture rustycord builds for.
 
 use std::collections::HashMap;
 

@@ -404,9 +404,9 @@ fn wait_quiet() -> bool {
 }
 
 /// How long to wait before the next signed-in launch: what is left of the gap since the last one.
-/// How long to wait before the next signed-in launch (`GRAVECORD_PERF_GAP_SECS`, default 60); `plugins_off.rs` too.
+/// How long to wait before the next signed-in launch (`RUSTYCORD_PERF_GAP_SECS`, default 60); `plugins_off.rs` too.
 pub(crate) fn launch_gap(last: Option<Instant>) -> Option<Duration> {
-    let gap = std::env::var("GRAVECORD_PERF_GAP_SECS")
+    let gap = std::env::var("RUSTYCORD_PERF_GAP_SECS")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(60);
@@ -421,7 +421,7 @@ fn build(repo: &Path, release: bool) -> Result<PathBuf> {
     command.args([
         "build",
         "-p",
-        "gravecord",
+        "rustycord",
         "--features",
         "capture",
         "--quiet",
@@ -434,7 +434,7 @@ fn build(repo: &Path, release: bool) -> Result<PathBuf> {
     }
     let status = command.current_dir(repo).status()?;
     if !status.success() {
-        bail!("gravecord did not build");
+        bail!("rustycord did not build");
     }
     Ok(exe_of(repo, release))
 }
@@ -444,7 +444,7 @@ fn exe_of(repo: &Path, release: bool) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR")
         .map_or_else(|| repo.join("target"), PathBuf::from)
         .join(if release { "release" } else { "debug" })
-        .join("gravecord.exe")
+        .join("rustycord.exe")
 }
 
 fn kill(pid: u32) {
@@ -751,11 +751,11 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
         fs::create_dir_all(folder)?;
         // SAFETY: no other thread of this process exists yet, or reads the environment.
         unsafe {
-            std::env::set_var("GRAVECORD_RECORD", folder);
+            std::env::set_var("RUSTYCORD_RECORD", folder);
             // The server times of the recording must not carry the connecting screen's own work, unless the run says
-            // otherwise (`GRAVECORD_NO_CONNECTING=0`: a live check of the start as it ships).
-            if std::env::var_os("GRAVECORD_NO_CONNECTING").is_none() {
-                std::env::set_var("GRAVECORD_NO_CONNECTING", "1");
+            // otherwise (`RUSTYCORD_NO_CONNECTING=0`: a live check of the start as it ships).
+            if std::env::var_os("RUSTYCORD_NO_CONNECTING").is_none() {
+                std::env::set_var("RUSTYCORD_NO_CONNECTING", "1");
             }
         }
     }
@@ -789,15 +789,15 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
                 )?;
                 // SAFETY: the replay servers' threads never read the environment.
                 unsafe {
-                    std::env::set_var("GRAVECORD_REPLAY", &server.url);
+                    std::env::set_var("RUSTYCORD_REPLAY", &server.url);
                     std::env::set_var(
-                        "GRAVECORD_REPLAY_ACCOUNT",
+                        "RUSTYCORD_REPLAY_ACCOUNT",
                         server.account.as_deref().unwrap_or("0"),
                     );
                 }
             } else {
                 // Every run signs the fixture account in, and Discord flags an account after bursts of logins, so
-                // launches are spaced (`GRAVECORD_PERF_GAP_SECS`, default 60).
+                // launches are spaced (`RUSTYCORD_PERF_GAP_SECS`, default 60).
                 if let Some(gap) = launch_gap(last_launch) {
                     sleep(gap);
                 }

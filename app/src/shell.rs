@@ -74,7 +74,7 @@ impl Shell {
             _bounds: crate::window_state::watch(window, cx),
         };
         // Closing the window hides it to the tray while a tray shows the icon and "Minimize Discord to System Tray" is
-        // on: from the desktop's close button and from gravecord's own. Wayland lets no app unmap its window, so it is
+        // on: from the desktop's close button and from rustycord's own. Wayland lets no app unmap its window, so it is
         // minimized; the icon brings it back.
         #[cfg(target_os = "linux")]
         {
@@ -223,13 +223,13 @@ impl Shell {
             .unwrap_or_default();
         // With nothing kept from the last run there is nothing true to draw before READY: the connecting screen
         // covers the window as the official's does (module 596339 `NU`), its spinner read or fetched off the UI thread.
-        // Capture builds: `GRAVECORD_NO_CONNECTING=1` starts as the build before the connecting screen did (a recording
-        // run keeps the screen's work out of the server times it records), `GRAVECORD_NO_SPINNER=1` shows the screen
+        // Capture builds: `RUSTYCORD_NO_CONNECTING=1` starts as the build before the connecting screen did (a recording
+        // run keeps the screen's work out of the server times it records), `RUSTYCORD_NO_SPINNER=1` shows the screen
         // without fetching and decoding its clip.
         let switch =
             |name: &str| cfg!(feature = "capture") && std::env::var(name).as_deref() == Ok("1");
-        let connecting = cached.is_none() && !switch("GRAVECORD_NO_CONNECTING");
-        if connecting && !switch("GRAVECORD_NO_SPINNER") {
+        let connecting = cached.is_none() && !switch("RUSTYCORD_NO_CONNECTING");
+        if connecting && !switch("RUSTYCORD_NO_SPINNER") {
             let spinner_tx = hook_tx.clone();
             self.handle.spawn(async move {
                 let Ok(client) = dc_http::Client::new(Token::new(""), Identity::new()) else {
@@ -302,6 +302,7 @@ impl Shell {
     /// Ends the session and shows the login screen. `server`: the user asked to log out, so the token is retired at
     /// Discord too; a token Discord already refused is only dropped here.
     fn end_session(&mut self, server: bool, window: &mut Window, cx: &mut Context<Self>) {
+        Root::clear_message_log_session();
         if let Some(session) = self.session.take() {
             session.abort();
         }
@@ -427,6 +428,7 @@ impl Shell {
         if crate::inert::skip("add account") {
             return;
         }
+        Root::clear_message_log_session();
         if let Some(session) = self.session.take() {
             session.abort();
         }
@@ -478,6 +480,7 @@ impl Shell {
             }
             return;
         };
+        Root::clear_message_log_session();
         if let Some(session) = self.session.take() {
             session.abort();
         }

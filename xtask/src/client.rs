@@ -156,15 +156,20 @@ fn prepare(repo: &Path) -> Result<()> {
 
 fn is_running(paths: &Layout) -> Result<bool> {
     let exe = paths.app.join("Discord.exe");
-    let filter = exe.display().to_string().replace('\\', "\\\\");
     let output = Command::new("powershell")
+        .env("RUSTYCORD_TEST_DISCORD_EXE", &exe)
         .args([
             "-NoProfile",
+            "-NonInteractive",
             "-Command",
-            &format!("(Get-CimInstance Win32_Process -Filter \"ExecutablePath='{filter}'\" | Measure-Object).Count"),
+            "(Get-CimInstance Win32_Process -Filter \"Name='Discord.exe'\" -ErrorAction Stop | Where-Object { $_.ExecutablePath -eq $env:RUSTYCORD_TEST_DISCORD_EXE } | Measure-Object).Count",
         ])
         .output()?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim() != "0")
+    if !output.status.success() {
+        bail!("could not inspect the test Discord processes");
+    }
+    let count: usize = std::str::from_utf8(&output.stdout)?.trim().parse()?;
+    Ok(count != 0)
 }
 
 fn launch(repo: &Path) -> Result<()> {

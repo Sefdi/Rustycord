@@ -103,11 +103,11 @@ pub(super) enum Page {
     /// Not in the pinned client for an account that is not a developer: the Experiments plugin's page
     /// (`plugin_hooks/experiments.rs`).
     Experiments,
-    /// The Gravecord group (`mods.rs`): built-in plugins, not in the pinned client.
+    /// The Rustycord group (`mods.rs`): built-in plugins, not in the pinned client.
     Mods,
     Plugins,
     Backup,
-    /// The Gravecord group (`tester.rs`): the updater and bug reports, not in the pinned client.
+    /// The Rustycord group (`tester.rs`): the updater and bug reports, not in the pinned client.
     Updates,
     ReportBug,
 }
@@ -228,14 +228,14 @@ const SECTIONS: &[(Option<&str>, &[Entry])] = &[
     ),
 ];
 
-/// The Gravecord group: built-in plugins (`mods.rs`, `crate::plugins`), the updater and bug reports (`tester.rs`),
+/// The Rustycord group: built-in plugins (`mods.rs`, `crate::plugins`), the updater and bug reports (`tester.rs`),
 /// which the pinned client does not have. It goes after
 /// the official groups and before Developer and Log Out, so the official entries keep their places; its labels are
 /// not official messages, so it stays out of `SECTIONS`.
-const GRAVECORD_SECTION: (Option<&str>, &[Entry]) = (
-    Some("Gravecord"),
+const RUSTYCORD_SECTION: (Option<&str>, &[Entry]) = (
+    Some("Rustycord"),
     &[
-        entry(Page::Mods, "Gravecord", "mods"),
+        entry(Page::Mods, "Rustycord", "mods"),
         entry(Page::Plugins, "Plugins", "plugins"),
         entry(Page::Backup, "Backup & Restore", "backup"),
         entry(Page::Updates, "Updates", "updates"),
@@ -250,13 +250,13 @@ const STAFF_SECTION: (Option<&str>, &[Entry]) = (
     &[entry(Page::Experiments, "Experiments", "experiments")],
 );
 
-/// The sidebar's groups: the official ones with the Gravecord group before the last.
+/// The sidebar's groups: the official ones with the Rustycord group before the last.
 fn sections() -> impl Iterator<Item = &'static (Option<&'static str>, &'static [Entry])> {
     let (head, tail) = SECTIONS.split_at(SECTIONS.len() - 1);
     head.iter()
         // Not in the pinned client: Experiments (`plugin_hooks/experiments.rs`).
         .chain(super::plugin_hooks::experiments_on().then_some(&STAFF_SECTION))
-        .chain(std::iter::once(&GRAVECORD_SECTION))
+        .chain(std::iter::once(&RUSTYCORD_SECTION))
         .chain(tail)
 }
 
@@ -1907,7 +1907,7 @@ impl Root {
                 "--text-muted",
             ))
             .child(footnote(
-                // The official line is the host's version; gravecord's is its own, with the commit it was built from.
+                // The official line is the host's version; rustycord's is its own, with the commit it was built from.
                 super::copy_combo::host_version(),
                 "--text-muted",
             ));

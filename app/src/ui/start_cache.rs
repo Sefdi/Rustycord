@@ -9,8 +9,8 @@
 //! bounded; one that is unreadable, from another version, or too large is ignored, and the app starts as it does
 //! without a cache.
 //!
-//! A harness or inert run neither reads nor writes them unless it sets `GRAVECORD_CACHE=1`, so every capture starts
-//! the same; normal desktop runs use the cache by default unless `GRAVECORD_CACHE=0`.
+//! A harness or inert run neither reads nor writes them unless it sets `RUSTYCORD_CACHE=1`, so every capture starts
+//! the same; normal desktop runs use the cache by default unless `RUSTYCORD_CACHE=0`.
 
 use super::Root;
 use gpui::Context;
@@ -19,6 +19,26 @@ use std::collections::VecDeque;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static CACHE_WRITE: Mutex<()> = Mutex::new(());
+
+fn cache_generation() -> u64 {
+    CACHE_GENERATION.load(Ordering::Acquire)
+}
+
+fn with_cache_generation(generation: u64, write: impl FnOnce()) {
+    let _write = CACHE_WRITE.lock().unwrap_or_else(|error| error.into_inner());
+    if cache_generation() == generation {
+        write();
+    }
+}
+
+fn spawn_cache_write(write: impl FnOnce() + Send + 'static) {
+    let generation = cache_generation();
+    std::thread::spawn(move || with_cache_generation(generation, write));
+}
 
 /// Bumped when the stores read other fields of READY, or the files change shape.
 const VERSION: u64 = 2;
@@ -163,7 +183,7 @@ fn write_start_pictures(
     let Some(dir) = file(START_PICTURES_DIR) else {
         return;
     };
-    std::thread::spawn(move || {
+    spawn_cache_write(move || {
         if std::fs::create_dir_all(&dir).is_err() {
             return;
         }
@@ -205,9 +225,9 @@ impl Cached {
 }
 
 /// Whether this run uses the cache: enabled by default on normal desktop launches unless
-/// `GRAVECORD_CACHE=0`, and disabled in tests, capture runs, or inert runs unless `GRAVECORD_CACHE=1`.
+/// `RUSTYCORD_CACHE=0`, and disabled in tests, capture runs, or inert runs unless `RUSTYCORD_CACHE=1`.
 pub(crate) fn enabled() -> bool {
-    match std::env::var("GRAVECORD_CACHE").as_deref() {
+    match std::env::var("RUSTYCORD_CACHE").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
         _ => !(cfg!(test) || crate::storage::is_capture_run() || crate::inert::on()),
@@ -506,7 +526,7 @@ enum ReadyJob {
 struct ReadyInner {
     /// Zstd-compressed `{"version": VERSION, "ready": <trimmed>}` bytes (~100 KiB instead of a multi-MiB JSON DOM).
     compressed: Option<Vec<u8>>,
-    pending: VecDeque<ReadyJob>,
+    pending: VecDeque<(u64, ReadyJob)>,
     worker_running: bool,
 }
 
@@ -582,11 +602,12 @@ impl ReadyStore {
     }
 
     fn enqueue(&self, job: ReadyJob) {
+        let generation = cache_generation();
         let spawn = {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
-            inner.pending.push_back(job);
+            inner.pending.push_back((generation, job));
             if inner.worker_running {
                 false
             } else {
@@ -686,7 +707,7 @@ fn process_ready_job(compressed: &mut Option<Vec<u8>>, job: ReadyJob) {
 
 fn drain_ready_jobs(shared: &Arc<Mutex<ReadyInner>>) {
     loop {
-        let (job, mut compressed) = {
+        let ((generation, job), mut compressed) = {
             let Ok(mut inner) = shared.lock() else {
                 return;
             };
@@ -697,7 +718,7 @@ fn drain_ready_jobs(shared: &Arc<Mutex<ReadyInner>>) {
             // Take the compressed bytes while processing without holding the mutex, then put them back.
             (job, inner.compressed.take())
         };
-        process_ready_job(&mut compressed, job);
+        with_cache_generation(generation, || process_ready_job(&mut compressed, job));
         if let Ok(mut inner) = shared.lock() {
             inner.compressed = compressed;
         }
@@ -734,7 +755,7 @@ pub(crate) fn save_wishlists(mut data: CachedWishlists) {
             data.wishlists.remove(&key);
         }
     }
-    std::thread::spawn(move || {
+    spawn_cache_write(move || {
         if let Some(path) = file(WISHLISTS_FILE) {
             save_wishlists_to(&path, &data);
         }
@@ -765,7 +786,7 @@ pub(crate) fn save_messages(
     let members: Vec<Value> = members.into_iter().take(MAX_MESSAGES).collect();
     let value = json!({"version": VERSION, "account": account.to_string(), "channel": channel.to_string(), "page": kept, "pictures": pictures, "members": members});
     if serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= MAX_MESSAGES_BYTES) {
-        std::thread::spawn(move || write_atomic(MESSAGES_FILE, &value));
+        spawn_cache_write(move || write_atomic(MESSAGES_FILE, &value));
     }
 }
 
@@ -788,7 +809,7 @@ pub(crate) fn save_member_list(
         .collect();
     let value = json!({"version": VERSION, "account": account.to_string(), "guild": guild.to_string(), "update": update, "pictures": pictures});
     if serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= MAX_MEMBER_LIST_BYTES) {
-        std::thread::spawn(move || write_atomic(MEMBERS_FILE, &value));
+        spawn_cache_write(move || write_atomic(MEMBERS_FILE, &value));
     }
 }
 
@@ -1013,6 +1034,8 @@ pub(crate) fn saved_channel() -> Option<u64> {
 
 /// Logging out removes what the account left, so the next login never starts from it.
 pub(crate) fn forget() {
+    let _write = CACHE_WRITE.lock().unwrap_or_else(|error| error.into_inner());
+    CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
     for name in [
         READY_FILE,
         LEGACY_READY_FILE,
@@ -1021,7 +1044,8 @@ pub(crate) fn forget() {
         MEMBERS_FILE,
     ] {
         if let Some(path) = file(name) {
-            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("tmp"));
         }
     }
     if let Some(dir) = file(START_PICTURES_DIR) {
@@ -1146,7 +1170,7 @@ impl Root {
             .iter()
             .filter(|(key, _)| kept_for_the_start(key))
             .count();
-        tracing::debug!(target: "gravecord::start", pictures = pictures.len(), kept, "start pictures read");
+        tracing::debug!(target: "rustycord::start", pictures = pictures.len(), kept, "start pictures read");
         for (key, bytes) in pictures {
             if !self.images.contains_key(&key) {
                 let format = super::image_format(&key, &bytes);
@@ -1618,7 +1642,7 @@ mod tests {
     #[test]
     fn zstd_ready_roundtrips_and_honors_decompression_cap() {
         let dir =
-            std::env::temp_dir().join(format!("gravecord-start-cache-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rustycord-start-cache-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(READY_FILE);
         save_ready_to(&path, &ready(), Some("10"));
@@ -1770,7 +1794,7 @@ mod tests {
 
     #[test]
     fn no_run_uses_the_cache_unless_it_asks() {
-        if std::env::var("GRAVECORD_CACHE").is_err() {
+        if std::env::var("RUSTYCORD_CACHE").is_err() {
             assert!(!enabled());
         }
     }
@@ -1806,7 +1830,7 @@ mod tests {
         assert_eq!(fresh.users[&2].avatar.as_deref(), Some("av2"));
 
         let dir = std::env::temp_dir().join(format!(
-            "gravecord-wishlist-cache-test-{}",
+            "rustycord-wishlist-cache-test-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -1838,7 +1862,7 @@ mod tests {
     #[test]
     fn compressed_ready_jobs_roundtrip_dm_and_settings_patches() {
         let dir =
-            std::env::temp_dir().join(format!("gravecord-ready-store-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rustycord-ready-store-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(READY_FILE);
         let trimmed = trim_ready(&ready(), Some("10")).unwrap();

@@ -348,7 +348,7 @@ impl Root {
         }
         let (updates, id) = (self.updates.clone(), sound.id.clone());
         let spawned = std::thread::Builder::new()
-            .name("gravecord-soundmoji".into())
+            .name("rustycord-soundmoji".into())
             .spawn(move || {
                 let cached = decoded()
                     .lock()
@@ -808,7 +808,7 @@ impl Root {
             source_guild_name: if arg == "default" {
                 None
             } else {
-                Some("gravecord fixture".to_owned())
+                Some("rustycord fixture".to_owned())
             },
             volume_pct: 75,
             show_volume: true,

@@ -107,7 +107,7 @@ pub(super) fn proof_log(line: &str) {
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(std::env::temp_dir().join("gravecord-guild-events-proof.log"))
+        .open(std::env::temp_dir().join("rustycord-guild-events-proof.log"))
     {
         let _ = writeln!(file, "{line}");
     }

@@ -86,7 +86,7 @@ impl Root {
         }
         let is_question = content.trim_end().ends_with('?');
         let _ = std::thread::Builder::new()
-            .name("gravecord-animalese".into())
+            .name("rustycord-animalese".into())
             .spawn(move || {
                 let mut clips: HashMap<String, Vec<f32>> = HashMap::new();
                 let mut clip_rate = 48_000u32;

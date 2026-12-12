@@ -139,15 +139,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let entries = vec![
             Entry {
-                name: "gravecord/README.txt".into(),
+                name: "rustycord/README.txt".into(),
                 data: b"text text text text text text".to_vec(),
             },
             Entry {
-                name: "gravecord/app/assets/a.png".into(),
+                name: "rustycord/app/assets/a.png".into(),
                 data: (0..=255u8).collect(),
             },
             Entry {
-                name: "gravecord/app/assets/empty".into(),
+                name: "rustycord/app/assets/empty".into(),
                 data: Vec::new(),
             },
         ];

@@ -87,7 +87,7 @@ fn head(channels: u8, pre_skip: u16) -> Vec<u8> {
 }
 
 fn tags() -> Vec<u8> {
-    let vendor = b"gravecord";
+    let vendor = b"rustycord";
     let mut out = Vec::from(*b"OpusTags");
     out.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
     out.extend_from_slice(vendor);

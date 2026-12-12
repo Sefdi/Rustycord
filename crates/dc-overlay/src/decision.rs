@@ -54,7 +54,7 @@ pub enum OverlayMethod {
 }
 
 impl OverlayMethod {
-    /// The method is the out-of-process window, the only one gravecord draws.
+    /// The method is the out-of-process window, the only one rustycord draws.
     pub fn is_out_of_process(self) -> bool {
         matches!(
             self,

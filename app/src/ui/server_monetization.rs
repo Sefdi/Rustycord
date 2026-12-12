@@ -1414,7 +1414,7 @@ sel.child(gpui::deferred(div()
                     teams: vec![
                         PayoutTeamOption {
                             id: "team_1".to_owned(),
-                            name: "Gravecord Creators LLC".to_owned(),
+                            name: "Rustycord Creators LLC".to_owned(),
                         },
                         PayoutTeamOption {
                             id: "team_2".to_owned(),

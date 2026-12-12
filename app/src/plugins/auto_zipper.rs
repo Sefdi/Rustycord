@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn zips_targeted_files_and_folders_using_store_zip() {
         let root = std::env::temp_dir().join(format!(
-            "gravecord-autozipper-test-{}",
+            "rustycord-autozipper-test-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())

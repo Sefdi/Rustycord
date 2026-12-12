@@ -1,4 +1,4 @@
-//! `cargo xtask drift`: finds screens that exist in gravecord but do not look like the official client.
+//! `cargo xtask drift`: finds screens that exist in rustycord but do not look like the official client.
 //!
 //! Two halves, so the analysis runs on any folder of frames:
 //!
@@ -77,7 +77,7 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
     if mode != "analyze" {
         let replay = replay
             .or_else(default_replay)
-            .context("no recording: pass --replay <folder> (a `GRAVECORD_RECORD` recording)")?;
+            .context("no recording: pass --replay <folder> (a `RUSTYCORD_RECORD` recording)")?;
         capture(repo, &manifest, &replay, &out, &only, scenarios)?;
     }
     if mode != "capture" {
@@ -91,12 +91,12 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
 }
 
 fn default_replay() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("GRAVECORD_DRIFT_REPLAY") {
+    if let Some(dir) = std::env::var_os("RUSTYCORD_DRIFT_REPLAY") {
         return Some(PathBuf::from(dir));
     }
     let home = std::env::var_os("USERPROFILE")?;
     let dir = PathBuf::from(home)
-        .join("gravecord-replay")
+        .join("rustycord-replay")
         .join("live-1118");
     dir.exists().then_some(dir)
 }
@@ -179,10 +179,10 @@ fn capture(
     let runs = out.join("runs");
     fs::create_dir_all(&frames)?;
     fs::create_dir_all(&runs)?;
-    let built = parity::target_dir(repo).join("debug").join("gravecord.exe");
+    let built = parity::target_dir(repo).join("debug").join("rustycord.exe");
     if !built.exists() {
         bail!(
-            "{} is missing: build it first with `cargo build -p gravecord --features capture`",
+            "{} is missing: build it first with `cargo build -p rustycord --features capture`",
             built.display()
         );
     }
@@ -191,8 +191,8 @@ fn capture(
     // SAFETY: xtask is single-threaded here; the replay servers' threads never read the environment.
     unsafe {
         for (key, value) in [
-            ("GRAVECORD_INERT", "1"),
-            ("GRAVECORD_NO_SETTINGS_WRITE", "1"),
+            ("RUSTYCORD_INERT", "1"),
+            ("RUSTYCORD_NO_SETTINGS_WRITE", "1"),
         ] {
             std::env::set_var(key, value);
         }
@@ -220,9 +220,9 @@ fn capture(
         )?;
         // SAFETY: as above.
         unsafe {
-            std::env::set_var("GRAVECORD_REPLAY", &server.url);
+            std::env::set_var("RUSTYCORD_REPLAY", &server.url);
             std::env::set_var(
-                "GRAVECORD_REPLAY_ACCOUNT",
+                "RUSTYCORD_REPLAY_ACCOUNT",
                 server.account.as_deref().unwrap_or("0"),
             );
         }

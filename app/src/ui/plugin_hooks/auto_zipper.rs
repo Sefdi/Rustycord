@@ -21,7 +21,7 @@ pub(in crate::ui) fn active() -> bool {
 }
 
 fn temp_dir() -> PathBuf {
-    std::env::temp_dir().join("gravecord-autozipper")
+    std::env::temp_dir().join("rustycord-autozipper")
 }
 
 pub(in crate::ui) fn can_accept_drop(paths: &[PathBuf]) -> bool {

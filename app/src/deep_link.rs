@@ -477,17 +477,17 @@ pub fn register_protocol() -> std::io::Result<()> {
 pub fn desktop_entry(protocol: &str, exe: &Path) -> String {
     let dir = exe.parent().unwrap_or(Path::new(""));
     format!(
-        "[Desktop Entry]\nType=Application\nName=gravecord\nComment=Text and voice chat for gamers.\n\
+        "[Desktop Entry]\nType=Application\nName=Rustycord\nComment=Text and voice chat for gamers.\n\
          Exec=\"{}\" --url -- %u\nIcon={}\nTerminal=false\nCategories=Network;InstantMessaging;\n\
-         MimeType=x-scheme-handler/{protocol};\nStartupWMClass=gravecord\n",
+         MimeType=x-scheme-handler/{protocol};\nStartupWMClass=rustycord\n",
         exe.display(),
-        dir.join("gravecord.png").display(),
+        dir.join("rustycord.png").display(),
     )
 }
 
 /// The desktop entry's file name under `applications`.
 #[cfg(unix)]
-pub const DESKTOP_FILE: &str = "gravecord.desktop";
+pub const DESKTOP_FILE: &str = "rustycord.desktop";
 
 /// Writes [`desktop_entry`] for the running executable to `$XDG_DATA_HOME/applications` (else
 /// `~/.local/share/applications`) and makes it the handler of the scheme with `xdg-mime`. Never called from a capture
@@ -800,7 +800,7 @@ mod tests {
     fn the_launch_url_is_read_as_the_official_does() {
         assert_eq!(
             url_from_args(args(&[
-                "gravecord.exe",
+                "rustycord.exe",
                 "--url",
                 "--",
                 "discord://-/channels/1/2"
@@ -828,14 +828,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_desktop_entry_hands_the_scheme_to_the_executable() {
-        let entry = desktop_entry("discord", Path::new("/opt/gravecord/gravecord"));
+        let entry = desktop_entry("discord", Path::new("/opt/rustycord/rustycord"));
         assert!(entry.starts_with("[Desktop Entry]\n"));
-        assert!(entry.contains("\nExec=\"/opt/gravecord/gravecord\" --url -- %u\n"));
+        assert!(entry.contains("\nExec=\"/opt/rustycord/rustycord\" --url -- %u\n"));
         assert!(entry.contains("\nMimeType=x-scheme-handler/discord;\n"));
-        assert!(entry.contains("\nIcon=/opt/gravecord/gravecord.png\n"));
+        assert!(entry.contains("\nIcon=/opt/rustycord/rustycord.png\n"));
         // What the launch reads back from `Exec`.
         let args = [
-            "/opt/gravecord/gravecord",
+            "/opt/rustycord/rustycord",
             "--url",
             "--",
             "discord://-/channels/1/2",
@@ -848,7 +848,7 @@ mod tests {
 
     #[test]
     fn the_registration_writes_the_official_values() {
-        let exe = Path::new(r"C:\Apps\gravecord\gravecord.exe");
+        let exe = Path::new(r"C:\Apps\rustycord\rustycord.exe");
         let values = protocol_values("discord", exe);
         let find = |key: &str, name: Option<&str>| {
             values
@@ -867,17 +867,17 @@ mod tests {
         );
         assert_eq!(
             find(r"Software\Classes\discord\DefaultIcon", None).as_deref(),
-            Some(r#""C:\Apps\gravecord\gravecord.exe",-1"#)
+            Some(r#""C:\Apps\rustycord\rustycord.exe",-1"#)
         );
         assert_eq!(
             find(r"Software\Classes\discord\shell\open\command", None).as_deref(),
-            Some(r#""C:\Apps\gravecord\gravecord.exe" --url -- "%1""#)
+            Some(r#""C:\Apps\rustycord\rustycord.exe" --url -- "%1""#)
         );
     }
 
     #[test]
     fn a_pending_link_is_taken_once_and_only_when_it_is_a_link_of_the_app() {
-        let dir = std::env::temp_dir().join(format!("gravecord-link-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rustycord-link-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(take_pending(&dir), None);
         write_pending(&dir, "discord://-/channels/1/2").unwrap();

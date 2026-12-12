@@ -78,7 +78,7 @@ impl Root {
         let quality = cfg.quality.clone();
         let volume = cfg.volume;
         let _ = std::thread::Builder::new()
-            .name("gravecord-moyai".into())
+            .name("rustycord-moyai".into())
             .spawn(move || {
                 for i in 0..count {
                     boom(&quality, volume);

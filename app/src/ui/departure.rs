@@ -9,7 +9,7 @@ use gpui::{AnyElement, Context};
 use serde_json::Value;
 
 /// Marks a delete event that has been held already, so applying it does not hold it again.
-const RELEASED: &str = "gravecordGhostReleased";
+const RELEASED: &str = "rustycordGhostReleased";
 
 impl Root {
     /// A `MESSAGE_DELETE` that arrives: true when it is held for the ghost of its row. Not held under reduced motion,

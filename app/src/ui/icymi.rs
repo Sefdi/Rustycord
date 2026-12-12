@@ -116,7 +116,7 @@ fn demo_icymi_items() -> Vec<IcymiItem> {
             id: "1".into(),
             timestamp: "12m ago".into(),
             kind: IcymiCardKind::GuildEvent {
-                guild_name: "gravecord community".into(),
+                guild_name: "rustycord community".into(),
                 channel_name: "stage-lounge".into(),
                 event_title: "Friday Night Community Watch Party".into(),
                 active_now: true,
@@ -137,7 +137,7 @@ fn demo_icymi_items() -> Vec<IcymiItem> {
             id: "3".into(),
             timestamp: "1h ago".into(),
             kind: IcymiCardKind::Announcement {
-                guild_name: "gravecord community".into(),
+                guild_name: "rustycord community".into(),
                 channel_name: "announcements".into(),
                 excerpt: "Release notes and parity updates are now live in the changelog.".into(),
             },

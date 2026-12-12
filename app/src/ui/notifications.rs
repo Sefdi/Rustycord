@@ -31,7 +31,7 @@ pub(super) fn circle_icon(image: &image::RgbaImage) -> image::RgbaImage {
 /// Decodes the avatar, cuts it and writes it where the toast can read it.
 fn write_circle_icon(bytes: &[u8], name: &str) -> Option<std::path::PathBuf> {
     let image = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let dir = std::env::temp_dir().join("gravecord-notifications");
+    let dir = std::env::temp_dir().join("rustycord-notifications");
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(name);
     circle_icon(&image).save(&path).ok()?;

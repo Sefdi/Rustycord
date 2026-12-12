@@ -12,7 +12,7 @@ const page = await connect();
 try {
   console.log(JSON.stringify(await page.evaluate(`(() => {
     ${PRELUDE}
-    const key = '__gravecordDmRailReference';
+    const key = '__rustycordDmRailReference';
     const dm = '1568693333864480939';
     const reads = req(218461).Ay;
     const privateReads = req(131677).A;

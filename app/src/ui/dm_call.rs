@@ -5,7 +5,7 @@
 //! (`selectVoiceChannel`) and 868 (op 4 and op 13 payloads); `vendor/serein` (`ring_call` in `discord-api`, the
 //! `dm_ringing` state of `client-core`) for the request shapes, adapted with attribution.
 //!
-//! Safety: in capture runs `net.rs` refuses ring and stop-ringing unless `GRAVECORD_ALLOW_RING=1`.
+//! Safety: in capture runs `net.rs` refuses ring and stop-ringing unless `RUSTYCORD_ALLOW_RING=1`.
 
 use super::Root;
 use crate::net::Request;

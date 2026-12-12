@@ -291,7 +291,7 @@ impl Root {
     }
 
     /// Capture only: `threads archived [name part]` answers the open browser's archived-threads request the way the
-    /// server does (`threads/search?archived=true`): the named thread of the open channel (default "gravecord test
+    /// server does (`threads/search?archived=true`): the named thread of the open channel (default "rustycord test
     /// thread") comes back archived, with the member preview the store already holds. The request itself is not
     /// replaced: it still goes out on open and on scroll, and this only supplies the page the fixture has none of.
     /// Any other words go to `script_threads`.
@@ -332,7 +332,7 @@ impl Root {
             rest => (false, rest),
         };
         let name = if name.is_empty() {
-            "gravecord test thread".to_owned()
+            "rustycord test thread".to_owned()
         } else {
             name.join(" ")
         };
@@ -1114,7 +1114,7 @@ impl Root {
                 .unwrap_or_else(|| message.author.clone());
             let time = ago(message.id);
             // `messageContent` clamps to one line: when the text does not fit the line it wraps at a word and the
-            // first line ends in an ellipsis ("gravecord app thread ..."), the box taking the whole free width. The
+            // first line ends in an ellipsis ("rustycord app thread ..."), the box taking the whole free width. The
             // free width is the text column (the row less its 16 px padding and the facepile) less the 24 px avatar,
             // the name, ": ", " * " and the time.
             let faces_width = if has_faces { 40. } else { 0. };

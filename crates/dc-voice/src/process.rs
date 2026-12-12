@@ -1,5 +1,5 @@
 //! Microphone processing on the audio worker, never in device callbacks: echo cancellation, then the room's echo
-//! (gravecord's Reduce Room Echo, `dereverb.rs`), then noise suppression.
+//! (rustycord's Reduce Room Echo, `dereverb.rs`), then noise suppression.
 //!
 //! The official client's Voice & Video settings choose `setEchoCancellation` and, in Noise Suppression, `KRISP`
 //! (`setNoiseCancellation`), `STANDARD` (`setNoiseSuppression`) or `NONE` (module 158935). Krisp's SDK only runs in an
@@ -116,7 +116,7 @@ impl ProcessingPrefs {
     pub fn set_echo_cancellation(&self, on: bool) {
         self.echo.store(on, Ordering::Release);
     }
-    /// gravecord's Reduce Room Echo, off unless turned on.
+    /// rustycord's Reduce Room Echo, off unless turned on.
     pub fn room_echo(&self) -> bool {
         self.room_echo.load(Ordering::Acquire)
     }

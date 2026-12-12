@@ -103,7 +103,7 @@ mod tests {
             client_version: "0.3.0",
             client_hash: "deadbeef1234",
             platform: "Windows",
-            client_name: "gravecord",
+            client_name: "Rustycord",
         };
         let parts = format_banner_parts(
             "{devbannerIcon} {buildChannel} {buildNumber} ({buildHash})\\n{equicordIcon} {clientName}",
@@ -116,7 +116,7 @@ mod tests {
                 BannerPart::Text(" Stable 350000 (abcdef123)".to_owned()),
                 BannerPart::Newline,
                 BannerPart::Icon("equicord"),
-                BannerPart::Text(" gravecord".to_owned()),
+                BannerPart::Text(" Rustycord".to_owned()),
             ]
         );
     }

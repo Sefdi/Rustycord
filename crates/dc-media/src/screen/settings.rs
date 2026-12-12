@@ -43,7 +43,7 @@ pub enum Resolution {
     P1080,
     P1440,
     Source,
-    /// Not in the pinned client: a height off the official table (gravecord's LimitlessScreenshare plugin). The
+    /// Not in the pinned client: a height off the official table (rustycord's LimitlessScreenshare plugin). The
     /// official ladder has no pair for it, so [`Settings::new`] refuses it; [`Settings::unlocked`] takes it.
     Custom(u32),
 }

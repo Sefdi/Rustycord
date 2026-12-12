@@ -286,7 +286,7 @@ impl Root {
         cx.notify();
     }
 
-    /// Sends the settings write (the harness runs keep it off: `GRAVECORD_NO_SETTINGS_WRITE`). Empty until the
+    /// Sends the settings write (the harness runs keep it off: `RUSTYCORD_NO_SETTINGS_WRITE`). Empty until the
     /// account's settings have arrived.
     pub(super) fn send_rail_patch(&mut self, patch: String) {
         if let Some(request) = guild_folders_request(&patch) {

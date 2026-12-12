@@ -2845,7 +2845,7 @@ impl Root {
     pub(in crate::ui) fn mfa_save_codes(&mut self, contents: &str, cx: &mut Context<Self>) {
         // Harness runs have no one to answer the dialog: they write straight into the export folder.
         #[cfg(feature = "capture")]
-        if let Some(folder) = std::env::var_os("GRAVECORD_EXPORT_DIR").map(std::path::PathBuf::from)
+        if let Some(folder) = std::env::var_os("RUSTYCORD_EXPORT_DIR").map(std::path::PathBuf::from)
         {
             let _ = std::fs::create_dir_all(&folder);
             let _ = std::fs::write(folder.join("discord_backup_codes.txt"), contents);

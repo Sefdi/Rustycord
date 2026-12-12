@@ -210,9 +210,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a local H.264 clip in GRAVECORD_GIFV_TEST_FILE"]
+    #[ignore = "requires a local H.264 clip in RUSTYCORD_GIFV_TEST_FILE"]
     fn local_clip_decodes_colored_timed_frames() {
-        let path = std::env::var("GRAVECORD_GIFV_TEST_FILE").unwrap();
+        let path = std::env::var("RUSTYCORD_GIFV_TEST_FILE").unwrap();
         let clip = decode(&std::fs::read(path).unwrap(), (400, 300)).unwrap();
         assert!(clip.frames.len() > 1);
         assert!(clip.frames.windows(2).any(|pair| pair[0].1 != pair[1].1));

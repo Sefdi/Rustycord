@@ -1,6 +1,6 @@
 // node tools/insert.mjs "<text>"
 // Inserts text into whatever field of the clean client has focus (click it first with click.mjs). Same guard as
-// type.mjs: only inside the gravecord fixture guild and the designated test DM.
+// type.mjs: only inside the Rustycord fixture guild and the designated test DM.
 import { connect } from './cdp.mjs';
 
 const [text] = process.argv.slice(2);

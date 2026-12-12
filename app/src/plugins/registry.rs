@@ -784,21 +784,6 @@ const fn millis(default: f64) -> Kind {
     }
 }
 
-/// FakeNitro's `mediaSizes`, as `{size}px`.
-const MEDIA_SIZES: &[(&str, Lit)] = &[
-    ("16px", Lit::Int(16)),
-    ("32px", Lit::Int(32)),
-    ("48px", Lit::Int(48)),
-    ("56px", Lit::Int(56)),
-    ("64px", Lit::Int(64)),
-    ("96px", Lit::Int(96)),
-    ("128px", Lit::Int(128)),
-    ("160px", Lit::Int(160)),
-    ("256px", Lit::Int(256)),
-    ("512px", Lit::Int(512)),
-    ("1024px", Lit::Int(1024)),
-];
-
 const RANDOM_VOICE_OPS: &[(&str, Lit)] = &[
     ("More than", Lit::Str("<")),
     ("Less than", Lit::Str(">")),
@@ -830,61 +815,6 @@ pub(crate) const IDLE_SETTINGS: &[(&str, &str, &str)] = &[
         "Questify",
         "disableMembersListPromo",
         "the server Members list does not draw active-Quest icons beside members in the main app yet",
-    ),
-    (
-        "FakeNitro",
-        "enableEmojiBypass",
-        "only the stream quality part of FakeNitro is built; fake emojis are not rewritten into links yet",
-    ),
-    (
-        "FakeNitro",
-        "emojiSize",
-        "only the stream quality part of FakeNitro is built; fake emojis are not rewritten into links yet",
-    ),
-    (
-        "FakeNitro",
-        "transformEmojis",
-        "only the stream quality part of FakeNitro is built; emoji links in messages are not drawn as emojis yet",
-    ),
-    (
-        "FakeNitro",
-        "enableStickerBypass",
-        "only the stream quality part of FakeNitro is built; fake stickers are not rewritten into links yet",
-    ),
-    (
-        "FakeNitro",
-        "stickerSize",
-        "only the stream quality part of FakeNitro is built; fake stickers are not rewritten into links yet",
-    ),
-    (
-        "FakeNitro",
-        "transformStickers",
-        "only the stream quality part of FakeNitro is built; sticker links in messages are not drawn as stickers yet",
-    ),
-    (
-        "FakeNitro",
-        "transformCompoundSentence",
-        "only the stream quality part of FakeNitro is built; emoji and sticker links in messages are not drawn as emojis or stickers yet",
-    ),
-    (
-        "FakeNitro",
-        "useStickerHyperLinks",
-        "only the stream quality part of FakeNitro is built; fake stickers are not rewritten into links yet",
-    ),
-    (
-        "FakeNitro",
-        "useEmojiHyperLinks",
-        "only the stream quality part of FakeNitro is built; fake emojis are not rewritten into links yet",
-    ),
-    (
-        "FakeNitro",
-        "hyperLinkText",
-        "only the stream quality part of FakeNitro is built; fake emojis and stickers are not sent as links yet",
-    ),
-    (
-        "FakeNitro",
-        "disableEmbedPermissionCheck",
-        "only the stream quality part of FakeNitro is built; nothing sends fake emojis or stickers, so there is no embed permission to check",
     ),
     (
         "SpotifyCrack",
@@ -1055,8 +985,6 @@ pub(crate) const SHOWN_WHEN: &[(&str, &str, &str)] = &[
     ("CustomRPC", "buttonTwoURL", ""),
     ("CustomRPC", "partySize", ""),
     ("CustomRPC", "partyMaxSize", ""),
-    // `hidden: () => !settings.store.resendOnFail`.
-    ("BetterForwards", "forwardPreface", "resendOnFail"),
     (
         "MessageClickActions",
         "additionalReactEmojis",
@@ -1486,46 +1414,6 @@ const QUESTIFY_INCLUDED_TYPE_DEFAULTS: &[&[(&str, Lit)]] = &[
     &[("type", Lit::Str("3")), ("enabled", Lit::Bool(true))],
     &[("type", Lit::Str("4")), ("enabled", Lit::Bool(true))],
     &[("type", Lit::Str("5")), ("enabled", Lit::Bool(true))],
-];
-
-const QUESTIFY_AUTOCOMPLETE_TYPE_OPTIONS: &[(&str, Lit)] = &[
-    ("Watch Video (Desktop)", Lit::Str("WATCH_VIDEO")),
-    ("Watch Video (Mobile)", Lit::Str("WATCH_VIDEO_ON_MOBILE")),
-    ("Achievement in Activity", Lit::Str("ACHIEVEMENT_IN_ACTIVITY")),
-    ("Play Activity", Lit::Str("PLAY_ACTIVITY")),
-    ("Play on Desktop", Lit::Str("PLAY_ON_DESKTOP")),
-    ("Stream on Desktop", Lit::Str("STREAM_ON_DESKTOP")),
-    ("Play on PlayStation", Lit::Str("PLAY_ON_PLAYSTATION")),
-    ("Play on Xbox", Lit::Str("PLAY_ON_XBOX")),
-];
-
-const QUESTIFY_AUTOCOMPLETE_TYPE_FIELDS: &[ListField] = &[
-    ListField {
-        key: "type",
-        label: "Quest Task Type",
-        description: "Task type eligible for background auto-complete.",
-        kind: ListFieldKind::Select {
-            options: QUESTIFY_AUTOCOMPLETE_TYPE_OPTIONS,
-            default: 0,
-        },
-    },
-    ListField {
-        key: "enabled",
-        label: "Auto-complete",
-        description: "Allow auto-completing Quests of this task type.",
-        kind: ListFieldKind::Switch { default: false },
-    },
-];
-
-const QUESTIFY_AUTOCOMPLETE_TYPE_DEFAULTS: &[&[(&str, Lit)]] = &[
-    &[("type", Lit::Str("WATCH_VIDEO")), ("enabled", Lit::Bool(false))],
-    &[("type", Lit::Str("WATCH_VIDEO_ON_MOBILE")), ("enabled", Lit::Bool(false))],
-    &[("type", Lit::Str("ACHIEVEMENT_IN_ACTIVITY")), ("enabled", Lit::Bool(false))],
-    &[("type", Lit::Str("PLAY_ACTIVITY")), ("enabled", Lit::Bool(false))],
-    &[("type", Lit::Str("PLAY_ON_DESKTOP")), ("enabled", Lit::Bool(false))],
-    &[("type", Lit::Str("STREAM_ON_DESKTOP")), ("enabled", Lit::Bool(false))],
-    &[("type", Lit::Str("PLAY_ON_PLAYSTATION")), ("enabled", Lit::Bool(false))],
-    &[("type", Lit::Str("PLAY_ON_XBOX")), ("enabled", Lit::Bool(false))],
 ];
 
 pub(crate) const DEFS: &[Def] = &[
@@ -2204,27 +2092,12 @@ pub(crate) const DEFS: &[Def] = &[
     Def {
         id: "BetterForwards",
         name: "BetterForwards",
-        description: "Message forward utilities including NSFW bypass and UI improvements.",
+        description: "Choose attachments and embeds to forward and customize the forwarding interface.",
         origin: Origin::Equicord,
         source: "src/equicordplugins/betterForwards/index.tsx",
         authors: &["thororen", "sadan", "nin0dev", "VillainsRule", "Davri"],
         default_on: false,
         settings: &[
-            Setting {
-                key: "resendOnFail",
-                label: "Resend On Fail",
-                description: "This will attempt to resend a forwarded message if the forward fails. Could cause unintentional pings or text spam. Bypasses NSFW restrictions.",
-                kind: Kind::Switch { default: true },
-            },
-            Setting {
-                key: "forwardPreface",
-                label: "Forward Preface",
-                description: "What should the forwarded message be prefaced with",
-                kind: Kind::Select {
-                    options: &[(">", Lit::Str(">")), ("-#", Lit::Str("-#"))],
-                    default: 0,
-                },
-            },
             Setting {
                 key: "dontFollowForwards",
                 label: "Don't Follow Forwards",
@@ -4738,36 +4611,12 @@ pub(crate) const DEFS: &[Def] = &[
     Def {
         id: "EquibopStreamFixes",
         name: "EquibopStreamFixes",
-        description: "Tries to fix stream quality on Equibop by patching Discord's encoder and quality restrictions.",
+        description: "Adjust encoder bitrate and keyframe timing within the stream's approved settings.",
         origin: Origin::Equicord,
         source: "src/equicordplugins/equibopStreamFixes.equibop/index.tsx",
         authors: &["creations"],
         default_on: false,
         settings: &[
-            Setting {
-                key: "unlockQualityOptions",
-                label: "Unlock Quality Options",
-                description: "Unlock stream quality options regardless of Nitro status",
-                kind: Kind::Switch { default: true },
-            },
-            Setting {
-                key: "removeResolutionCap",
-                label: "Remove Resolution Cap",
-                description: "Allow resolutions above 720p at 60fps",
-                kind: Kind::Switch { default: true },
-            },
-            Setting {
-                key: "forceEncoderSettings",
-                label: "Force Encoder Settings",
-                description: "Force encoder to use configured resolution/fps",
-                kind: Kind::Switch { default: true },
-            },
-            Setting {
-                key: "preventDownscale",
-                label: "Prevent Downscale",
-                description: "Prevent Discord from downscaling stream resolution",
-                kind: Kind::Switch { default: true },
-            },
             Setting {
                 key: "keyframeInterval",
                 label: "Keyframe Interval (ms)",
@@ -4789,12 +4638,6 @@ pub(crate) const DEFS: &[Def] = &[
                     max: 20000.,
                     step: 50.,
                 },
-            },
-            Setting {
-                key: "raiseBitrateCaps",
-                label: "Raise Bitrate Caps",
-                description: "Raise default desktop bitrate caps (600kbps target -> 10Mbps, 3.5Mbps max -> 40Mbps)",
-                kind: Kind::Switch { default: true },
             },
             Setting {
                 key: "preventFramerateReduction",
@@ -5083,107 +4926,6 @@ pub(crate) const DEFS: &[Def] = &[
         ],
     },
     Def {
-        id: "FakeNitro",
-        name: "FakeNitro",
-        description: "Allows you to send fake emojis/stickers, use nitro themes, and stream in nitro quality",
-        origin: Origin::Vencord,
-        source: "src/plugins/fakeNitro/index.tsx",
-        authors: &[
-            "ArjixWasTaken",
-            "D3SOX",
-            "V",
-            "fawn",
-            "Captain",
-            "Nuckyz",
-            "AutumnVN",
-            "sadan",
-        ],
-        default_on: false,
-        settings: &[
-            Setting {
-                key: "enableEmojiBypass",
-                label: "Emoji bypass",
-                description: "Allows sending fake emojis (also bypasses missing permission to use custom emojis)",
-                kind: Kind::Switch { default: true },
-            },
-            Setting {
-                key: "emojiSize",
-                label: "Emoji size",
-                description: "Size of the emojis when sending",
-                kind: Kind::Select {
-                    options: MEDIA_SIZES,
-                    default: 2,
-                },
-            },
-            Setting {
-                key: "transformEmojis",
-                label: "Transform emojis",
-                description: "Whether to transform fake emojis into real ones",
-                kind: Kind::Switch { default: true },
-            },
-            Setting {
-                key: "enableStickerBypass",
-                label: "Sticker bypass",
-                description: "Allows sending fake stickers (also bypasses missing permission to use stickers)",
-                kind: Kind::Switch { default: true },
-            },
-            Setting {
-                key: "stickerSize",
-                label: "Sticker size",
-                description: "Size of the stickers when sending",
-                kind: Kind::Select {
-                    options: MEDIA_SIZES,
-                    default: 7,
-                },
-            },
-            Setting {
-                key: "transformStickers",
-                label: "Transform stickers",
-                description: "Whether to transform fake stickers into real ones",
-                kind: Kind::Switch { default: true },
-            },
-            Setting {
-                key: "transformCompoundSentence",
-                label: "Transform compound sentences",
-                description: "Whether to transform fake stickers and emojis in compound sentences (sentences with more content than just the fake emoji or sticker link)",
-                kind: Kind::Switch { default: false },
-            },
-            Setting {
-                key: "enableStreamQualityBypass",
-                label: "Stream quality bypass",
-                description: "Every Go Live resolution and frame rate, Source and 1440p 60 included, whatever the account and the server's boosts.",
-                kind: Kind::Switch { default: true },
-            },
-            Setting {
-                key: "useStickerHyperLinks",
-                label: "Sticker hyperlinks",
-                description: "Whether to use hyperlinks when sending fake stickers",
-                kind: Kind::Switch { default: true },
-            },
-            Setting {
-                key: "useEmojiHyperLinks",
-                label: "Emoji hyperlinks",
-                description: "Whether to use hyperlinks when sending fake emojis",
-                kind: Kind::Switch { default: true },
-            },
-            Setting {
-                key: "hyperLinkText",
-                label: "Hyperlink text",
-                description: "What text the hyperlink should use. {{NAME}} will be replaced with the emoji/sticker name.",
-                kind: Kind::Text {
-                    default: "{{NAME}}",
-                    max_len: 200,
-                },
-            },
-            Setting {
-                key: "disableEmbedPermissionCheck",
-                label: "No embed permission check",
-                description: "Whether to disable the embed permission check when sending fake emojis and stickers",
-                kind: Kind::Switch { default: false },
-            },
-        ],
-    },
-    Def {
         id: "FakeProfileThemes",
         name: "FakeProfileThemes",
         description: "Allows profile theming by hiding the colors in your bio thanks to invisible 3y3 encoding",
@@ -5451,8 +5193,8 @@ pub(crate) const DEFS: &[Def] = &[
             Setting {
                 key: "disableFallbacks",
                 label: "Disable Fallbacks",
-                description: "Disable fallback upload services",
-                kind: Kind::Switch { default: false },
+                description: "Keep files on the selected upload service. Turn off to allow retries with the listed fallback services.",
+                kind: Kind::Switch { default: true },
             },
             Setting {
                 key: "autoSend",
@@ -7059,7 +6801,7 @@ pub(crate) const DEFS: &[Def] = &[
     Def {
         id: "LimitlessScreenshare",
         name: "LimitlessScreenshare",
-        description: "Adds a slider for screenshare resolution and fps.",
+        description: "Customize the screenshare quality controls for options available to your account.",
         origin: Origin::Equicord,
         source: "src/equicordplugins/limitlessScreenshare/index.tsx",
         authors: &["KawaiianPizza"],
@@ -7793,13 +7535,13 @@ pub(crate) const DEFS: &[Def] = &[
             Setting {
                 key: "saveMessages",
                 label: "Save Messages",
-                description: "Whether to save the deleted and edited messages.",
-                kind: Kind::Switch { default: true },
+                description: "Store edited and deleted messages on this device until you log out.",
+                kind: Kind::Switch { default: false },
             },
             Setting {
                 key: "saveImages",
                 label: "Save Images",
-                description: "Save deleted attachments.",
+                description: "Store deleted attachments when Save Messages is enabled.",
                 kind: Kind::Switch { default: false },
             },
             Setting {
@@ -7853,8 +7595,8 @@ pub(crate) const DEFS: &[Def] = &[
             Setting {
                 key: "alwaysLogDirectMessages",
                 label: "Always Log Direct Messages",
-                description: "Always log DMs",
-                kind: Kind::Switch { default: true },
+                description: "Include direct messages in the logs.",
+                kind: Kind::Switch { default: false },
             },
             Setting {
                 key: "alwaysLogCurrentChannel",
@@ -8040,7 +7782,7 @@ pub(crate) const DEFS: &[Def] = &[
     Def {
         id: "MessageTranslate",
         name: "MessageTranslate",
-        description: "Auto translate messages to your language with caching, per-channel toggles, and more options.",
+        description: "Optional translation of incoming server messages with Google Translate.",
         origin: Origin::Equicord,
         source: "src/equicordplugins/messageTranslate/index.tsx",
         authors: &["creations"],
@@ -8078,8 +7820,8 @@ pub(crate) const DEFS: &[Def] = &[
             Setting {
                 key: "autoTranslate",
                 label: "Auto Translate",
-                description: "Automatically translate incoming messages as they appear.",
-                kind: Kind::Switch { default: true },
+                description: "Send incoming server messages to Google Translate as they appear. Private channels are excluded.",
+                kind: Kind::Switch { default: false },
             },
             Setting {
                 key: "skipOwnMessages",
@@ -9796,65 +9538,6 @@ pub(crate) const DEFS: &[Def] = &[
                 description: "Remember the last selected filters on the Quests page.",
                 kind: Kind::Switch { default: true },
             },
-            Setting {
-                key: "allowChangingDangerousSettings",
-                label: "Allow auto-complete and automation settings",
-                description: "Unlock Quest auto-complete, mobile video compatibility, and automatic enrollment controls. Off by default.",
-                kind: Kind::Switch { default: false },
-            },
-            Setting {
-                key: "autoCompleteQuestTypes",
-                label: "Auto-complete Quest types",
-                description: "Which Quest task types can be auto-completed in the background (all off by default).",
-                kind: Kind::List {
-                    fields: QUESTIFY_AUTOCOMPLETE_TYPE_FIELDS,
-                    defaults: QUESTIFY_AUTOCOMPLETE_TYPE_DEFAULTS,
-                    trailing_empty: false,
-                    object_key: Some("type"),
-                },
-            },
-            Setting {
-                key: "autoEnrollQuests",
-                label: "Auto-enroll eligible Quests",
-                description: "Automatically enroll in eligible unclaimed Quests after successful fetches.",
-                kind: Kind::Switch { default: false },
-            },
-            Setting {
-                key: "autoCompleteQuests",
-                label: "Auto-complete eligible Quests",
-                description: "Automatically enroll in and auto-complete eligible Quests with enabled task types after successful fetches.",
-                kind: Kind::Switch { default: false },
-            },
-            Setting {
-                key: "autoCompleteQuestsSimultaneously",
-                label: "Complete Quests simultaneously",
-                description: "Run all queued Quest auto-completes concurrently instead of one at a time.",
-                kind: Kind::Switch { default: false },
-            },
-            Setting {
-                key: "resumeInterruptedQuests",
-                label: "Resume interrupted Quests",
-                description: "Resume auto-completing Quests that were running or queued before a restart (expires after 1 hour).",
-                kind: Kind::Switch { default: false },
-            },
-            Setting {
-                key: "makeMobileVideoQuestsDesktopCompatible",
-                label: "Make mobile video Quests desktop compatible",
-                description: "Allow mobile-only Video Quests to be watched or auto-completed on desktop.",
-                kind: Kind::Switch { default: false },
-            },
-            Setting {
-                key: "completeVideoQuestsQuicker",
-                label: "Complete video Quests quicker",
-                description: "Use Discord's 24-second progress leeway and elapsed enrollment time during Video Quest auto-completion.",
-                kind: Kind::Switch { default: false },
-            },
-            Setting {
-                key: "hideNonAutoCompletableQuests",
-                label: "Hide non-auto-completable Quests",
-                description: "Hide incomplete Quests that do not have an enabled auto-complete task type.",
-                kind: Kind::Switch { default: false },
-            },
         ],
     },
     Def {
@@ -9959,7 +9642,7 @@ pub(crate) const DEFS: &[Def] = &[
                 label: "Watermark",
                 description: "Custom watermark text (max 32 characters)",
                 kind: Kind::Text {
-                    default: "Made with Gravecord",
+                    default: "Made with Rustycord",
                     max_len: 32,
                 },
             },
@@ -10328,7 +10011,7 @@ pub(crate) const DEFS: &[Def] = &[
     Def {
         id: "RepeatMessages",
         name: "RepeatMessages",
-        description: "Allows you to repeat messages quickly (Shift+click repeats as a reply).",
+        description: "Drafts a copy of a message for you to review (Shift+Click drafts a reply).",
         origin: Origin::Equicord,
         source: "src/equicordplugins/repeatMessages/index.tsx",
         authors: &["tolgchu", "thororen"],
@@ -10911,28 +10594,6 @@ pub(crate) const DEFS: &[Def] = &[
                 label: "Navidrome Show Album",
                 description: "Include album name in large image tooltip.",
                 kind: Kind::Switch { default: true },
-            },
-            Setting {
-                key: "nd_albumArtMode",
-                label: "Navidrome Album Art Mode",
-                description: "Where to fetch album art from.",
-                kind: Kind::Select {
-                    options: &[
-                        ("None", Lit::Str("none")),
-                        ("Instance (Subsonic)", Lit::Str("instance")),
-                        ("Last.fm", Lit::Str("lastfm")),
-                    ],
-                    default: 0,
-                },
-            },
-            Setting {
-                key: "nd_lastfmApiKey",
-                label: "Navidrome Last.fm API Key",
-                description: "Optional Last.fm API key when Album Art Mode is set to Last.fm.",
-                kind: Kind::Text {
-                    default: "",
-                    max_len: 128,
-                },
             },
             Setting {
                 key: "nd_refreshInterval",
@@ -13168,7 +12829,7 @@ pub(crate) const DEFS: &[Def] = &[
             Setting {
                 key: "autoTranslate",
                 label: "Auto Translate Sent Messages",
-                description: "Automatically translate your messages before sending.",
+                description: "Send your outgoing server messages to the selected translation service before posting.",
                 kind: Kind::Switch { default: false },
             },
             Setting {
@@ -14050,35 +13711,12 @@ pub(crate) const DEFS: &[Def] = &[
     Def {
         id: "VoiceChatUtilities",
         name: "VoiceChatUtilities",
-        description: "This plugin allows you to perform multiple actions on an entire channel (move, mute, disconnect, etc.) (originally by dutake)",
+        description: "Insert a voice channel's member mentions into your message draft.",
         origin: Origin::Equicord,
         source: "src/equicordplugins/voiceChatUtils/index.tsx",
         authors: &["D3SOX", "nickwoah"],
         default_on: false,
-        settings: &[
-            Setting {
-                key: "waitAfter",
-                label: "Actions Before Wait",
-                description: "Amount of API actions to perform before waiting (to avoid rate limits)",
-                kind: Kind::Number {
-                    default: 5.,
-                    min: 1.,
-                    max: 20.,
-                    step: 1.,
-                },
-            },
-            Setting {
-                key: "waitSeconds",
-                label: "Wait Seconds",
-                description: "Time to wait between each action (in seconds)",
-                kind: Kind::Number {
-                    default: 2.,
-                    min: 1.,
-                    max: 10.,
-                    step: 0.5,
-                },
-            },
-        ],
+        settings: &[],
     },
     Def {
         id: "VoiceDownload",

@@ -19,7 +19,7 @@ pub const ENTER: SpringConfig = SpringConfig::new(700., 53.);
 /// Exit spring: `{tension: 600, friction: 50, mass: 1}`.
 pub const EXIT: SpringConfig = SpringConfig::new(600., 50.);
 
-/// Rendered height of gravecord's new-messages bar (32px content + 1px top/bottom border).
+/// Rendered height of rustycord's new-messages bar (32px content + 1px top/bottom border).
 pub const BAR_HEIGHT: f32 = 34.;
 
 /// The content of the bar held across its exit animation.

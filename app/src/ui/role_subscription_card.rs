@@ -1005,7 +1005,7 @@ impl Root {
             .stores
             .guild(guild_id)
             .map(|g| g.name.clone())
-            .unwrap_or_else(|| "gravecord fixture".to_owned());
+            .unwrap_or_else(|| "rustycord fixture".to_owned());
         let tiers = vec![
             RoleSubscriptionTier {
                 id: "tier_1".to_owned(),

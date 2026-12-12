@@ -13,7 +13,7 @@ const page = await connect();
 try {
   console.log(JSON.stringify(await page.evaluate(`(() => {
     ${PRELUDE}
-    const key = '__gravecordRequestBadgeReference';
+    const key = '__rustycordRequestBadgeReference';
     const store = req(994500).A;
     const people = req(595623).Ay;
     if (${restore}) {

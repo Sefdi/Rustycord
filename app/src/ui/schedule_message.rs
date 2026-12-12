@@ -119,11 +119,11 @@ fn limit_alert(max: u32) -> super::chat_notices::Alert {
     )
 }
 
-/// The local time. Capture runs may fix it (`GRAVECORD_NOW=2026-11-10T13:10:00`) so the default time matches a recorded
+/// The local time. Capture runs may fix it (`RUSTYCORD_NOW=2026-11-10T13:10:00`) so the default time matches a recorded
 /// frame.
 fn now() -> NaiveDateTime {
     #[cfg(feature = "capture")]
-    if let Some(fixed) = std::env::var("GRAVECORD_NOW")
+    if let Some(fixed) = std::env::var("RUSTYCORD_NOW")
         .ok()
         .and_then(|text| NaiveDateTime::parse_from_str(&text, "%Y-%m-%dT%H:%M:%S").ok())
     {
@@ -1258,12 +1258,12 @@ impl Root {
         self.put_app_toast(dc_intl::t!("PsJmUe", error = error).to_string(), false, cx);
     }
 
-    /// Capture runs: with `GRAVECORD_SCHEDULE_DELETE_AFTER_CREATE` set, the message just scheduled is cancelled at once
+    /// Capture runs: with `RUSTYCORD_SCHEDULE_DELETE_AFTER_CREATE` set, the message just scheduled is cancelled at once
     /// (`DELETE /users/@me/scheduled-messages/{id}`, `deleteScheduledMessage`) and the list is read back, so a proof of
     /// the create request leaves nothing behind. The cancel is the official one for a scheduled message.
     #[cfg(feature = "capture")]
     fn cancel_proof_message(&mut self, id: Id) {
-        if std::env::var_os("GRAVECORD_SCHEDULE_DELETE_AFTER_CREATE").is_none() {
+        if std::env::var_os("RUSTYCORD_SCHEDULE_DELETE_AFTER_CREATE").is_none() {
             return;
         }
         self.stores.scheduled_messages.removal_start(id);
@@ -1296,7 +1296,7 @@ fn proof_log(line: &str) {
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(std::env::temp_dir().join("gravecord-scheduled-proof.log"))
+        .open(std::env::temp_dir().join("rustycord-scheduled-proof.log"))
     {
         let _ = writeln!(file, "{line}");
     }

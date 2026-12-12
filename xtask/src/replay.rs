@@ -76,7 +76,7 @@ pub struct Recording {
     /// READY at offset 0, then the start's other dispatches, by offset from READY.
     start: Vec<(u64, Value)>,
     replies: Vec<Reply>,
-    /// The recorded account, so the replayed login looks like its token (`GRAVECORD_REPLAY_ACCOUNT`).
+    /// The recorded account, so the replayed login looks like its token (`RUSTYCORD_REPLAY_ACCOUNT`).
     pub account: Option<String>,
 }
 
@@ -283,7 +283,7 @@ impl State {
     }
 }
 
-/// A running server: its address, for `GRAVECORD_REPLAY`.
+/// A running server: its address, for `RUSTYCORD_REPLAY`.
 pub struct Server {
     pub url: String,
     pub account: Option<String>,
@@ -671,7 +671,7 @@ pub fn run(args: &[&str]) -> Result<()> {
     let server = start(Path::new(folder), port, options)?;
     println!("serving on {}", server.url);
     println!(
-        "set GRAVECORD_REPLAY={} GRAVECORD_REPLAY_ACCOUNT={} for the app (capture build)",
+        "set RUSTYCORD_REPLAY={} RUSTYCORD_REPLAY_ACCOUNT={} for the app (capture build)",
         server.url,
         server.account.as_deref().unwrap_or("0")
     );

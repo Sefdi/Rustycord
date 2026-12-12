@@ -1,7 +1,3 @@
-//! MessageLoggerEnhanced (Equicord `src/equicordplugins/messageLoggerEnhanced`, GPL-3.0-or-later): a log of deleted,
-//! edited and ghost-pinging messages kept on disk across restarts (the original's IndexedDB `MessageLoggerIDB`),
-//! beside MessageLogger, which it builds on (`plugin_hooks/message_logger.rs`, the original's dependency).
-//!
 //! - What it sees: every message of a loaded page and, from the gateway, every DM message and every server message
 //!   whose channel is open here (the original's MessageStore), plus other servers' messages with
 //!   `cacheMessagesFromServers` or when their channel, author or server is whitelisted (`cacheSentMessages`, at most
@@ -56,8 +52,10 @@ use gpui::{
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const ID: &str = "MessageLoggerEnhanced";
@@ -68,6 +66,10 @@ const LOG_FILE: &str = "messages.json";
 const EXPORT_NAME: &str = "message-logger-logs-idb.json";
 /// `CLEANUP_COOLDOWN`.
 const CLEANUP_COOLDOWN: Duration = Duration::from_secs(60);
+static SESSION_GENERATION: AtomicU64 = AtomicU64::new(0);
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+static PENDING_LOG: Mutex<Option<(PathBuf, Vec<u8>)>> = Mutex::new(None);
+static SESSION_IMAGES: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
 /// The settings the plugin acts on.
 #[derive(Clone, Debug)]
@@ -107,9 +109,10 @@ fn current() -> Option<Settings> {
                 .unwrap_or_default()
                 .to_owned()
         };
+        let save_messages = flag("saveMessages");
         Some(Settings {
-            save_messages: flag("saveMessages"),
-            save_images: flag("saveImages"),
+            save_messages,
+            save_images: save_messages && flag("saveImages"),
             ignore: IgnoreSettings {
                 ignore_bots: flag("ignoreBots"),
                 ignore_self: flag("ignoreSelf"),
@@ -168,28 +171,30 @@ fn images_dir(settings: &Settings) -> Option<PathBuf> {
 }
 
 /// The run may write its files: never in tests, and a harness run only when it keeps its settings
-/// (`GRAVECORD_STORAGE_WRITE=1`), as `storage.json`.
+/// (`RUSTYCORD_STORAGE_WRITE=1`), as `storage.json`.
 fn writes() -> bool {
     !cfg!(test)
         && (!crate::storage::is_capture_run()
-            || std::env::var("GRAVECORD_STORAGE_WRITE").as_deref() == Ok("1"))
+            || std::env::var("RUSTYCORD_STORAGE_WRITE").as_deref() == Ok("1"))
 }
 
 /// Writes a file beside and renames it over, off the UI thread; the newest content wins.
 fn write_file(path: PathBuf, bytes: Vec<u8>) {
-    static PENDING: Mutex<Option<(PathBuf, Vec<u8>)>> = Mutex::new(None);
-    static WRITER: Mutex<()> = Mutex::new(());
     if !writes() {
         return;
     }
-    if let Ok(mut pending) = PENDING.lock() {
+    if let Ok(mut pending) = PENDING_LOG.lock() {
         *pending = Some((path, bytes));
     }
     std::thread::spawn(|| {
-        let Ok(_writing) = WRITER.lock() else {
+        let Ok(_writing) = WRITE_LOCK.lock() else {
             return;
         };
-        let Some((path, bytes)) = PENDING.lock().ok().and_then(|mut pending| pending.take()) else {
+        let Some((path, bytes)) = PENDING_LOG
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.take())
+        else {
             return;
         };
         if let Some(dir) = path.parent() {
@@ -262,7 +267,10 @@ fn with_records<R>(run: impl FnOnce(&mut HashMap<Id, Record>) -> R) -> R {
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
         let records = kept.records.get_or_insert_with(|| {
-            let clear = current().is_some_and(|settings| settings.clear_on_restart);
+            let Some(settings) = current().filter(|settings| settings.save_messages) else {
+                return HashMap::new();
+            };
+            let clear = settings.clear_on_restart;
             if cfg!(test) || clear {
                 if clear {
                     write_records(&HashMap::new());
@@ -306,7 +314,17 @@ fn write_records(records: &HashMap<Id, Record>) {
 }
 
 fn save() {
-    with_records(|records| write_records(records));
+    if current().is_some_and(|settings| settings.save_messages) {
+        with_records(|records| write_records(records));
+    }
+}
+
+fn remove_local_file(path: &std::path::Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(kind = ?error.kind(), "Message logger file could not be cleared");
+    }
 }
 
 /// A deleted message the plugin ignored in this dispatch: MessageLogger lets it go too.
@@ -406,6 +424,46 @@ fn now_iso() -> String {
 }
 
 impl Root {
+    pub(crate) fn clear_message_log_session() {
+        SESSION_GENERATION.fetch_add(1, Ordering::AcqRel);
+        KEPT.with(|kept| *kept.borrow_mut() = Kept::default());
+        rules::clear_images_dir();
+        if !writes() {
+            return;
+        }
+        let Ok(_writing) = WRITE_LOCK.lock() else {
+            return;
+        };
+        if let Ok(mut pending) = PENDING_LOG.lock() {
+            pending.take();
+        }
+        if let Some(dir) = data_dir() {
+            let log = dir.join(LOG_FILE);
+            remove_local_file(&log);
+            remove_local_file(&log.with_extension("json.tmp"));
+            let images = dir.join("savedImages");
+            if std::fs::symlink_metadata(&images).is_ok_and(|metadata| metadata.is_dir())
+                && let Ok(entries) = std::fs::read_dir(images)
+            {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if entry.file_type().is_ok_and(|kind| kind.is_file())
+                        && name.to_str().is_some_and(|name| {
+                            rules::saved_name(&format!("{SAVED_SCHEME}{name}")) == Some(name)
+                        })
+                    {
+                        remove_local_file(&entry.path());
+                    }
+                }
+            }
+        }
+        if let Ok(mut session_images) = SESSION_IMAGES.lock() {
+            for file in session_images.take().into_iter().flatten() {
+                remove_local_file(&file);
+            }
+        }
+    }
+
     /// What `shouldIgnore` reads of the stores about a message.
     fn mle_seen(&self, message: &Value, channel: Id, ours: bool, me: Option<Id>) -> Seen {
         let guild = rules::id_of(&message["guild_id"])
@@ -458,11 +516,16 @@ impl Root {
         ) {
             return;
         }
-        let Some(settings) = current() else {
+        let Some(settings) = current().filter(|settings| settings.save_messages) else {
             return;
         };
         let me = self.stores.current_user.as_ref().map(|user| user.id);
         let channel = rules::id_of(&data["channel_id"]);
+        if !settings.ignore.always_log_dms
+            && channel.is_none_or(|channel| self.stores.guild_of_channel(channel).is_none())
+        {
+            return;
+        }
         match name {
             "MESSAGE_CREATE" => {
                 let (Some(channel), Some(id)) = (channel, rules::id_of(&data["id"])) else {
@@ -671,13 +734,10 @@ impl Root {
             let charset = attachment["content_type"]
                 .as_str()
                 .is_some_and(|content| content.contains(';'));
-            let url = if charset {
-                attachment["url"].as_str()
-            } else {
-                attachment["proxy_url"]
-                    .as_str()
-                    .or(attachment["url"].as_str())
-            };
+            let proxy = (!charset)
+                .then(|| rules::attachment_cdn_url(attachment, "proxy_url"))
+                .flatten();
+            let url = proxy.or_else(|| rules::attachment_cdn_url(attachment, "url"));
             let Some(url) = url else {
                 continue;
             };
@@ -705,6 +765,10 @@ impl Root {
         else {
             return;
         };
+        let Some(settings) = current().filter(|settings| settings.save_images) else {
+            KEPT.with(|kept| kept.borrow_mut().saving.remove(&attachment));
+            return;
+        };
         let Some((message, name, tried_old)) =
             KEPT.with(|kept| kept.borrow_mut().saving.remove(&attachment))
         else {
@@ -715,12 +779,11 @@ impl Root {
             if !tried_old
                 && let Some(url) = with_records(|records| {
                     records.get(&message).and_then(|record| {
-                        record.message["attachments"]
+                        let known = record.message["attachments"]
                             .as_array()?
                             .iter()
-                            .find(|known| rules::id_of(&known["id"]) == Some(attachment))?["url"]
-                            .as_str()
-                            .map(str::to_owned)
+                            .find(|known| rules::id_of(&known["id"]) == Some(attachment))?;
+                        rules::attachment_cdn_url(known, "url").map(str::to_owned)
                     })
                 })
             {
@@ -736,14 +799,37 @@ impl Root {
             }
             return;
         };
-        let Some(dir) = current().as_ref().and_then(images_dir) else {
+        if bytes.len() as f64 > settings.size_limit * 1024. * 1024. {
+            return;
+        }
+        let Some(dir) = images_dir(&settings) else {
             return;
         };
         let path = dir.join(&name);
         if writes() {
+            let generation = SESSION_GENERATION.load(Ordering::Acquire);
             std::thread::spawn(move || {
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::write(path, bytes);
+                let Ok(_writing) = WRITE_LOCK.lock() else {
+                    return;
+                };
+                if SESSION_GENERATION.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                let stored = std::fs::create_dir_all(dir).and_then(|()| {
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)?;
+                    if let Ok(mut images) = SESSION_IMAGES.lock() {
+                        images.get_or_insert_with(HashSet::new).insert(path);
+                    }
+                    file.write_all(&bytes)
+                });
+                if let Err(error) = stored
+                    && error.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    tracing::warn!(kind = ?error.kind(), "Message logger image could not be saved");
+                }
             });
         }
         let changed = with_records(|records| {
@@ -780,9 +866,12 @@ impl Root {
         end: bool,
         mut page: Value,
     ) -> Value {
-        let Some(settings) = current() else {
+        let Some(settings) = current().filter(|settings| settings.save_messages) else {
             return page;
         };
+        if !settings.ignore.always_log_dms && self.stores.guild_of_channel(channel).is_none() {
+            return page;
+        }
         let Some(list) = page.as_array_mut() else {
             return page;
         };

@@ -1973,7 +1973,7 @@ impl Root {
         };
         self.server_shop_modal = Some(ServerShopModal {
             guild_id: 0,
-            guild_name: "gravecord fixture".to_owned(),
+            guild_name: "rustycord fixture".to_owned(),
             tab: if arg == "subs" {
                 ServerShopTab::Subscriptions
             } else {
@@ -2368,7 +2368,7 @@ impl Root {
         }
         self.server_shop_purchase_success = Some(ServerShopPurchaseSuccessModal {
             guild_id: 100,
-            guild_name: "gravecord fixture".into(),
+            guild_name: "rustycord fixture".into(),
             product_id: "p1".into(),
             product_name: "Starter Wallpaper Pack".into(),
             product_type: "Bundle".into(),

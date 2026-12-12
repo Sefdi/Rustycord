@@ -128,14 +128,14 @@ mod tests {
     #[test]
     fn deduplicates_identical_tokens_and_rejects_control_bytes() {
         let binary = STANDARD.encode([0x00, 0x01, 0xff, 0xfe]);
-        let valid = URL_SAFE_NO_PAD.encode("gravecord-test");
+        let valid = URL_SAFE_NO_PAD.encode("rustycord-test");
         let text = format!("{binary} {valid} {valid}");
         let found = find_base64_strings(&text);
         assert_eq!(
             found,
             vec![DecodedMatch {
                 encoded: valid,
-                decoded: "gravecord-test".to_owned(),
+                decoded: "rustycord-test".to_owned(),
             }]
         );
     }

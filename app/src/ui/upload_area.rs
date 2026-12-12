@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn a_folder_in_the_drop_is_an_invalid_file_type() {
         let folder = std::env::temp_dir();
-        let file = folder.join("gravecord-upload-area-test.txt");
+        let file = folder.join("rustycord-upload-area-test.txt");
         std::fs::write(&file, b"x").unwrap();
         assert!(all_files(std::slice::from_ref(&file)));
         assert!(!all_files(&[file.clone(), folder]));

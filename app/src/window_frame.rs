@@ -1,7 +1,7 @@
-//! The main window's frame on Linux. By default gravecord draws it itself, as the official client does: the desktop is
+//! The main window's frame on Linux. By default rustycord draws it itself, as the official client does: the desktop is
 //! asked for client-side decorations, the title bar's buttons and drag area act through gpui (`window_control_area`),
 //! and the window gets a thin border, a shadow and resize edges of its own. "Use your desktop's title bar" (System) asks
-//! for the desktop's frame instead, and gravecord's own window buttons then step aside.
+//! for the desktop's frame instead, and rustycord's own window buttons then step aside.
 //!
 //! The resize edges and the frame follow Zed's `client_side_decorations` (`crates/workspace`, Apache-2.0).
 
@@ -52,7 +52,7 @@ pub fn wanted() -> WindowDecorations {
     }
 }
 
-/// Whether gravecord's own window buttons show: always on Windows, on Linux only while it draws the frame.
+/// Whether rustycord's own window buttons show: always on Windows, on Linux only while it draws the frame.
 pub fn own_window_controls() -> bool {
     !cfg!(target_os = "linux") || CLIENT.load(Ordering::Relaxed)
 }

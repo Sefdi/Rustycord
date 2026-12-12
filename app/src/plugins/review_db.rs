@@ -83,7 +83,7 @@ pub(crate) struct CurrentUserInfo {
 
 pub(crate) fn oauth_exchange_url(code: &str) -> String {
     format!(
-        "{OAUTH_REDIRECT_URI}?code={}&clientMod=gravecord",
+        "{OAUTH_REDIRECT_URI}?code={}&clientMod=rustycord",
         super::encode_query_component(code)
     )
 }

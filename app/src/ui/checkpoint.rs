@@ -123,7 +123,7 @@ impl Default for CheckpointStats {
             voice_minutes: 4_820,
             messages_sent: 18_430,
             servers_visited: 24,
-            top_server: "gravecord HQ".into(),
+            top_server: "Rustycord HQ".into(),
             favorite_emoji: "🔥".into(),
             games_played: 19,
             top_game: "Elden Ring".into(),

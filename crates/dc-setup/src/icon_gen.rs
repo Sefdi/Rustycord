@@ -3,9 +3,9 @@
 /// Straight-alpha RGBA from the supplied optical raster at the nearest larger size.
 pub fn render_rgba(size: u32) -> Vec<u8> {
     let bytes: &[u8] = if size <= 64 {
-        include_bytes!("../../../app/assets/branding/gravecord/installer/gravecord_64.png")
+        include_bytes!("../../../app/assets/branding/rustycord/installer/rustycord_64.png")
     } else {
-        include_bytes!("../../../app/assets/branding/gravecord/installer/gravecord_128.png")
+        include_bytes!("../../../app/assets/branding/rustycord/installer/rustycord_128.png")
     };
     let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
         .expect("bundled installer icon")
@@ -78,7 +78,7 @@ pub fn png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 }
 
 pub fn ico() -> Vec<u8> {
-    include_bytes!("../../../app/assets/branding/gravecord/app/gravecord.ico").to_vec()
+    include_bytes!("../../../app/assets/branding/rustycord/app/rustycord.ico").to_vec()
 }
 
 #[cfg(test)]
@@ -90,7 +90,7 @@ mod tests {
         let pixels = render_rgba(64);
         assert_eq!(pixels[3], 0, "corner is transparent");
         let supplied = image::load_from_memory(include_bytes!(
-            "../../../app/assets/branding/gravecord/installer/gravecord_64.png"
+            "../../../app/assets/branding/rustycord/installer/rustycord_64.png"
         ))
         .unwrap()
         .into_rgba8();

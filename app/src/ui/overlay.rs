@@ -46,7 +46,7 @@ const CRASH_NOTICE_MS: f64 = 10_000.;
 const CRASH_TOAST: u64 = u64::MAX;
 
 /// The harness's hidden desktop (`DESKTOP` of `xtask/src/headless.rs`).
-const HIDDEN_DESKTOP: &str = "gravecord-headless";
+const HIDDEN_DESKTOP: &str = "rustycord-headless";
 
 /// `username_ieJ4Sq` and `hiddenVoiceStatesText_ieJ4Sq`: `rgba(19,19,24,.8)`.
 const PILL: u32 = 0x131318cc;
@@ -64,7 +64,7 @@ pub(super) fn window_allowed_on(capture: bool, desktop: Option<&str>) -> bool {
 }
 
 /// Whether this run does any overlay work at all: a harness run, or any normal non-test desktop run unless
-/// disabled with `GRAVECORD_OVERLAY=0` (for games whose anticheat objects to an overlay).
+/// disabled with `RUSTYCORD_OVERLAY=0` (for games whose anticheat objects to an overlay).
 pub(super) fn gate_on(capture: bool, inert_or_test: bool, env: Option<&str>) -> bool {
     capture || (!inert_or_test && env != Some("0"))
 }
@@ -73,7 +73,7 @@ pub(super) fn gate_on(capture: bool, inert_or_test: bool, env: Option<&str>) -> 
 pub(super) fn gate() -> bool {
     static GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *GATE.get_or_init(|| {
-        let env = std::env::var("GRAVECORD_OVERLAY").ok();
+        let env = std::env::var("RUSTYCORD_OVERLAY").ok();
         let inert_or_test = cfg!(test) || crate::inert::on();
         gate_on(
             crate::storage::is_capture_run(),

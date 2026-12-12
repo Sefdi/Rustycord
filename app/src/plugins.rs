@@ -1,10 +1,10 @@
 //! Built-in plugins: Rust ports of Vencord and Equicord plugins. Not part of the pinned
-//! client. Each one is a switchable feature with its own settings, listed under the settings sidebar's Gravecord
+//! client. Each one is a switchable feature with its own settings, listed under the settings sidebar's Rustycord
 //! group (`ui/settings/mods.rs`). Every plugin is off until it is turned on, except the ones whose definition says
-//! otherwise, and the master switch on the Gravecord page turns them all off at once.
+//! otherwise, and the master switch on the Rustycord page turns them all off at once.
 //!
 //! The behaviour follows the original plugins, read in `Vendicated/Vencord` (`src/plugins`) and `Equicord/Equicord`
-//! (`src/equicordplugins`), both GPL-3.0-or-later like gravecord. Each definition names the file it was read from.
+//! (`src/equicordplugins`), both GPL-3.0-or-later like rustycord. Each definition names the file it was read from.
 //! The code is a native rewrite: there are no webpack patches, so a Discord update cannot break a port the way it
 //! breaks a JS patch, and the plugins ship and update with the app.
 //!
@@ -211,14 +211,17 @@ fn cell() -> &'static RwLock<Arc<CachedPlugins>> {
         };
         #[allow(unused_mut)]
         let mut state = saved.map_or_else(State::default, |value| State::from_value(&value));
-        // Capture only: `GRAVECORD_PLUGINS_ALL_ON=1` starts with the master switch and every plugin on (their
+        if !cfg!(test) && !crate::storage::is_capture_run() && state.restore_credentials() {
+            crate::storage::set(STORAGE_KEY, state.persisted_value());
+        }
+        // Capture only: `RUSTYCORD_PLUGINS_ALL_ON=1` starts with the master switch and every plugin on (their
         // settings as they are), for `cargo xtask perf` with the plugins on.
         #[cfg(feature = "capture")]
-        if std::env::var("GRAVECORD_PLUGINS_ALL_ON").is_ok_and(|value| value == "1") {
+        if std::env::var("RUSTYCORD_PLUGINS_ALL_ON").is_ok_and(|value| value == "1") {
             state.master = true;
-            // `GRAVECORD_PLUGINS_EXCEPT`: comma-separated plugins left off (a perf script that clicks the rail by
+            // `RUSTYCORD_PLUGINS_EXCEPT`: comma-separated plugins left off (a perf script that clicks the rail by
             // its position cannot run with ServerListIndicators' extra rail item).
-            let except = std::env::var("GRAVECORD_PLUGINS_EXCEPT").unwrap_or_default();
+            let except = std::env::var("RUSTYCORD_PLUGINS_EXCEPT").unwrap_or_default();
             for def in DEFS {
                 let skipped = except.split(',').any(|id| id.trim() == def.id);
                 state.set_enabled(def.id, !skipped);
@@ -259,7 +262,7 @@ fn sync_globals(state: &State) {
     dc_intl::set_round_down(!bypassed() && state.is_on("DontRoundMyTimestamps"));
 }
 
-/// The reference mode of the plugins-off check (`cargo xtask plugins-off`): with `GRAVECORD_PLUGINS_BYPASS=1` a
+/// The reference mode of the plugins-off check (`cargo xtask plugins-off`): with `RUSTYCORD_PLUGINS_BYPASS=1` a
 /// capture build takes the pinned client's path at every hook site without reading the plugin state at all, so its
 /// frames show what the app draws with the plugin code skipped. Always false outside capture builds.
 pub(crate) fn bypassed() -> bool {
@@ -267,7 +270,7 @@ pub(crate) fn bypassed() -> bool {
     {
         static BYPASS: OnceLock<bool> = OnceLock::new();
         *BYPASS.get_or_init(|| {
-            std::env::var("GRAVECORD_PLUGINS_BYPASS").is_ok_and(|value| value == "1")
+            std::env::var("RUSTYCORD_PLUGINS_BYPASS").is_ok_and(|value| value == "1")
         })
     }
     #[cfg(not(feature = "capture"))]
@@ -351,18 +354,20 @@ pub(crate) fn update(change: impl FnOnce(&mut State)) {
     };
     let mut state = (*guard.state).clone();
     change(&mut state);
+    if !cfg!(test) && !crate::storage::is_capture_run() {
+        state.persist_credential_changes(&guard.state);
+    }
     sync_globals(&state);
     let rev = guard.rev.wrapping_add(1);
     let next = CachedPlugins::from_state(rev, state);
-    let persisted = (!cfg!(test)).then(|| next.state.to_value());
+    if !cfg!(test) {
+        crate::storage::set(STORAGE_KEY, next.state.persisted_value());
+    }
     *guard = Arc::clone(&next);
     REVISION.store(rev, std::sync::atomic::Ordering::Release);
     drop(guard);
     LOCAL_CACHE.with(|cache| *cache.borrow_mut() = Some(next));
     note("storage:plugins");
-    if let Some(value) = persisted {
-        crate::storage::set(STORAGE_KEY, value);
-    }
 }
 
 /// The plugin is on: [`on`] for a plugin known at compile time, named once so a typo cannot pass silently.

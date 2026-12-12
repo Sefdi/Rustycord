@@ -9,21 +9,21 @@
 #           does not, and a crawl that loses the screen stops
 # modes:    click (default), right, hover, or several joined with commas
 # only:     a regular expression; only screens whose name matches are crawled
-# Needs a built `target/debug/gravecord.exe` (capture feature). A private copy of it is run on the hidden desktop, so the
-# build is never locked, and it is stopped at the end. CRAWL_EXE names the copy (default gravecord-run-follow-crawl.exe).
+# Needs a built `target/debug/rustycord.exe` (capture feature). A private copy of it is run on the hidden desktop, so the
+# build is never locked, and it is stopped at the end. CRAWL_EXE names the copy (default rustycord-run-follow-crawl.exe).
 # CRAWL_RANGE="from to" crawls only those element numbers.
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SPEC=${1:-$ROOT/tools/crawl-screens.tsv}
 OUT=${2:-$ROOT/design/crawl}
 MODES=${3:-click}
 ONLY=${4:-.}
-NAME=${CRAWL_EXE:-gravecord-run-follow-crawl.exe}
+NAME=${CRAWL_EXE:-rustycord-run-follow-crawl.exe}
 mkdir -p "$OUT"
 OUTW=$(cd "$OUT" && pwd -W 2>/dev/null || pwd)
 FOLLOW="$OUT/follow.txt"
 : > "$FOLLOW"
-cp "$ROOT/target/debug/gravecord.exe" "$ROOT/target/debug/$NAME" || exit 1
-export GRAVECORD_INERT=1 GRAVECORD_SETTLE_MS=100 GRAVECORD_NO_SETTINGS_WRITE=1
+cp "$ROOT/target/debug/rustycord.exe" "$ROOT/target/debug/$NAME" || exit 1
+export RUSTYCORD_INERT=1 RUSTYCORD_SETTLE_MS=100 RUSTYCORD_NO_SETTINGS_WRITE=1
 cd "$ROOT" && target/debug/xtask.exe headless "target/debug/$NAME" --capture "$OUTW/final.png" 100 --follow "$OUTW/follow.txt" > /dev/null || exit 1
 stop() { echo quit >> "$FOLLOW"; sleep 3; taskkill //F //IM "$NAME" > /dev/null 2>&1; }
 trap stop EXIT

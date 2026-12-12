@@ -1255,7 +1255,7 @@ impl Root {
         let edit = arg.trim() == "edit";
         self.guild_space = Some(GuildSpaceState {
             guild_id: self.guild.unwrap_or(1),
-            guild_name: "gravecord fixture".to_owned(),
+            guild_name: "rustycord fixture".to_owned(),
             online_count: 148,
             member_count: 1240,
             boost_count: 14,

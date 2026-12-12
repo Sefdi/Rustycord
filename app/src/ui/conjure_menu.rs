@@ -1025,7 +1025,7 @@ impl Root {
         let base = ConjureActionsState {
             project_id: "proj_demo_753".to_owned(),
             project_name: "Star Tracker".to_owned(),
-            server_name: Some("gravecord fixture".to_owned()),
+            server_name: Some("rustycord fixture".to_owned()),
             paused: false,
             popped_out: false,
             edit_draw_active: false,
@@ -1069,7 +1069,7 @@ impl Root {
                 self.conjure_actions = Some(ConjureActionsState {
                     publish_modal: Some(ConjurePublishModal::DestinationPicker {
                         destinations: vec![
-                            ("1".to_owned(), "gravecord fixture".to_owned()),
+                            ("1".to_owned(), "rustycord fixture".to_owned()),
                             ("2".to_owned(), "My Personal Sandbox".to_owned()),
                         ],
                         selected_id: "1".to_owned(),

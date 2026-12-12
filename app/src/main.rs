@@ -193,7 +193,7 @@ fn append_log(dir: &Path, text: &str) {
 
 /// What the user is told when startup fails: the whole error chain, plainly.
 fn fatal_text(error: &anyhow::Error) -> String {
-    format!("gravecord could not start.\n\n{error:#}")
+    format!("Rustycord could not start.\n\n{error:#}")
 }
 
 /// A fatal error returned from `main`: written to the active profile's `panic.log`, and shown in a message box
@@ -206,7 +206,7 @@ fn report_fatal(error: &anyhow::Error) {
         append_log(&dir, &format!("fatal startup error: {error:#}\n"));
     }
     if !storage::is_capture_run() {
-        native_message("gravecord", &text);
+        native_message("Rustycord", &text);
     }
 }
 
@@ -275,7 +275,7 @@ fn record_log() {
         .and_then(|at| args.get(at + 1))
         .cloned()
         // A harness run is started by a tool that passes no such argument: it names the file here.
-        .or_else(|| std::env::var("GRAVECORD_LOG_FILE").ok())
+        .or_else(|| std::env::var("RUSTYCORD_LOG_FILE").ok())
         .and_then(|path| std::fs::File::create(path).ok());
     logging::init(file);
 }
@@ -326,9 +326,9 @@ fn initial_start() -> shell::Start {
         if dc_proto::replay::endpoint().is_some() {
             return shell::Start::Token(replay_token());
         }
-        // `GRAVECORD_STORED_LOGIN=1`: the login the installed client keeps in the credential store, for measuring
-        // with a real account (with `GRAVECORD_INERT=1` the run still only reads).
-        if std::env::var_os("GRAVECORD_STORED_LOGIN").is_some() {
+        // `RUSTYCORD_STORED_LOGIN=1`: the login the installed client keeps in the credential store, for measuring
+        // with a real account (with `RUSTYCORD_INERT=1` the run still only reads).
+        if std::env::var_os("RUSTYCORD_STORED_LOGIN").is_some() {
             use dc_auth::credentials::{ACTIVE, Store};
             if let Ok(Some(token)) = Store::app().load(ACTIVE) {
                 return shell::Start::Token(token);
@@ -351,19 +351,19 @@ fn initial_start() -> shell::Start {
     }
 }
 
-/// Capture builds only: `GRAVECORD_REPLAY=<url>` plays a recording of Discord back from the local server at `url`
-/// (`xtask/src/replay.rs`), `GRAVECORD_RECORD=<folder>` records what the real servers answer (`dc_proto::replay`).
+/// Capture builds only: `RUSTYCORD_REPLAY=<url>` plays a recording of Discord back from the local server at `url`
+/// (`xtask/src/replay.rs`), `RUSTYCORD_RECORD=<folder>` records what the real servers answer (`dc_proto::replay`).
 #[cfg(feature = "capture")]
 fn replay_switches() {
-    if let Ok(url) = std::env::var("GRAVECORD_REPLAY") {
+    if let Ok(url) = std::env::var("RUSTYCORD_REPLAY") {
         dc_proto::replay::set_endpoint(&url);
         tracing::info!("replaying Discord from the local server");
         dc_proto::replay::set_public_live(
-            std::env::var("GRAVECORD_REPLAY_PUBLIC_LIVE").as_deref() == Ok("1"),
+            std::env::var("RUSTYCORD_REPLAY_PUBLIC_LIVE").as_deref() == Ok("1"),
         );
     }
     // Both at once records what the replay answered: the recorder's own test.
-    if let Some(dir) = std::env::var_os("GRAVECORD_RECORD") {
+    if let Some(dir) = std::env::var_os("RUSTYCORD_RECORD") {
         match dc_proto::replay::start_recording(PathBuf::from(dir)) {
             Ok(()) => tracing::info!("recording what Discord answers"),
             Err(error) => tracing::warn!("the recording did not start: {error}"),
@@ -371,12 +371,12 @@ fn replay_switches() {
     }
 }
 
-/// The login of a replay run: shaped like a token of the recorded account (`GRAVECORD_REPLAY_ACCOUNT`), so the start
+/// The login of a replay run: shaped like a token of the recorded account (`RUSTYCORD_REPLAY_ACCOUNT`), so the start
 /// cache's key matches as it does live; it only ever reaches the local server.
 #[cfg(feature = "capture")]
 fn replay_token() -> Token {
     use base64::Engine as _;
-    let account = std::env::var("GRAVECORD_REPLAY_ACCOUNT").unwrap_or_else(|_| "0".to_owned());
+    let account = std::env::var("RUSTYCORD_REPLAY_ACCOUNT").unwrap_or_else(|_| "0".to_owned());
     let first = base64::engine::general_purpose::STANDARD_NO_PAD.encode(account.as_bytes());
     Token::new(format!("{first}.replay.replay"))
 }
@@ -427,8 +427,8 @@ fn run() -> Result<()> {
     #[cfg(feature = "capture")]
     perf::checkpoint("main");
     // Read once by gpui's renderer. Set before any other thread exists.
-    if std::env::var_os("GRAVECORD_TEXT_GAMMA").is_none() {
-        unsafe { std::env::set_var("GRAVECORD_TEXT_GAMMA", TEXT_GAMMA) };
+    if std::env::var_os("RUSTYCORD_TEXT_GAMMA").is_none() {
+        unsafe { std::env::set_var("RUSTYCORD_TEXT_GAMMA", TEXT_GAMMA) };
     }
     // The installer's call: register `discord://` for this executable and exit. A capture run never does.
     if std::env::args().any(|arg| arg == deep_link::ARG_REGISTER) {
@@ -441,7 +441,7 @@ fn run() -> Result<()> {
     let (mut instance, instance_error) = match instance::claim() {
         Ok(instance::Launch::Forwarded) => return Ok(()),
         Ok(instance::Launch::Unresponsive) => {
-            native_message("gravecord", instance::NOT_RESPONDING);
+            native_message("Rustycord", instance::NOT_RESPONDING);
             return Ok(());
         }
         Ok(instance::Launch::Primary(instance)) => (instance, None),
@@ -488,7 +488,7 @@ fn run() -> Result<()> {
     }
     notifications::configure_process();
     let assets_root = find_assets().context(
-        "The program files are incomplete: the app/assets folder was not found next to gravecord.exe. Reinstall gravecord.",
+        "The program files are incomplete: the app/assets folder was not found next to rustycord.exe. Reinstall Rustycord.",
     )?;
     let capture = capture_args();
 
@@ -502,7 +502,7 @@ fn run() -> Result<()> {
         // driver poll error but an interrupt (`runtime/io/driver.rs`); the one seen, OS error 1450 (no system
         // resources) under a machine-wide shortage, is outside this process: handles, threads and sockets stay flat
         // over a replayed soak and a half hour of the live client. In a release build that panic ends one worker.
-        .thread_name("gravecord-net")
+        .thread_name("rustycord-net")
         .build()?;
     // With a stored login the network starts now, beside the fonts and the window: the gateway's connection, its
     // READY and the open channel's page do not wait for the first frame.
@@ -603,7 +603,7 @@ fn run() -> Result<()> {
                         window_min_size: Some(min_size),
                         titlebar: Some(TitlebarOptions {
                             title: Some(
-                        crate::ui::plugin_hooks::title::window_base_title("gravecord").into(),
+                        crate::ui::plugin_hooks::title::window_base_title("Rustycord").into(),
                     ),
                             appears_transparent: true,
                             ..Default::default()
@@ -616,8 +616,8 @@ fn run() -> Result<()> {
                         // come at the monitor's rate, as a focused one's do, not at gpui's 30 Hz for background
                         // windows. It draws nothing while nothing changes either way.
                         inactive_frame_interval: None,
-                        // Wayland matches the window to gravecord.desktop by it, the name dc_hotkey gives the portal.
-                        app_id: Some("gravecord".into()),
+                        // Wayland matches the window to rustycord.desktop by it, the name dc_hotkey gives the portal.
+                        app_id: Some("rustycord".into()),
                         window_decorations: Some(window_frame::wanted()),
                         ..Default::default()
                     },
@@ -695,10 +695,10 @@ fn run() -> Result<()> {
                 .spawn(|| {
                     autostart::refresh_at_launch();
                 });
-            // Capture runs only: `GRAVECORD_START_FRAMES=<folder>` saves the window at fixed moments after the
+            // Capture runs only: `RUSTYCORD_START_FRAMES=<folder>` saves the window at fixed moments after the
             // process started (`start-<ms>.png`), to see what the first seconds show.
             #[cfg(feature = "capture")]
-            if let Some(folder) = std::env::var_os("GRAVECORD_START_FRAMES").map(PathBuf::from) {
+            if let Some(folder) = std::env::var_os("RUSTYCORD_START_FRAMES").map(PathBuf::from) {
                 cx.spawn(async move |cx| {
                     for at in [0u64, 100, 250, 500, 1000, 1500, 2000, 3000] {
                         let now = start_trace::now_ms();
@@ -715,7 +715,7 @@ fn run() -> Result<()> {
                                 &folder.join(format!("start-{at}.png")),
                             )
                         });
-                        tracing::debug!(target: "gravecord::start", at, taken, "start frame");
+                        tracing::debug!(target: "rustycord::start", at, taken, "start frame");
                     }
                 })
                 .detach();
@@ -876,14 +876,14 @@ mod tests {
     #[test]
     fn a_panic_entry_says_when_where_and_which_build() {
         let entry = std::thread::Builder::new()
-            .name("gravecord-net".to_owned())
+            .name("rustycord-net".to_owned())
             .spawn(|| panic_entry("panicked at x.rs:1:1:\nboom", "   0: frame"))
             .unwrap()
             .join()
             .unwrap();
         let first = entry.lines().next().unwrap();
         assert!(first.starts_with("=== 20"), "{first}");
-        assert!(first.contains(" thread gravecord-net build "), "{first}");
+        assert!(first.contains(" thread rustycord-net build "), "{first}");
         assert!(
             first.ends_with(&format!(" commit {}", crate::provenance::short())),
             "{first}"
@@ -903,9 +903,9 @@ mod tests {
         let base = scratch("assets");
         // A stray folder far above the exe, and the real one beside it.
         std::fs::create_dir_all(base.join("app/assets")).unwrap();
-        let installed = base.join("Programs/gravecord");
+        let installed = base.join("Programs/rustycord");
         std::fs::create_dir_all(&installed).unwrap();
-        let exe = installed.join("gravecord.exe");
+        let exe = installed.join("rustycord.exe");
         assert_eq!(assets_in(Some(&exe), Some(&installed), false), None);
         assert_eq!(
             assets_in(Some(&exe), Some(&installed), true),
@@ -921,7 +921,7 @@ mod tests {
         std::fs::create_dir_all(&build).unwrap();
         assert_eq!(
             assets_in(
-                Some(&build.join("gravecord.exe")),
+                Some(&build.join("rustycord.exe")),
                 Some(&base.join("target")),
                 false
             ),
@@ -929,7 +929,7 @@ mod tests {
         );
         assert_eq!(
             assets_in(
-                Some(&build.join("gravecord.exe")),
+                Some(&build.join("rustycord.exe")),
                 Some(&base.join("target")),
                 true
             ),

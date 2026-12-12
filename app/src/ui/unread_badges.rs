@@ -165,7 +165,7 @@ impl Root {
         value: &str,
         cx: &mut gpui::Context<Self>,
     ) -> String {
-        if std::env::var("GRAVECORD_NO_SETTINGS_WRITE").as_deref() != Ok("1")
+        if std::env::var("RUSTYCORD_NO_SETTINGS_WRITE").as_deref() != Ok("1")
             || (self.guild != Some(1568692564637524109) && self.capture_requests.is_none())
         {
             return "request badge preview must start in fixture guild with settings-write guard"
@@ -204,7 +204,7 @@ impl Root {
     #[cfg(feature = "capture")]
     pub(crate) fn script_badge(&mut self, words: &[&str], cx: &mut gpui::Context<Self>) -> String {
         if self.guild != Some(1568692564637524109)
-            || std::env::var("GRAVECORD_NO_SETTINGS_WRITE").as_deref() != Ok("1")
+            || std::env::var("RUSTYCORD_NO_SETTINGS_WRITE").as_deref() != Ok("1")
         {
             return "badge preview requires fixture guild and settings-write guard".into();
         }

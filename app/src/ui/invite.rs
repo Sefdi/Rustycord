@@ -1804,7 +1804,7 @@ impl Root {
         if let Some(invite) = self.invite.as_mut()
             && invite.code.is_none()
         {
-            invite.code = Some("gravecord".to_owned());
+            invite.code = Some("rustycord".to_owned());
         }
         cx.notify();
         format!("invite-target: {which}")
@@ -1817,7 +1817,7 @@ impl Root {
         if let Some(invite) = self.invite.as_mut() {
             invite.force_no_suggestions = true;
             if invite.code.is_none() {
-                invite.code = Some("gravecord".to_owned());
+                invite.code = Some("rustycord".to_owned());
             }
         }
         cx.notify();

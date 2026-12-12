@@ -280,15 +280,6 @@ pub enum Request {
         options: crate::plugins::clip_upload::Options,
         reply: Option<(Option<u64>, u64)>,
     },
-    /// Questify: completes an `ACHIEVEMENT_IN_ACTIVITY` quest via Discord OAuth2 + `<app>.discordsays.com`
-    /// (`/.proxy/acf/authorize` and `/.proxy/acf/quest/progress`) through the pinned Chromium client, then
-    /// revokes the temporary OAuth2 grant if it did not exist beforehand.
-    QuestActivityComplete {
-        key: String,
-        quest_id: String,
-        app_id: String,
-        target: u64,
-    },
     PluginCloneSticker {
         key: String,
         guild: u64,
@@ -848,13 +839,13 @@ fn note_image_timing(
     }
 }
 
-/// Capture runs only: `GRAVECORD_IMAGE_FAIL_FIRST=<key prefix>=<count>` makes the first `count` downloads of each
+/// Capture runs only: `RUSTYCORD_IMAGE_FAIL_FIRST=<key prefix>=<count>` makes the first `count` downloads of each
 /// matching picture fail, to reproduce a transport error that the retry has to survive.
 #[cfg(feature = "capture")]
 fn injected_image_failure(key: &str) -> bool {
     static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, u32>>> =
         std::sync::Mutex::new(None);
-    let Ok(spec) = std::env::var("GRAVECORD_IMAGE_FAIL_FIRST") else {
+    let Ok(spec) = std::env::var("RUSTYCORD_IMAGE_FAIL_FIRST") else {
         return false;
     };
     let Some((prefix, count)) = spec.rsplit_once('=') else {
@@ -900,15 +891,15 @@ fn http_status(error: &dc_http::Error) -> u16 {
         dc_http::Error::Transport(error) => error.status().map_or(0, |status| status.as_u16()),
         dc_http::Error::Status { status, .. } => status.as_u16(),
         dc_http::Error::RateLimited { .. } => 429,
-        dc_http::Error::Header => 0,
+        dc_http::Error::Header | dc_http::Error::InsecureEndpoint => 0,
     }
 }
 
-/// Capture runs only: `GRAVECORD_IMAGE_FAIL_STATUS=<status>` gives the injected failures that HTTP status (0, a
+/// Capture runs only: `RUSTYCORD_IMAGE_FAIL_STATUS=<status>` gives the injected failures that HTTP status (0, a
 /// transport error, when unset).
 #[cfg(feature = "capture")]
 fn injected_image_status() -> u16 {
-    std::env::var("GRAVECORD_IMAGE_FAIL_STATUS")
+    std::env::var("RUSTYCORD_IMAGE_FAIL_STATUS")
         .ok()
         .and_then(|status| status.parse().ok())
         .unwrap_or(0)
@@ -1210,7 +1201,7 @@ fn friend_cloud_png(
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_millis());
-    let dir = std::env::temp_dir().join(format!("gravecord-friendcloud-{stamp}"));
+    let dir = std::env::temp_dir().join(format!("rustycord-friendcloud-{stamp}"));
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join("affinities-cloud.png");
     std::fs::write(&path, png).ok()?;
@@ -1336,7 +1327,7 @@ fn account_route(route: &str) -> bool {
         || path == "/hub-waitlist/signup"
 }
 
-/// What an inert run (`GRAVECORD_INERT=1`, capture feature) does with a request from the UI.
+/// What an inert run (`RUSTYCORD_INERT=1`, capture feature) does with a request from the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Inert {
     Allow,
@@ -1388,7 +1379,6 @@ impl Request {
             Request::PluginRpcAssets { .. } => "PluginRpcAssets",
             Request::PluginCloneSticker { .. } => "PluginCloneSticker",
             Request::PluginClipUpload { .. } => "PluginClipUpload",
-            Request::QuestActivityComplete { .. } => "QuestActivityComplete",
             Request::ResolveRedirect { .. } => "ResolveRedirect",
             Request::PluginProbeUrl { .. } => "PluginProbeUrl",
             Request::Typing { .. } => "Typing",
@@ -1510,7 +1500,6 @@ impl Request {
             | Request::PluginCloneSticker { .. }
             | Request::PluginRpcAssets { .. }
             | Request::PluginClipUpload { .. }
-            | Request::QuestActivityComplete { .. }
             | Request::PluginAddAttachments { .. }
             | Request::PluginFileUpload { .. }
             | Request::PluginFileUploadCancel { .. }
@@ -1621,14 +1610,6 @@ pub(crate) fn inert_refuses(request: &Request, updates: &mpsc::UnboundedSender<U
                 body,
             });
         }
-        Request::QuestActivityComplete { key, quest_id, .. } => {
-            let body =
-                json!({"ok": false, "quest_id": quest_id, "error": "refused", "refused": true});
-            let _ = updates.send(Update::Fetched {
-                key: key.clone(),
-                body,
-            });
-        }
         Request::PluginService { key, .. }
         | Request::PluginSongSpotlightHttp { key, .. } => {
             let _ = updates.send(Update::Fetched {
@@ -1677,7 +1658,7 @@ pub(crate) fn inert_refuses(request: &Request, updates: &mpsc::UnboundedSender<U
 }
 
 /// A harness run (the `capture` feature, or `--capture`) never writes to the account by accident: such a request is
-/// refused here, whatever the caller checked, unless the run says `GRAVECORD_ALLOW_ACCOUNT_WRITE=1`. A settings write
+/// refused here, whatever the caller checked, unless the run says `RUSTYCORD_ALLOW_ACCOUNT_WRITE=1`. A settings write
 /// with no settings in it is refused in every build: the server would replace the whole message with nothing.
 fn account_write_refused(
     capture: bool,
@@ -1695,7 +1676,7 @@ fn account_write_refused(
 }
 
 /// A harness run never rings anyone's device: `POST /channels/<id>/call/ring` and `.../call/stop-ringing` are
-/// refused here, whatever the caller checked, unless the environment says `GRAVECORD_ALLOW_RING=1`.
+/// refused here, whatever the caller checked, unless the environment says `RUSTYCORD_ALLOW_RING=1`.
 fn ring_refused(capture: bool, allowed: bool, method: &reqwest::Method, route: &str) -> bool {
     if !capture || allowed || method == reqwest::Method::GET {
         return false;
@@ -1705,7 +1686,7 @@ fn ring_refused(capture: bool, allowed: bool, method: &reqwest::Method, route: &
 }
 
 fn refuses_ring(method: &reqwest::Method, route: &str) -> bool {
-    let allowed = std::env::var("GRAVECORD_ALLOW_RING").as_deref() == Ok("1");
+    let allowed = std::env::var("RUSTYCORD_ALLOW_RING").as_deref() == Ok("1");
     ring_refused(crate::storage::is_capture_run(), allowed, method, route)
 }
 
@@ -1716,7 +1697,7 @@ pub(crate) fn refuses_in_capture(method: &reqwest::Method, route: &str) -> bool 
 }
 
 fn refuses_account_write(method: &reqwest::Method, route: &str, body: Option<&Value>) -> bool {
-    let allowed = std::env::var("GRAVECORD_ALLOW_ACCOUNT_WRITE").as_deref() == Ok("1");
+    let allowed = std::env::var("RUSTYCORD_ALLOW_ACCOUNT_WRITE").as_deref() == Ok("1");
     account_write_refused(
         crate::storage::is_capture_run(),
         allowed,
@@ -3537,34 +3518,6 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     let _ = updates.send(Update::Fetched { key, body });
                 });
             }
-            Request::QuestActivityComplete {
-                key,
-                quest_id,
-                app_id,
-                target,
-            } => {
-                if crate::inert::on()
-                    || refuses_account_write(&reqwest::Method::POST, "/oauth2/authorize", None)
-                {
-                    warn!("quest activity auto-complete refused in this run");
-                    let _ = updates.send(Update::Fetched {
-                        key,
-                        body: json!({
-                            "ok": false,
-                            "quest_id": quest_id,
-                            "error": "refused",
-                            "refused": true,
-                        }),
-                    });
-                    continue;
-                }
-                tokio::spawn(async move {
-                    let body =
-                        quest_activity_complete_flow(&client, &quest_id, &app_id, target, None)
-                            .await;
-                    let _ = updates.send(Update::Fetched { key, body });
-                });
-            }
             Request::PluginCloneSticker {
                 key,
                 guild,
@@ -4737,8 +4690,11 @@ pub fn is_fetch_failure(body: &Value) -> bool {
 
 /// Fetches `url` and writes it into the Downloads folder under a free name; returns the saved file name on success.
 async fn save_download(url: &str, filename: &str) -> Option<String> {
+    if !valid_download_name(filename) {
+        warn!("download not saved: invalid file name");
+        return None;
+    }
     let folder = crate::storage::home_dir().map(|home| home.join("Downloads"))?;
-    let _ = std::fs::create_dir_all(&folder);
     let bytes = match dc_http::download::get(url, dc_http::download::Fetch::default()).await {
         Ok(file) => file.bytes,
         Err(error) => {
@@ -4746,15 +4702,8 @@ async fn save_download(url: &str, filename: &str) -> Option<String> {
             return None;
         }
     };
-    let target = free_name(&folder, filename, |path| path.exists());
-    match std::fs::write(&target, &bytes) {
-        Ok(()) => {
-            let name = target
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| filename.to_owned());
-            Some(name)
-        }
+    match save_download_file(&folder, filename, &bytes) {
+        Ok(name) => Some(name),
         Err(error) => {
             warn!("download not saved: {error}");
             None
@@ -4791,6 +4740,10 @@ async fn save_all_into(
     let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
     let mut set = tokio::task::JoinSet::new();
     for (index, (sources, name)) in files.into_iter().enumerate() {
+        if !valid_download_name(&name) {
+            warn!("attachment skipped: invalid download file name");
+            continue;
+        }
         let limit = limit.clone();
         set.spawn(async move {
             let _permit = limit.acquire_owned().await.ok()?;
@@ -4817,9 +4770,8 @@ async fn save_all_into(
             (archive.to_owned(), crate::plugins::zip::stored(&files))
         }
     };
-    let target = free_name(folder, &name, |path| path.exists());
-    match std::fs::write(&target, &bytes) {
-        Ok(()) => fetched.len(),
+    match save_download_file(folder, &name, &bytes) {
+        Ok(_) => fetched.len(),
         Err(error) => {
             warn!("attachments not saved: {error}");
             0
@@ -4879,23 +4831,78 @@ fn cached_image_bytes(key: &str, lottie_still: bool, bytes: Vec<u8>) -> Option<V
     }
 }
 
-/// `name`, or `name (1)`, `name (2)` ... until `taken` says the path is free.
-fn free_name(
+fn valid_download_name(filename: &str) -> bool {
+    if filename.is_empty()
+        || filename.encode_utf16().count() > 255
+        || filename.ends_with(['.', ' '])
+        || filename.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
+    {
+        return false;
+    }
+
+    let stem = filename
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    !stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|port| {
+            matches!(
+                port,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+fn save_download_file(
     folder: &std::path::Path,
     filename: &str,
-    taken: impl Fn(&std::path::Path) -> bool,
-) -> std::path::PathBuf {
-    let (stem, extension) = match filename.rsplit_once('.') {
-        Some((stem, extension)) => (stem.to_owned(), format!(".{extension}")),
-        None => (filename.to_owned(), String::new()),
-    };
-    let mut target = folder.join(filename);
-    let mut copy = 1;
-    while taken(&target) {
-        target = folder.join(format!("{stem} ({copy}){extension}"));
-        copy += 1;
+    bytes: &[u8],
+) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Write as _};
+
+    if !valid_download_name(filename) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid download file name",
+        ));
     }
-    target
+
+    std::fs::create_dir_all(folder)?;
+    let mut staged = tempfile::NamedTempFile::new_in(folder)?;
+    staged.write_all(bytes)?;
+
+    let (stem, extension) = filename
+        .rfind('.')
+        .map_or((filename, ""), |dot| filename.split_at(dot));
+    let mut name = filename.to_owned();
+    let mut copy = 1;
+    loop {
+        let target = folder.join(&name);
+        match staged.persist_noclobber(&target) {
+            Ok(_) => return Ok(name),
+            Err(error)
+                if error.error.kind() == ErrorKind::AlreadyExists
+                    || (error.error.kind() == ErrorKind::PermissionDenied && target.is_dir()) =>
+            {
+                staged = error.file;
+                name = format!("{stem} ({copy}){extension}");
+                copy += 1;
+            }
+            Err(error) => return Err(error.error),
+        }
+    }
 }
 
 /// The payloads of op 8 for a query, or for a list of ids (100 per request): `{guild_id, query, limit, user_ids,
@@ -5155,126 +5162,6 @@ async fn translate_plus(
     Some(json!({"src": src, "text": out}))
 }
 
-/// Finds an existing OAuth2 grant ID for `app_id` via `GET /oauth2/tokens`.
-async fn find_oauth2_grant_id(client: &Client, app_id: &str) -> Result<Option<String>, String> {
-    let body = client
-        .get("/oauth2/tokens")
-        .await
-        .map_err(|e| format!("failed to read oauth2 grants: {e}"))?;
-    let Some(grants) = body.as_array() else {
-        return Err("invalid application authorization response".to_owned());
-    };
-    for grant in grants {
-        let Some(id) = grant["id"].as_str().filter(|s| !s.is_empty()) else {
-            return Err("invalid application authorization entry".to_owned());
-        };
-        let Some(grant_app) = grant["application"]["id"].as_str() else {
-            return Err("invalid application authorization entry".to_owned());
-        };
-        if grant_app == app_id {
-            return Ok(Some(id.to_owned()));
-        }
-    }
-    Ok(None)
-}
-
-/// Questify: runs the full `ACHIEVEMENT_IN_ACTIVITY` flow through `client`:
-/// 1. Check existing grant via `GET /oauth2/tokens`.
-/// 2. Authorize via `POST /oauth2/authorize?client_id={app_id}&response_type=code&scope=identify%20applications.entitlements&state=`.
-/// 3. Best-effort proxy ticket via `POST /applications/{app_id}/proxy-ticket`.
-/// 4. Exchange code & submit progress on `<app_id>.discordsays.com` (or `activity_origin` in tests).
-/// 5. Revoke temporary grant via `DELETE /oauth2/tokens/{grant_id}` if it was newly created.
-async fn quest_activity_complete_flow(
-    client: &Client,
-    quest_id: &str,
-    app_id: &str,
-    target: u64,
-    activity_origin: Option<&str>,
-) -> Value {
-    let had_authorization = match find_oauth2_grant_id(client, app_id).await {
-        Ok(grant) => grant.is_some(),
-        Err(error) => {
-            return json!({"ok": false, "quest_id": quest_id, "error": error});
-        }
-    };
-
-    let mut authorization_succeeded = false;
-    let outcome: Result<(), String> = async {
-        let route = format!(
-            "/oauth2/authorize?client_id={app_id}&response_type=code&scope=identify%20applications.entitlements&state="
-        );
-        let auth_resp = client
-            .post(&route, &json!({"authorize": true}))
-            .await
-            .map_err(|e| format!("oauth2 authorize failed: {e}"))?;
-        let location = auth_resp["location"]
-            .as_str()
-            .ok_or_else(|| "oauth2 authorize returned no redirect location".to_owned())?;
-        let auth_code = reqwest::Url::parse(location)
-            .ok()
-            .and_then(|url| {
-                url.query_pairs()
-                    .find(|(k, _)| k == "code")
-                    .map(|(_, v)| v.into_owned())
-            })
-            .filter(|c| !c.is_empty())
-            .ok_or_else(|| "oauth2 authorize returned no code".to_owned())?;
-        authorization_succeeded = true;
-
-        let proxy_ticket = client
-            .post(&format!("/applications/{app_id}/proxy-ticket"), &json!({}))
-            .await
-            .ok()
-            .and_then(|v| v["ticket"].as_str().map(str::to_owned));
-
-        match activity_origin {
-            Some(origin) => {
-                client
-                    .quest_activity_complete_at(
-                        origin,
-                        app_id,
-                        quest_id,
-                        &auth_code,
-                        target,
-                        proxy_ticket.as_deref(),
-                    )
-                    .await?;
-            }
-            None => {
-                client
-                    .quest_activity_complete(
-                        app_id,
-                        quest_id,
-                        &auth_code,
-                        target,
-                        proxy_ticket.as_deref(),
-                    )
-                    .await?;
-            }
-        }
-        Ok(())
-    }
-    .await;
-
-    if authorization_succeeded
-        && !had_authorization
-        && let Ok(Some(grant_id)) = find_oauth2_grant_id(client, app_id).await
-    {
-        let _ = client
-            .request(
-                reqwest::Method::DELETE,
-                &format!("/oauth2/tokens/{grant_id}"),
-                None,
-            )
-            .await;
-    }
-
-    match outcome {
-        Ok(()) => json!({"ok": true, "quest_id": quest_id}),
-        Err(error) => json!({"ok": false, "quest_id": quest_id, "error": error}),
-    }
-}
-
 async fn translate_ext(
     client: &Client,
     service: crate::plugins::translate_ext::TranslateService,
@@ -5472,7 +5359,7 @@ async fn send_xsoverlay(prefer_udp: bool, ws_port: u16, payload: String) {
         }
         return;
     }
-    let url = format!("ws://127.0.0.1:{ws_port}/?client=gravecord");
+    let url = format!("ws://127.0.0.1:{ws_port}/?client=rustycord");
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async move {
         use futures_util::SinkExt as _;
         if let Ok((mut stream, _)) = tokio_tungstenite::connect_async(&url).await {
@@ -5970,25 +5857,31 @@ Connection: close
                 );
             }
         });
-        let folder = std::env::temp_dir().join(format!("gc-download-all-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path();
+        std::fs::write(folder.join("attachments-1.zip"), b"existing archive").unwrap();
+        std::fs::write(folder.join("b.txt"), b"existing file").unwrap();
         let url = |path: &str| format!("{base}{path}");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let saved = runtime.block_on(super::save_all_into(
-            &folder,
+            folder,
             vec![
                 (vec![url("/missing"), url("/a")], "a.txt".to_owned()),
                 (vec![url("/b")], "b.txt".to_owned()),
                 (vec![url("/missing")], "c.txt".to_owned()),
+                (vec![url("/a")], "CON.txt".to_owned()),
             ],
             "attachments-1.zip",
         ));
         assert_eq!(saved, 2);
-        let zip = std::fs::read(folder.join("attachments-1.zip")).unwrap();
+        assert_eq!(
+            std::fs::read(folder.join("attachments-1.zip")).unwrap(),
+            b"existing archive"
+        );
+        let zip = std::fs::read(folder.join("attachments-1 (1).zip")).unwrap();
         assert_eq!(
             zip,
             crate::plugins::zip::stored(&[
@@ -5997,20 +5890,23 @@ Connection: close
             ])
         );
         let one = runtime.block_on(super::save_all_into(
-            &folder,
+            folder,
             vec![(vec![url("/b")], "b.txt".to_owned())],
             "attachments-2.zip",
         ));
         assert_eq!(one, 1);
-        assert_eq!(std::fs::read(folder.join("b.txt")).unwrap(), b"BB");
+        assert_eq!(
+            std::fs::read(folder.join("b.txt")).unwrap(),
+            b"existing file"
+        );
+        assert_eq!(std::fs::read(folder.join("b (1).txt")).unwrap(), b"BB");
         assert!(!folder.join("attachments-2.zip").exists());
         let none = runtime.block_on(super::save_all_into(
-            &folder,
+            folder,
             vec![(vec![url("/missing")], "c.txt".to_owned())],
             "attachments-3.zip",
         ));
         assert_eq!(none, 0);
-        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -6494,28 +6390,62 @@ mod fetch_failure_tests {
 
 #[cfg(test)]
 mod download_tests {
-    use super::free_name;
-    use std::path::{Path, PathBuf};
+    use super::{save_download_file, valid_download_name};
 
     #[test]
-    fn a_taken_name_gets_a_counter_before_the_extension() {
-        let taken: Vec<PathBuf> = ["a/cat.png", "a/cat (1).png"]
-            .iter()
-            .map(PathBuf::from)
-            .collect();
-        let free = |path: &Path| taken.iter().any(|known| known == path);
-        assert_eq!(
-            free_name(Path::new("a"), "dog.png", free),
-            PathBuf::from("a/dog.png")
-        );
-        assert_eq!(
-            free_name(Path::new("a"), "cat.png", free),
-            PathBuf::from("a/cat (2).png")
-        );
-        assert_eq!(
-            free_name(Path::new("a"), "cat", |_| false),
-            PathBuf::from("a/cat")
-        );
+    fn download_names_are_single_windows_file_components() {
+        for name in ["cat.png", "notes", "каталог.txt", ".env", "COM10.txt"] {
+            assert!(valid_download_name(name), "{name:?}");
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "photos/cat.png",
+            "photos\\cat.png",
+            "C:notes.txt",
+            "cat.png ",
+            "notes.",
+            "a\0b.txt",
+            "a?.txt",
+            "con.txt",
+            "lpt9.log",
+            "COM².log",
+            "NUL .txt",
+        ] {
+            assert!(!valid_download_name(name), "{name:?}");
+        }
+        assert!(valid_download_name(&"a".repeat(255)));
+        assert!(!valid_download_name(&"a".repeat(256)));
+    }
+
+    #[test]
+    fn concurrent_downloads_save_each_copy_without_replacing_the_existing_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path();
+        std::fs::write(folder.join("cat.png"), b"existing").unwrap();
+        std::fs::create_dir(folder.join("cat (1).png")).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let mut names = std::thread::scope(|scope| {
+            let barrier = &barrier;
+            let save = |bytes: &'static [u8]| {
+                scope.spawn(move || {
+                    barrier.wait();
+                    save_download_file(folder, "cat.png", bytes).unwrap()
+                })
+            };
+            let first = save(b"first");
+            let second = save(b"second");
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        names.sort_unstable();
+        assert_eq!(names, ["cat (2).png", "cat (3).png"]);
+        assert_eq!(std::fs::read(folder.join("cat.png")).unwrap(), b"existing");
+        assert!(folder.join("cat (1).png").is_dir());
+        let mut contents = names.map(|name| std::fs::read(folder.join(name)).unwrap());
+        contents.sort_unstable();
+        assert_eq!(contents, [b"first".to_vec(), b"second".to_vec()]);
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 4);
     }
 }
 
@@ -6709,10 +6639,10 @@ mod sheet_tests {
         }
     }
 
-    /// The real sheets, when `GRAVECORD_TEST_SHEETS` names their files (`;` between them, each `path,count,columns`).
+    /// The real sheets, when `RUSTYCORD_TEST_SHEETS` names their files (`;` between them, each `path,count,columns`).
     #[test]
     fn the_emoji_sheets_cut_as_before() {
-        let Ok(list) = std::env::var("GRAVECORD_TEST_SHEETS") else {
+        let Ok(list) = std::env::var("RUSTYCORD_TEST_SHEETS") else {
             return;
         };
         for item in list.split(';').filter(|item| !item.is_empty()) {
@@ -6723,129 +6653,6 @@ mod sheet_tests {
             let cells = sheet_cells(&bytes, count, columns, "sprite").unwrap();
             assert_eq!(decoded(&cells), cut_whole(&bytes, count, columns), "{item}");
         }
-    }
-
-    #[test]
-    fn quest_activity_complete_flow_authorizes_completes_and_cleans_up_grant() {
-        use super::{Client, Identity, Token, quest_activity_complete_flow};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let base = format!("http://{address}");
-            let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-            let granted = Arc::new(AtomicBool::new(false));
-            let seen_srv = seen.clone();
-            let granted_srv = granted.clone();
-
-            let server = tokio::spawn(async move {
-                while let Ok((mut stream, _)) = listener.accept().await {
-                    let seen_conn = seen_srv.clone();
-                    let granted_conn = granted_srv.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            let mut raw = Vec::new();
-                            let mut buf = [0_u8; 4096];
-                            let header_end = loop {
-                                let Ok(n) = stream.read(&mut buf).await else {
-                                    return;
-                                };
-                                if n == 0 {
-                                    return;
-                                }
-                                raw.extend_from_slice(&buf[..n]);
-                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                                    break pos + 4;
-                                }
-                            };
-                            let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
-                            let content_length: usize = head
-                                .lines()
-                                .find_map(|line| {
-                                    let (k, v) = line.split_once(':')?;
-                                    k.eq_ignore_ascii_case("content-length")
-                                        .then(|| v.trim().parse().ok())?
-                                })
-                                .unwrap_or(0);
-                            while raw.len() < header_end + content_length {
-                                let Ok(n) = stream.read(&mut buf).await else {
-                                    return;
-                                };
-                                if n == 0 {
-                                    break;
-                                }
-                                raw.extend_from_slice(&buf[..n]);
-                            }
-                            let first_line = head.lines().next().unwrap_or("").to_owned();
-                            seen_conn.lock().unwrap().push(first_line.clone());
-
-                            let (status, body) = if first_line.starts_with("GET /oauth2/tokens ") {
-                                if granted_conn.load(Ordering::SeqCst) {
-                                    (
-                                        "200 OK",
-                                        r#"[{"id":"grant-99","application":{"id":"123456789012345678"}}]"#,
-                                    )
-                                } else {
-                                    ("200 OK", "[]")
-                                }
-                            } else if first_line.starts_with("POST /oauth2/authorize?") {
-                                granted_conn.store(true, Ordering::SeqCst);
-                                (
-                                    "200 OK",
-                                    r#"{"location":"https://123456789012345678.discordsays.com/?code=code_abc"}"#,
-                                )
-                            } else if first_line
-                                .starts_with("POST /applications/123456789012345678/proxy-ticket ")
-                            {
-                                ("200 OK", r#"{"ticket":"ticket_xyz"}"#)
-                            } else if first_line.starts_with("POST /.proxy/acf/authorize ") {
-                                ("200 OK", r#"{"token":"jwt.tok.ok"}"#)
-                            } else if first_line.starts_with("POST /.proxy/acf/quest/progress ") {
-                                ("200 OK", r#"{"status":"ok"}"#)
-                            } else if first_line.starts_with("DELETE /oauth2/tokens/grant-99 ") {
-                                ("204 No Content", "")
-                            } else {
-                                ("404 Not Found", r#"{"error":"unexpected"}"#)
-                            };
-                            let reply = format!(
-                                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
-                                body.len()
-                            );
-                            if stream.write_all(reply.as_bytes()).await.is_err() {
-                                return;
-                            }
-                        }
-                    });
-                }
-            });
-
-            let client = Client::new(Token::new("fixture"), Identity::new())
-                .unwrap()
-                .with_api_base(base.clone());
-            let result = quest_activity_complete_flow(
-                &client,
-                "987654321098765432",
-                "123456789012345678",
-                10,
-                Some(&base),
-            )
-            .await;
-            assert_eq!(result["ok"], true, "{result}");
-            server.abort();
-
-            let calls = seen.lock().unwrap();
-            assert_eq!(calls.len(), 7, "{calls:?}");
-            assert!(calls[0].starts_with("GET /oauth2/tokens "));
-            assert!(calls[1].starts_with("POST /oauth2/authorize?"));
-            assert!(calls[2].starts_with("POST /applications/123456789012345678/proxy-ticket "));
-            assert!(calls[3].starts_with("POST /.proxy/acf/authorize "));
-            assert!(calls[4].starts_with("POST /.proxy/acf/quest/progress "));
-            assert!(calls[5].starts_with("GET /oauth2/tokens "));
-            assert!(calls[6].starts_with("DELETE /oauth2/tokens/grant-99 "));
-        });
     }
 
     #[test]

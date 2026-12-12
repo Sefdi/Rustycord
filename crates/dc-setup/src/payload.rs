@@ -21,8 +21,8 @@ const HASH_LEN: usize = 32;
 /// Hash, length and magic.
 const TAIL_LEN: usize = HASH_LEN + 8 + 8;
 
-pub const DAMAGED: &str = "The setup file is damaged: its contents do not match the checksum stored in it. Download gravecord-setup.exe again.";
-pub const OLD_FORMAT: &str = "This setup file was packaged by an older version and cannot be verified. Download gravecord-setup.exe again.";
+pub const DAMAGED: &str = "The setup file is damaged: its contents do not match the checksum stored in it. Download rustycord-setup.exe again.";
+pub const OLD_FORMAT: &str = "This setup file was packaged by an older version and cannot be verified. Download rustycord-setup.exe again.";
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Entry {
@@ -256,10 +256,10 @@ pub fn load(path: &Path) -> Result<Loaded> {
     }
 }
 
-/// Collects `gravecord.exe` and every file under `app/assets` for the payload.
+/// Collects `rustycord.exe` and every file under `app/assets` for the payload.
 pub fn collect(exe: &Path, assets: &Path) -> Result<Vec<Entry>> {
     let mut entries = vec![Entry {
-        path: "gravecord.exe".into(),
+        path: "rustycord.exe".into(),
         data: std::fs::read(exe)?,
     }];
     let mut files = Vec::new();
@@ -299,7 +299,7 @@ mod tests {
             version: "1.2.3".into(),
             entries: vec![
                 Entry {
-                    path: "gravecord.exe".into(),
+                    path: "rustycord.exe".into(),
                     data: vec![7; 5000],
                 },
                 Entry {
@@ -435,7 +435,7 @@ mod tests {
         let archive = Archive {
             version: "0.0.0-nightly.202611171830".into(),
             entries: vec![Entry {
-                path: "gravecord.exe".into(),
+                path: "rustycord.exe".into(),
                 data: b"app".to_vec(),
             }],
         };
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(stub_len(&signed), 7);
         let dir = std::env::temp_dir().join(format!("gc-signed-setup-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("gravecord-setup.exe");
+        let path = dir.join("rustycord-setup.exe");
         std::fs::write(&path, &signed).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.archive, Some(archive));
@@ -461,7 +461,7 @@ mod tests {
         let archive = Archive {
             version: "0.3.1".into(),
             entries: vec![Entry {
-                path: "gravecord.exe".into(),
+                path: "rustycord.exe".into(),
                 data: b"app".to_vec(),
             }],
         };
@@ -473,7 +473,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("gc-authenticode-setup-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("gravecord-setup.exe");
+        let path = dir.join("rustycord-setup.exe");
         std::fs::write(&path, &signed).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.archive, Some(archive));

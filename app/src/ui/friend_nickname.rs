@@ -163,7 +163,7 @@ impl Root {
         };
         let text = dialog.input.read(cx).text();
         let nickname = (!(dialog.reset && text.is_empty())).then_some(text);
-        let writes_allowed = std::env::var("GRAVECORD_NO_SETTINGS_WRITE").as_deref() != Ok("1");
+        let writes_allowed = std::env::var("RUSTYCORD_NO_SETTINGS_WRITE").as_deref() != Ok("1");
         let Some(request) = patch(dialog.user, dialog.key.clone(), nickname, writes_allowed) else {
             if !writes_allowed {
                 tracing::info!("friend nickname write suppressed by settings-write guard");
@@ -318,7 +318,7 @@ impl Root {
     #[cfg(feature = "capture")]
     pub(crate) fn script_nickname_preview(&mut self, mode: &str, cx: &mut Context<Self>) -> String {
         if (self.channel != Some(FIXTURE_DM) && !self.capture_friend_nickname)
-            || std::env::var("GRAVECORD_NO_SETTINGS_WRITE").as_deref() != Ok("1")
+            || std::env::var("RUSTYCORD_NO_SETTINGS_WRITE").as_deref() != Ok("1")
         {
             return "nickname preview requires fixture DM and settings-write guard".into();
         }

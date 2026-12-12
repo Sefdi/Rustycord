@@ -550,9 +550,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the pinned clip path in GRAVECORD_SPINNER_TEST_FILE"]
+    #[ignore = "requires the pinned clip path in RUSTYCORD_SPINNER_TEST_FILE"]
     fn pinned_clip_has_visible_frames() {
-        let file = std::env::var("GRAVECORD_SPINNER_TEST_FILE").unwrap();
+        let file = std::env::var("RUSTYCORD_SPINNER_TEST_FILE").unwrap();
         let clip = decode(&std::fs::read(file).unwrap()).unwrap();
         assert_eq!((clip.width, clip.height), (400, 400));
         assert_eq!(clip.frames.len(), 64);
@@ -669,7 +669,7 @@ mod cache_tests {
 
     #[test]
     fn a_cache_write_replaces_the_file_whole_and_leaves_no_temporary() {
-        let dir = std::env::temp_dir().join(format!("gravecord-spinner-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rustycord-spinner-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("clip.mp4");
         write_atomic(&path, b"first").unwrap();

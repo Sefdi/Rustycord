@@ -62,7 +62,7 @@ fn classes() -> String {
     format!("alloc_mb=[{} {} {} {}]", mb(0), mb(1), mb(2), mb(3))
 }
 
-/// With `GRAVECORD_HEAP_PROFILE=1` the allocator remembers a sample of live allocations with the stack that made
+/// With `RUSTYCORD_HEAP_PROFILE=1` the allocator remembers a sample of live allocations with the stack that made
 /// them: one for about every `INTERVAL` bytes allocated, and every allocation of at least that size, until it is
 /// freed. A sample stands for `max(size, INTERVAL)` bytes.
 const INTERVAL: usize = 32 * 1024;
@@ -81,7 +81,7 @@ thread_local! {
 
 /// Starts the heap profile when the environment asks for it.
 pub fn start_heap_profile() {
-    if std::env::var_os("GRAVECORD_HEAP_PROFILE").is_some() {
+    if std::env::var_os("RUSTYCORD_HEAP_PROFILE").is_some() {
         PROFILE.store(true, Ordering::Relaxed);
     }
 }
@@ -207,8 +207,8 @@ pub fn big_allocations() -> Vec<String> {
         rendered
     };
     let _ = INSIDE.try_with(|inside| inside.set(true));
-    // `GRAVECORD_HEAP_DEPTH`: how many frames name a group (6), more to tell apart the callers of a shared helper.
-    let depth = std::env::var("GRAVECORD_HEAP_DEPTH")
+    // `RUSTYCORD_HEAP_DEPTH`: how many frames name a group (6), more to tell apart the callers of a shared helper.
+    let depth = std::env::var("RUSTYCORD_HEAP_DEPTH")
         .ok()
         .and_then(|depth| depth.parse().ok())
         .unwrap_or(6);
@@ -219,8 +219,8 @@ pub fn big_allocations() -> Vec<String> {
             .filter(|line| !line.trim_start().starts_with("at "))
             .map(|line| line.split_once(':').map_or(line, |(_, rest)| rest).trim())
             .filter(|frame| {
-                !(frame.starts_with("gravecord::perf::")
-                    || frame.starts_with("<gravecord::perf::")
+                !(frame.starts_with("rustycord::perf::")
+                    || frame.starts_with("<rustycord::perf::")
                     || frame.starts_with("alloc::")
                     || frame.starts_with("core::")
                     || frame.starts_with("std::")
@@ -477,11 +477,11 @@ pub fn build_totals() -> (u64, f64, u64, f64) {
     )
 }
 
-/// Whether the run asked for the behaviour a fix replaced (`GRAVECORD_PERF_LEGACY=members,blink,badge`), so a
+/// Whether the run asked for the behaviour a fix replaced (`RUSTYCORD_PERF_LEGACY=members,blink,badge`), so a
 /// before and an after can be measured with one binary.
 pub fn legacy(name: &str) -> bool {
     static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| std::env::var("GRAVECORD_PERF_LEGACY").unwrap_or_default())
+    LIST.get_or_init(|| std::env::var("RUSTYCORD_PERF_LEGACY").unwrap_or_default())
         .split(',')
         .any(|item| item == name)
 }

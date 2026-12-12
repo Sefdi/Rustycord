@@ -73,7 +73,7 @@ pub fn featured_fonts() -> Vec<GoogleFontEntry> {
 
 pub fn external_cache_dir() -> PathBuf {
     crate::fonts::cache_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("gravecord-fonts"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("rustycord-fonts"))
         .join("external")
 }
 

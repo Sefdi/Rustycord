@@ -84,7 +84,7 @@ fn now_ms() -> i64 {
 
 /// The stamped copies live here until the upload is answered or the dialog closes.
 fn temp_folder() -> PathBuf {
-    std::env::temp_dir().join("gravecord-clip-upload")
+    std::env::temp_dir().join("rustycord-clip-upload")
 }
 
 fn remove_copy(picked: Option<Picked>) {

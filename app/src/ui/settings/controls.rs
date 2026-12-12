@@ -315,13 +315,13 @@ impl Root {
 
 /// Whether the system is set to its light theme: on Windows the `AppsUseLightTheme` registry value, on Linux the
 /// desktop's `color-scheme` from the Settings portal (GNOME, KDE and others; none for "no preference"), read every few
-/// seconds by a thread that starts with the first call. `GRAVECORD_DEVICE_THEME=light|dark` stands in for it in a
+/// seconds by a thread that starts with the first call. `RUSTYCORD_DEVICE_THEME=light|dark` stands in for it in a
 /// harness run.
 pub(super) fn device_light() -> Option<bool> {
     use std::sync::atomic::{AtomicU8, Ordering};
     static STATE: AtomicU8 = AtomicU8::new(2);
     static STARTED: std::sync::Once = std::sync::Once::new();
-    if let Ok(forced) = std::env::var("GRAVECORD_DEVICE_THEME") {
+    if let Ok(forced) = std::env::var("RUSTYCORD_DEVICE_THEME") {
         return Some(forced == "light");
     }
     #[cfg(windows)]

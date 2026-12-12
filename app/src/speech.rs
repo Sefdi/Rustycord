@@ -9,9 +9,9 @@ use std::time::Duration;
 /// Calls made while the voice is silent (capture builds), oldest first.
 static SPOKEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Capture builds and runs with `GRAVECORD_SILENT_SPEECH` never reach the system voice.
+/// Capture builds and runs with `RUSTYCORD_SILENT_SPEECH` never reach the system voice.
 fn silent() -> bool {
-    cfg!(feature = "capture") || std::env::var_os("GRAVECORD_SILENT_SPEECH").is_some()
+    cfg!(feature = "capture") || std::env::var_os("RUSTYCORD_SILENT_SPEECH").is_some()
 }
 
 /// The recorded calls, for the harness.

@@ -414,11 +414,11 @@ mod tests {
     }
 
     /// The account settings of a recorded READY read and write back unchanged:
-    /// `GRAVECORD_REPLAY_READY=<gateway.jsonl> cargo test -p dc-proto recorded -- --ignored`.
+    /// `RUSTYCORD_REPLAY_READY=<gateway.jsonl> cargo test -p dc-proto recorded -- --ignored`.
     #[test]
     #[ignore]
     fn recorded_settings_write_back_unchanged() {
-        let Ok(path) = std::env::var("GRAVECORD_REPLAY_READY") else {
+        let Ok(path) = std::env::var("RUSTYCORD_REPLAY_READY") else {
             return;
         };
         let text = std::fs::read_to_string(path).unwrap();

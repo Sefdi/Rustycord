@@ -84,7 +84,7 @@ fn scratch_file(name: &str, bytes: &[u8]) -> Option<std::path::PathBuf> {
         .ok()?
         .as_nanos();
     let dir = std::env::temp_dir()
-        .join("gravecord-quoter")
+        .join("rustycord-quoter")
         .join(nanos.to_string());
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(name);

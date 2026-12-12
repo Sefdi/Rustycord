@@ -558,7 +558,7 @@ impl Root {
         };
         self.app_sub_cancel_modal = Some(AppSubCancelModal {
             app_name: "Midjourney Pro".to_owned(),
-            guild_name: Some("gravecord fixture".to_owned()),
+            guild_name: Some("rustycord fixture".to_owned()),
             scope: AppSubCancelScope::Guild,
             period_end_label: "Dec 31, 2026".to_owned(),
             benefits: vec![

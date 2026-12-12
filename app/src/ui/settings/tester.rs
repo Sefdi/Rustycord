@@ -1,4 +1,4 @@
-//! Updates and Report a Bug, in the Gravecord group of the settings sidebar. Not part of the pinned client (its updater
+//! Updates and Report a Bug, in the Rustycord group of the settings sidebar. Not part of the pinned client (its updater
 //! has no page: the title bar button is all it shows), so there is no capture to match: the pages are built from the
 //! settings layer's own pieces (headings, rows, radio dots, buttons, tokens) so they read as part of it.
 //!
@@ -17,9 +17,6 @@ use std::path::{Path, PathBuf};
 pub(crate) fn issues_url() -> String {
     format!("{}/issues/new", updater::repository().trim_end_matches('/'))
 }
-
-/// Who testers send their logs to.
-pub(crate) const CONTACT: &str = "loreanxavier";
 
 fn heading(text: &'static str) -> AnyElement {
     div()
@@ -128,9 +125,9 @@ pub(crate) fn status_text(state: &State, status: &updater::Status) -> (String, S
                     .trim()
                     .to_owned()
             } else if status.last_checked.is_some() {
-                format!("Restart to install it. Gravecord opens again on its own. {checked}")
+                format!("Restart to install it. Rustycord opens again on its own. {checked}")
             } else {
-                "Restart to install it. Gravecord opens again on its own.".to_owned()
+                "Restart to install it. Rustycord opens again on its own.".to_owned()
             };
             (format!("Version {version} is ready"), desc)
         }
@@ -151,14 +148,14 @@ pub(crate) fn status_text(state: &State, status: &updater::Status) -> (String, S
         ),
         State::NotAvailable if status.not_installed => (
             "Updates need the installed app".to_owned(),
-            "This copy was not started from an install (gravecord-setup.exe), so it cannot replace itself.".to_owned(),
+            "This copy was not started from an install (rustycord-setup.exe), so it cannot replace itself.".to_owned(),
         ),
         State::NotAvailable => match &status.error {
             Some(error) => (
                 "The last check failed".to_owned(),
                 format!("{error}. {checked}").trim().to_owned(),
             ),
-            None if status.last_checked.is_some() => ("Gravecord is up to date".to_owned(), checked),
+            None if status.last_checked.is_some() => ("Rustycord is up to date".to_owned(), checked),
             None => ("Updates are checked every hour".to_owned(), String::new()),
         },
     }
@@ -317,11 +314,10 @@ impl Root {
             .flex_col()
             .gap(px(8.))
             .child(label("Something went wrong?"))
-            .child(subtle(format!(
-                "Open an issue on GitHub Issues (a free GitHub account is enough) and attach the files below, or send \
-                 them to {CONTACT} on Discord. Say what you did and what happened; a screenshot or video helps too. The \
-                 logs say what the app did; they hold no password or token."
-            )))
+            .child(subtle(
+                "Open an issue in the Rustycord repository. Describe what you did and what happened. Review any logs \
+                 or screenshots before attaching them.",
+            ))
             .child(
                 div()
                     .flex()
@@ -337,13 +333,6 @@ impl Root {
                                 }
                             }),
                         ),
-                    )
-                    .child(
-                        pressable("report-copy-contact", "Copy Discord Username", ButtonKind::Secondary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(CONTACT.to_owned()));
-                                this.put_app_toast("Copied!".to_owned(), true, cx);
-                            })),
                     ),
             )
             .into_any_element();

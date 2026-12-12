@@ -5,8 +5,8 @@
 //! entry off there. "Installed" is the Run value being present and not switched off in StartupApproved.
 //!
 //! The official value launches `Update.exe --processStart Discord.exe --process-start-args "--start-inactive
-//! [--start-minimized]"` because Squirrel owns its install; gravecord has no launcher, so its value runs the exe with
-//! the same two arguments directly. The value name is gravecord's own, never Discord's.
+//! [--start-minimized]"` because Squirrel owns its install; rustycord has no launcher, so its value runs the exe with
+//! the same two arguments directly. The value name is rustycord's own, never Discord's.
 //!
 //! On Linux the entry is a desktop file in the XDG autostart folder, as the official Linux module writes it.
 //!
@@ -15,7 +15,7 @@
 use std::path::Path;
 
 /// The Run value's name: the exe's file name without `.exe`, as the official `appName` is.
-pub const VALUE_NAME: &str = "gravecord";
+pub const VALUE_NAME: &str = "rustycord";
 #[cfg(not(unix))]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(not(unix))]
@@ -46,7 +46,7 @@ impl Entry {
     }
 
     /// The XDG autostart folder (`$XDG_CONFIG_HOME/autostart`, else `~/.config/autostart`); the entry is
-    /// `gravecord.desktop` in it.
+    /// `rustycord.desktop` in it.
     #[cfg(unix)]
     pub fn real() -> Self {
         let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -66,30 +66,30 @@ impl Entry {
     #[cfg(all(test, unix))]
     fn scratch(tag: &str) -> Self {
         let dir = std::env::temp_dir()
-            .join(format!("gravecord-test-{tag}-{}", std::process::id()))
+            .join(format!("rustycord-test-{tag}-{}", std::process::id()))
             .to_string_lossy()
             .into_owned();
         Self {
             run_key: dir.clone(),
             approved_key: dir,
-            name: "gravecord-test-value".to_owned(),
+            name: "rustycord-test-value".to_owned(),
         }
     }
 
     /// A key tree of its own under `HKCU\Software`, for tests.
     #[cfg(all(test, not(unix)))]
     fn scratch(tag: &str) -> Self {
-        let root = format!(r"Software\gravecord-test-{tag}-{}", std::process::id());
+        let root = format!(r"Software\rustycord-test-{tag}-{}", std::process::id());
         Self {
             run_key: format!(r"{root}\Run"),
             approved_key: format!(r"{root}\Approved"),
-            name: "gravecord-test-value".to_owned(),
+            name: "rustycord-test-value".to_owned(),
         }
     }
 }
 
 /// Whether this process may write the real Run value: never from a capture run, nor from a separate profile
-/// (`GRAVECORD_PROFILE`), whose exe is not the installed one.
+/// (`RUSTYCORD_PROFILE`), whose exe is not the installed one.
 pub fn allowed(capture: bool) -> bool {
     !capture && !crate::storage::is_profile_run()
 }
@@ -286,13 +286,13 @@ mod registry {
         Path::new(&entry.run_key).join(format!("{}.desktop", entry.name))
     }
 
-    /// The file the official module writes, with gravecord's name and icon and `command` as the `Exec` line.
+    /// The file the official module writes, with rustycord's name and icon and `command` as the `Exec` line.
     pub fn desktop_entry(command: &str, exe_dir: &Path) -> String {
         format!(
             "[Desktop Entry]\nType=Application\nExec={command}\nHidden=false\nNoDisplay=false\n\
-             Name={VALUE_NAME}\nIcon={}\nComment=Text and voice chat for gamers.\n\
+             Name=Rustycord\nIcon={}\nComment=Text and voice chat for gamers.\n\
              X-GNOME-Autostart-enabled=true\n",
-            exe_dir.join("gravecord.png").display()
+            exe_dir.join("rustycord.png").display()
         )
     }
 
@@ -568,20 +568,20 @@ mod tests {
 
     #[test]
     fn the_command_quotes_the_exe_and_carries_the_official_arguments() {
-        let exe = Path::new(r"C:\Program Files\gravecord\gravecord.exe");
+        let exe = Path::new(r"C:\Program Files\rustycord\rustycord.exe");
         assert_eq!(
             command_line(exe, false),
-            r#""C:\Program Files\gravecord\gravecord.exe" --start-inactive"#
+            r#""C:\Program Files\rustycord\rustycord.exe" --start-inactive"#
         );
         assert_eq!(
             command_line(exe, true),
-            r#""C:\Program Files\gravecord\gravecord.exe" --start-inactive --start-minimized"#
+            r#""C:\Program Files\rustycord\rustycord.exe" --start-inactive --start-minimized"#
         );
     }
 
     #[test]
-    fn the_real_value_is_gravecords_own_and_never_discords() {
-        assert_eq!(Entry::real().name, "gravecord");
+    fn the_real_value_is_rustycords_own_and_never_discords() {
+        assert_eq!(Entry::real().name, "rustycord");
         assert!(!Entry::real().name.to_lowercase().contains("discord"));
     }
 
@@ -618,7 +618,7 @@ mod tests {
     #[test]
     fn install_reads_back_and_uninstall_removes_on_a_scratch_key() {
         let (entry, _cleanup) = scratch("roundtrip");
-        let exe = Path::new(r"C:\scratch\gravecord.exe");
+        let exe = Path::new(r"C:\scratch\rustycord.exe");
         assert!(!is_installed(&entry));
         install(&entry, exe, false).unwrap();
         assert!(is_installed(&entry));
@@ -641,11 +641,11 @@ mod tests {
     #[test]
     fn a_value_removed_by_hand_reads_as_off_and_refresh_never_creates_one() {
         let (entry, _cleanup) = scratch("refresh");
-        let exe = Path::new(r"C:\scratch\gravecord.exe");
+        let exe = Path::new(r"C:\scratch\rustycord.exe");
         refresh(&entry, exe, false);
         assert!(!is_installed(&entry));
         install(&entry, exe, false).unwrap();
-        let moved = Path::new(r"D:\moved\gravecord.exe");
+        let moved = Path::new(r"D:\moved\rustycord.exe");
         refresh(&entry, moved, true);
         assert_eq!(
             registry::run_value(&entry).as_deref(),
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn an_entry_switched_off_in_startup_apps_reads_as_off_until_installed_again() {
         let (entry, _cleanup) = scratch("approved");
-        let exe = Path::new(r"C:\scratch\gravecord.exe");
+        let exe = Path::new(r"C:\scratch\rustycord.exe");
         install(&entry, exe, false).unwrap();
         // Windows' Startup Apps page writes 03 when the user turns an entry off.
         let key = registry::create(&entry.approved_key).unwrap();
@@ -688,13 +688,13 @@ mod tests {
     #[test]
     fn the_autostart_file_reads_back_and_a_switched_off_entry_reads_as_off() {
         let (entry, _cleanup) = scratch("desktop");
-        let exe = Path::new("/opt/gravecord/gravecord");
+        let exe = Path::new("/opt/rustycord/rustycord");
         assert!(!is_installed(&entry));
         install(&entry, exe, true).unwrap();
         assert!(is_installed(&entry));
         assert_eq!(
             registry::run_value(&entry).as_deref(),
-            Some("\"/opt/gravecord/gravecord\" --start-inactive --start-minimized")
+            Some("\"/opt/rustycord/rustycord\" --start-inactive --start-minimized")
         );
         let file = Path::new(&entry.run_key).join(format!("{}.desktop", entry.name));
         let text = std::fs::read_to_string(&file).unwrap();

@@ -151,7 +151,7 @@ pub async fn run(
                     .timer(Duration::from_millis(ms))
                     .await;
             }
-            // `ready [ms]`: waits (at most `ms`, 20 s by default) for the live READY. With `GRAVECORD_CACHE=1` a script
+            // `ready [ms]`: waits (at most `ms`, 20 s by default) for the live READY. With `RUSTYCORD_CACHE=1` a script
             // starts on the cached screen, and the live READY that follows replaces what earlier `gw` steps put in
             // stores READY owns (CONNECTION_OPEN replaces the geo-restricted servers of module 543897, for one).
             ["ready", rest @ ..] => {

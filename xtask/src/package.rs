@@ -1,20 +1,20 @@
 //! `cargo xtask package`: builds the release app and the setup stub, appends the payload and writes
-//! `gravecord-dist/gravecord-setup.exe`, then refreshes the portable folder next to it.
+//! `rustycord-dist/rustycord-setup.exe`, then refreshes the portable folder next to it.
 //!
-//! Two environment variables serve tests of the packaging itself: `GRAVECORD_DIST_DIR` writes into another folder
-//! instead of `gravecord-dist`, and `GRAVECORD_PACKAGE_SKIP_BUILD=1` reuses the release build already in
+//! Two environment variables serve tests of the packaging itself: `RUSTYCORD_DIST_DIR` writes into another folder
+//! instead of `rustycord-dist`, and `RUSTYCORD_PACKAGE_SKIP_BUILD=1` reuses the release build already in
 //! `target/dist`.
 //!
 //! The setup is signed as P.T.'s are: an update manifest (version, size and SHA-256 of the setup before it) and its
 //! Ed25519 signature are appended after the payload (`dc_release`). The app updater reads the release from GitHub's
 //! REST API and checks that signature against the public key built into it (`app/src/release_key.rs`); the release
-//! carries no file but the setup. The private key is a seed in `%USERPROFILE%\gravecord-release-keys` (or
-//! `GRAVECORD_RELEASE_KEYS`), outside every repository; it is made once, never printed and never replaced.
+//! carries no file but the setup. The private key is a seed in `%USERPROFILE%\rustycord-release-keys` (or
+//! `RUSTYCORD_RELEASE_KEYS`), outside every repository; it is made once, never printed and never replaced.
 //!
 //! Provenance: a package is made only from a clean working tree whose HEAD is on `integration` or `main`; the build is
 //! stamped with that commit and a dirty flag (`app/build.rs`), which the app shows next to its version and writes into
 //! `panic.log`, and the output prints `commit: <hash>` for the release notes. `--allow-dirty` makes a local test
-//! package anyway and stamps it dirty, as does `GRAVECORD_PACKAGE_SKIP_BUILD` (which needs `--allow-dirty`). `--check`
+//! package anyway and stamps it dirty, as does `RUSTYCORD_PACKAGE_SKIP_BUILD` (which needs `--allow-dirty`). `--check`
 //! runs the source checks alone. The signed update manifest is unchanged: the stamp is inside the app, not in it.
 //!
 //! The release build uses the static C runtime, so neither exe imports VCRUNTIME140. It goes to its own target folder
@@ -22,18 +22,27 @@
 
 use anyhow::{Context, Result, bail};
 use dc_setup::payload::{self, Archive};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use zeroize::Zeroizing;
 
 const TARGET_DIR: &str = "target/dist";
+const ZED_REVISION: &str = "b5cd310b3b54dfc659fcc06453e6358843dfe216";
 
 pub(crate) fn dist_dir(repo: &Path) -> PathBuf {
-    if let Some(dir) = std::env::var_os("GRAVECORD_DIST_DIR") {
+    if let Some(dir) = std::env::var_os("RUSTYCORD_DIST_DIR") {
         return PathBuf::from(dir);
     }
     repo.parent()
         .expect("repo has a parent")
-        .join("gravecord-dist")
+        .join("rustycord-dist")
+}
+
+fn build_target_dir(repo: &Path) -> PathBuf {
+    std::env::var_os("RUSTYCORD_PACKAGE_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.join(TARGET_DIR))
 }
 
 pub(crate) fn app_version(repo: &Path) -> Result<String> {
@@ -67,6 +76,43 @@ fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
         .args(args)
         .output()
         .with_context(|| format!("could not run git {}", args.join(" ")))
+}
+
+pub(crate) fn verify_gpui(repo: &Path) -> Result<()> {
+    let vendor = repo.join("vendor/zed");
+    let head = git(&vendor, &["rev-parse", "HEAD"])?;
+    if !head.status.success() || String::from_utf8_lossy(&head.stdout).trim() != ZED_REVISION {
+        bail!("vendor/zed is not at the expected Zed commit {ZED_REVISION}");
+    }
+    let scratch = tempfile::tempdir()?;
+    let index = scratch.path().join("index");
+    let mut command = Command::new("git");
+    command.current_dir(&vendor).env("GIT_INDEX_FILE", &index);
+    if !command.args(["read-tree", ZED_REVISION]).status()?.success() {
+        bail!("could not read the expected GPUI tree");
+    }
+    let check = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&vendor)
+            .env("GIT_INDEX_FILE", &index)
+            .args(args)
+            .output()
+    };
+    if !Command::new("git")
+        .current_dir(&vendor)
+        .env("GIT_INDEX_FILE", &index)
+        .args(["apply", "--cached", "--", "../../patches/gpui.patch"])
+        .status()?
+        .success()
+    {
+        bail!("could not apply patches/gpui.patch to the expected GPUI tree");
+    }
+    let differences = check(&["diff", "--no-ext-diff", "--quiet", "--"])?;
+    let extra = check(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+    if !differences.status.success() || !extra.status.success() || !extra.stdout.is_empty() {
+        bail!("vendor/zed differs from the pinned tree with patches/gpui.patch applied");
+    }
+    Ok(())
 }
 
 pub(crate) fn read_source(repo: &Path) -> Result<Source> {
@@ -161,6 +207,7 @@ pub(crate) fn commit_line(commit: &str, dirty: bool) -> String {
 
 /// `cargo xtask package --check`: the source checks alone, nothing built or signed.
 pub fn check(repo: &Path) -> Result<()> {
+    verify_gpui(repo)?;
     let source = read_source(repo)?;
     let problems = problems(&source);
     println!("{}", commit_line(&source.commit, !problems.is_empty()));
@@ -181,6 +228,7 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     let mut nightly = false;
     let mut allow_dirty = false;
     let mut zip = false;
+    let mut setup_only = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match *arg {
@@ -190,17 +238,21 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
             },
             "--allow-dirty" => allow_dirty = true,
             "--portable-zip" => zip = true,
+            "--setup-only" => setup_only = true,
             "--check-update" => match (rest.next(), rest.next()) {
                 (Some(setup), None) => return check_update(repo, Path::new(setup)),
                 _ => bail!("cargo xtask package --check-update <setup>"),
             },
             other => bail!(
                 "unknown argument {other}: cargo xtask package [--check | --channel nightly | --allow-dirty | \
-                 --portable-zip | --check-update <setup>]"
+                 --portable-zip | --setup-only | --check-update <setup>]"
             ),
         }
     }
-    run(repo, nightly, allow_dirty, zip)
+    if setup_only && zip {
+        bail!("--setup-only conflicts with --portable-zip");
+    }
+    run(repo, nightly, allow_dirty, zip, setup_only)
 }
 
 /// The public key the app is built with, read from `app/src/release_key.rs`.
@@ -287,22 +339,23 @@ pub fn check_update(repo: &Path, setup: &Path) -> Result<()> {
 fn build(repo: &Path, nightly: Option<&str>, commit: &str, dirty: bool) -> Result<()> {
     let mut command = Command::new("cargo");
     command
-        .env("GRAVECORD_BUILD_COMMIT", commit)
-        .env("GRAVECORD_BUILD_DIRTY", if dirty { "1" } else { "0" });
+        .env("RUSTYCORD_BUILD_COMMIT", commit)
+        .env("RUSTYCORD_BUILD_DIRTY", if dirty { "1" } else { "0" });
     match nightly {
         Some(version) => command
-            .env("GRAVECORD_CHANNEL", "nightly")
-            .env("GRAVECORD_BUILD_VERSION", version),
+            .env("RUSTYCORD_CHANNEL", "nightly")
+            .env("RUSTYCORD_BUILD_VERSION", version),
         None => command
-            .env_remove("GRAVECORD_CHANNEL")
-            .env_remove("GRAVECORD_BUILD_VERSION"),
+            .env_remove("RUSTYCORD_CHANNEL")
+            .env_remove("RUSTYCORD_BUILD_VERSION"),
     };
     let status = command
         .current_dir(repo)
         .env("RUSTFLAGS", "-C target-feature=+crt-static")
         .env("CARGO_BUILD_JOBS", "4")
-        .args(["build", "--release", "-j", "4", "--target-dir", TARGET_DIR])
-        .args(["-p", "gravecord", "-p", "dc-setup"])
+        .args(["build", "--release", "--locked", "-j", "4", "--target-dir"])
+        .arg(build_target_dir(repo))
+        .args(["-p", "rustycord", "-p", "dc-setup"])
         .status()
         .context("could not run cargo")?;
     if !status.success() {
@@ -320,19 +373,20 @@ fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
     })
 }
 
-const SEED_NAME: &str = "gravecord-release-ed25519.seed";
-const PUBLIC_NAME: &str = "gravecord-release-ed25519.pub";
+const SEED_NAME: &str = "rustycord-release-ed25519.seed";
+const PUBLIC_NAME: &str = "rustycord-release-ed25519.pub";
+const DPAPI_SEED: &[u8] = b"rustycord-dpapi-v1\0";
 pub(crate) const KEY_SOURCE: &str = "app/src/release_key.rs";
 
-/// `GRAVECORD_RELEASE_KEYS`, else `gravecord-release-keys` in the user's folder (`%USERPROFILE%`, or `$HOME` on Linux).
+/// `RUSTYCORD_RELEASE_KEYS`, else `rustycord-release-keys` in the user's folder (`%USERPROFILE%`, or `$HOME` on Linux).
 pub(crate) fn keys_dir() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("GRAVECORD_RELEASE_KEYS") {
+    if let Some(dir) = std::env::var_os("RUSTYCORD_RELEASE_KEYS") {
         return Ok(PathBuf::from(dir));
     }
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .context("no USERPROFILE or HOME for the release keys")?;
-    Ok(PathBuf::from(home).join("gravecord-release-keys"))
+    Ok(PathBuf::from(home).join("rustycord-release-keys"))
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -351,21 +405,172 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// The release signing key: read from `dir`, or made there once. An existing seed is never replaced, and the seed is
-/// never printed.
+#[cfg(windows)]
+fn seed_dpapi(input: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    };
+    use zeroize::Zeroize as _;
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: input.len().try_into()?,
+        pbData: input.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    let success = unsafe {
+        if protect {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        }
+    };
+    if success == 0 {
+        return Err(std::io::Error::last_os_error()).context(if protect {
+            "could not protect the release seed with Windows DPAPI"
+        } else {
+            "could not open the release seed with this Windows account"
+        });
+    }
+    anyhow::ensure!(
+        !output.pbData.is_null(),
+        "Windows DPAPI returned no seed data"
+    );
+    let bytes = unsafe { std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize) };
+    let result = Zeroizing::new(bytes.to_vec());
+    bytes.zeroize();
+    unsafe { LocalFree(output.pbData.cast()) };
+    Ok(result)
+}
+
+fn stage_seed(dir: &Path, seed: &[u8; 32]) -> Result<tempfile::NamedTempFile> {
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(windows)]
+    {
+        let protected = seed_dpapi(seed, true)?;
+        staged.write_all(DPAPI_SEED)?;
+        staged.write_all(&protected)?;
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            staged
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        let encoded = Zeroizing::new(hex(seed));
+        staged.write_all(encoded.as_bytes())?;
+    }
+    staged.as_file().sync_all()?;
+    Ok(staged)
+}
+
+fn read_signing_key(path: &Path) -> Result<Option<ed25519_dalek::SigningKey>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => bail!("the release seed must be a regular file"),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("could not inspect the release seed"),
+    }
+    let file = std::fs::File::open(path)?;
+    let mut contents = Zeroizing::new(Vec::new());
+    (&file).take(65_537).read_to_end(&mut contents)?;
+    anyhow::ensure!(
+        contents.len() <= 65_536,
+        "the release seed file is too large"
+    );
+
+    if let Some(encrypted) = contents.strip_prefix(DPAPI_SEED) {
+        #[cfg(windows)]
+        {
+            let seed = seed_dpapi(encrypted, false)?;
+            let bytes = seed
+                .as_slice()
+                .try_into()
+                .context("invalid decrypted release seed size")?;
+            return Ok(Some(ed25519_dalek::SigningKey::from_bytes(bytes)));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = encrypted;
+            bail!("the release seed was protected for a Windows account");
+        }
+    }
+
+    let seed = Zeroizing::new(
+        std::str::from_utf8(&contents)
+            .ok()
+            .and_then(unhex)
+            .context("the legacy release seed is not 64 hex digits")?,
+    );
+    #[cfg(windows)]
+    {
+        drop(file);
+        let dir = path
+            .parent()
+            .context("the release seed has no parent folder")?;
+        stage_seed(dir, &seed)?
+            .persist(path)
+            .map_err(|error| error.error)
+            .context("could not migrate the release seed to Windows DPAPI")?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let permissions = file.metadata()?.permissions();
+        if permissions.mode() & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .context("could not restrict access to the release seed")?;
+        }
+    }
+    Ok(Some(ed25519_dalek::SigningKey::from_bytes(&seed)))
+}
+
 pub(crate) fn signing_key(dir: &Path) -> Result<ed25519_dalek::SigningKey> {
     let seed_path = dir.join(SEED_NAME);
-    if seed_path.exists() {
-        let seed = unhex(&std::fs::read_to_string(&seed_path)?)
-            .context("the release seed is not 64 hex digits")?;
-        return Ok(ed25519_dalek::SigningKey::from_bytes(&seed));
+    if let Some(key) = read_signing_key(&seed_path)? {
+        return Ok(key);
+    }
+    let public_path = dir.join(PUBLIC_NAME);
+    if std::fs::symlink_metadata(&public_path).is_ok() {
+        return read_signing_key(&seed_path)?
+            .context("a release public key exists without its seed");
     }
     std::fs::create_dir_all(dir)?;
-    let mut seed = [0u8; 32];
-    rand::Fill::fill(&mut seed, &mut rand::rng());
+    let mut seed = Zeroizing::new([0u8; 32]);
+    rand::Fill::fill(&mut *seed, &mut rand::rng());
     let key = ed25519_dalek::SigningKey::from_bytes(&seed);
-    std::fs::write(&seed_path, hex(&seed))?;
-    std::fs::write(dir.join(PUBLIC_NAME), hex(key.verifying_key().as_bytes()))?;
+    match stage_seed(dir, &seed)?.persist_noclobber(&seed_path) {
+        Ok(_) => {}
+        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+            return read_signing_key(&seed_path)?.context("the existing release seed disappeared");
+        }
+        Err(error) => return Err(error.error).context("could not save the release seed"),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(public_path)?
+        .write_all(hex(key.verifying_key().as_bytes()).as_bytes())?;
     println!(
         "release key made in {} (public key in {KEY_SOURCE})",
         dir.display()
@@ -382,7 +587,7 @@ fn key_source(public: &[u8; 32]) -> String {
         .collect();
     format!(
         "//! The release public key: the Ed25519 key `cargo xtask package` signs every setup with (`xtask/src/package.rs`).\n\
-         //! Written by that command from the key in `%USERPROFILE%\\gravecord-release-keys`; the updater refuses any setup\n\
+         //! Written by that command from the key in `%USERPROFILE%\\rustycord-release-keys`; the updater refuses any setup\n\
          //! whose signed update manifest this key does not verify (`updater::verify_signed`).\n\n\
          pub const PUBLIC_KEY: [u8; 32] = [\n{}\n];\n",
         rows.join("\n")
@@ -413,7 +618,7 @@ fn update_manifest(version: &str, channel: &str, body: &[u8]) -> Vec<u8> {
         "version": version,
         "channel": channel,
         "package": {
-            "name": "gravecord-setup.exe",
+            "name": "rustycord-setup.exe",
             "size": body.len(),
             "sha256": hex(&dc_release::authenticode::digest(body)),
         },
@@ -470,30 +675,30 @@ pub(crate) fn mirror(from: &Path, to: &Path) -> Result<()> {
 /// What happened to the portable folder.
 #[derive(Debug, PartialEq, Eq)]
 enum Portable {
-    /// `gravecord.exe` and `app\assets` in the dist folder now match the new build.
+    /// `rustycord.exe` and `app\assets` in the dist folder now match the new build.
     Refreshed,
-    /// The exe was locked. The dist folder is untouched; the complete new build is in `gravecord-next\`.
+    /// The exe was locked. The dist folder is untouched; the complete new build is in `rustycord-next\`.
     Beside(PathBuf),
 }
 
 /// Refreshes the portable build in `dist`. The exe is replaced first; only when that works are the assets mirrored, so
 /// an old exe is never left with new assets. When the exe is locked (it is running), the existing folder is
-/// left exactly as it was and the whole new build (exe plus assets) goes to `dist\gravecord-next\`.
+/// left exactly as it was and the whole new build (exe plus assets) goes to `dist\rustycord-next\`.
 fn refresh_portable(dist: &Path, app_exe: &Path, assets: &Path) -> Result<Portable> {
     let exe_data = std::fs::read(app_exe)?;
-    let target = dist.join("gravecord.exe");
+    let target = dist.join("rustycord.exe");
     match write_replacing(&target, &exe_data) {
         Ok(()) => {
             mirror(assets, &dist.join("app").join("assets"))?;
             Ok(Portable::Refreshed)
         }
         Err(error) => {
-            let next = dist.join("gravecord-next");
+            let next = dist.join("rustycord-next");
             std::fs::create_dir_all(&next)?;
-            write_replacing(&next.join("gravecord.exe"), &exe_data)?;
+            write_replacing(&next.join("rustycord.exe"), &exe_data)?;
             mirror(assets, &next.join("app").join("assets"))?;
             println!(
-                "portable gravecord.exe is locked ({error}); {} left untouched",
+                "portable rustycord.exe is locked ({error}); {} left untouched",
                 dist.display()
             );
             Ok(Portable::Beside(next))
@@ -532,15 +737,16 @@ fn nightly_stamp(since_epoch: u64) -> String {
 }
 
 /// `cargo xtask package` (stable) or `cargo xtask package --channel nightly` (a tester build: version
-/// `<app version>-nightly.<UTC stamp>`, written to `gravecord-dist/nightly`). Publishing the nightly is copying its
-/// `gravecord-setup.exe` and `update.json` to the `nightly` release of the update repository.
-pub fn run(repo: &Path, nightly: bool, allow_dirty: bool, zip: bool) -> Result<()> {
+/// `<app version>-nightly.<UTC stamp>`, written to `rustycord-dist/nightly`). Publishing the nightly is copying its
+/// `rustycord-setup.exe` and `update.json` to the `nightly` release of the update repository.
+pub fn run(repo: &Path, nightly: bool, allow_dirty: bool, zip: bool, setup_only: bool) -> Result<()> {
+    verify_gpui(repo)?;
     // Before anything writes into the tree (the key source below): the tree must be the commit it says it is.
     let source = read_source(repo)?;
-    let skip_build = std::env::var_os("GRAVECORD_PACKAGE_SKIP_BUILD").is_some();
+    let skip_build = std::env::var_os("RUSTYCORD_PACKAGE_SKIP_BUILD").is_some();
     if skip_build && !allow_dirty {
         bail!(
-            "GRAVECORD_PACKAGE_SKIP_BUILD reuses a build whose source cannot be checked: pass --allow-dirty for a local \
+            "RUSTYCORD_PACKAGE_SKIP_BUILD reuses a build whose source cannot be checked: pass --allow-dirty for a local \
              test package"
         );
     }
@@ -567,9 +773,9 @@ pub fn run(repo: &Path, nightly: bool, allow_dirty: bool, zip: bool) -> Result<(
             dirty,
         )?;
     }
-    let release = repo.join(TARGET_DIR).join("release");
-    let app_exe = release.join("gravecord.exe");
-    let stub_path = release.join("gravecord-setup.exe");
+    let release = build_target_dir(repo).join("release");
+    let app_exe = release.join("rustycord.exe");
+    let stub_path = release.join("rustycord-setup.exe");
     let assets = repo.join("app/assets");
     let dist = if nightly {
         dist_dir(repo).join("nightly")
@@ -594,7 +800,7 @@ pub fn run(repo: &Path, nightly: bool, allow_dirty: bool, zip: bool) -> Result<(
         if nightly { "nightly" } else { "stable" },
         &key,
     )?;
-    let setup = dist.join("gravecord-setup.exe");
+    let setup = dist.join("rustycord-setup.exe");
     // Installed 0.3.0 copies must accept it as an update before it replaces anything.
     let candidate = setup.with_extension("exe.check");
     std::fs::write(&candidate, &image)
@@ -612,19 +818,22 @@ pub fn run(repo: &Path, nightly: bool, allow_dirty: bool, zip: bool) -> Result<(
         std::fs::metadata(&app_exe)?.len() as f64 / 1048576.0,
         std::fs::metadata(&stub_path)?.len() as f64 / 1048576.0,
     );
+    if setup_only {
+        return Ok(());
+    }
 
     if nightly {
         println!(
-            "publish: the `nightly` pre-release of the update repository, its name `{version}`, gravecord-setup.exe as \
+            "publish: the `nightly` pre-release of the update repository, its name `{version}`, rustycord-setup.exe as \
              its only file"
         );
     } else {
-        println!("publish: a release tagged v{version} with gravecord-setup.exe as its only file");
+        println!("publish: a release tagged v{version} with rustycord-setup.exe as its only file");
     }
 
     // The portable folder. The exe may be locked because it is running; the setup is written either way.
     match refresh_portable(&dist, &app_exe, &assets)? {
-        Portable::Refreshed => println!("portable: {}", dist.join("gravecord.exe").display()),
+        Portable::Refreshed => println!("portable: {}", dist.join("rustycord.exe").display()),
         Portable::Beside(next) => println!(
             "portable NOT refreshed: complete new build (exe and app\\assets) written to {}",
             next.display()
@@ -644,34 +853,34 @@ pub fn run(repo: &Path, nightly: bool, allow_dirty: bool, zip: bool) -> Result<(
     Ok(())
 }
 
-pub(crate) const PORTABLE_ZIP: &str = "gravecord-portable.zip";
+pub(crate) const PORTABLE_ZIP: &str = "rustycord-portable.zip";
 
 /// The text file at the top of the portable zip.
 fn portable_readme(version: &str) -> String {
     format!(
-        "gravecord {version}, portable build\r\n\
+        "Rustycord {version}, portable build\r\n\
          \r\n\
-         Extract the gravecord folder anywhere you can write to and run gravecord.exe. Nothing is installed: no\r\n\
-         Start Menu entry, no Apps & features entry, no uninstaller. Settings are kept in %LOCALAPPDATA%\\gravecord\r\n\
+         Extract the rustycord folder anywhere you can write to and run rustycord.exe. Nothing is installed: no\r\n\
+         Start Menu entry, no Apps & features entry, no uninstaller. Settings are kept in %LOCALAPPDATA%\\rustycord\r\n\
          and the sign-in in Windows Credential Manager, the same places the installed app uses.\r\n\
          \r\n\
-         Updates: the portable build does not update itself. To update, download the new gravecord-portable.zip\r\n\
-         and replace this folder with the new one; your settings stay where they are. gravecord-setup.exe installs\r\n\
+         Updates: the portable build does not update itself. To update, download the new rustycord-portable.zip\r\n\
+         and replace this folder with the new one; your settings stay where they are. rustycord-setup.exe installs\r\n\
          a copy that updates itself instead.\r\n\
          \r\n\
-         Source and license (GPL-3.0-or-later): https://github.com/LoreanXavier/gravecord\r\n"
+         Source and license (GPL-3.0-or-later): https://github.com/Sefdi/Rustycord\r\n"
     )
 }
 
-/// `gravecord-portable.zip`: a `gravecord` folder holding `gravecord.exe`, `app/assets/**` and `README.txt`.
+/// `rustycord-portable.zip`: a `rustycord` folder holding `rustycord.exe`, `app/assets/**` and `README.txt`.
 fn portable_zip(app_exe: &Path, assets: &Path, version: &str) -> Result<Vec<u8>> {
     let mut entries = vec![crate::zip::Entry {
-        name: "gravecord/README.txt".into(),
+        name: "rustycord/README.txt".into(),
         data: portable_readme(version).into_bytes(),
     }];
     for entry in payload::collect(app_exe, assets)? {
         entries.push(crate::zip::Entry {
-            name: format!("gravecord/{}", entry.path),
+            name: format!("rustycord/{}", entry.path),
             data: entry.data,
         });
     }
@@ -764,7 +973,7 @@ mod tests {
         let stub = dc_release::authenticode::test_image(4096 + 3);
         let image = payload::append(&stub, &archive).unwrap();
         let signed = sign(&image, "0.3.1", "stable", &key).unwrap();
-        let setup = base.join("gravecord-setup.exe");
+        let setup = base.join("rustycord-setup.exe");
         std::fs::write(&setup, &signed).unwrap();
         let public = key.verifying_key().to_bytes();
         crate::legacy_v0_3_0::check(&setup, "0.3.1", &public).unwrap();
@@ -812,14 +1021,14 @@ mod tests {
         let data = portable_zip(&exe, &assets, "0.3.1").unwrap();
         let text = String::from_utf8_lossy(&data);
         for name in [
-            "gravecord/README.txt",
-            "gravecord/gravecord.exe",
-            "gravecord/app/assets/icons/a.svg",
+            "rustycord/README.txt",
+            "rustycord/rustycord.exe",
+            "rustycord/app/assets/icons/a.svg",
         ] {
             assert!(text.contains(name), "{name}");
         }
         let readme = portable_readme("0.3.1");
-        assert!(readme.contains("gravecord 0.3.1"));
+        assert!(readme.contains("Rustycord 0.3.1"));
         assert!(readme.contains("does not update itself"));
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -850,6 +1059,91 @@ mod tests {
         std::fs::create_dir_all(assets.join("icons")).unwrap();
         std::fs::write(assets.join("icons/a.svg"), format!("asset-{version}")).unwrap();
         (exe, assets)
+    }
+
+    #[test]
+    fn concurrent_signers_choose_one_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = std::thread::scope(|scope| {
+            let create = || scope.spawn(|| signing_key(dir.path()).unwrap().verifying_key());
+            let first = create();
+            let second = create();
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(keys[0], keys[1]);
+        let public = std::fs::read_to_string(dir.path().join(PUBLIC_NAME)).unwrap();
+        assert_eq!(public, hex(keys[0].as_bytes()));
+        #[cfg(windows)]
+        assert!(
+            std::fs::read(dir.path().join(SEED_NAME))
+                .unwrap()
+                .starts_with(DPAPI_SEED)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_legacy_release_seed_is_protected_without_changing_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SEED_NAME);
+        let mut seed = [0; 32];
+        rand::Fill::fill(&mut seed, &mut rand::rng());
+        let expected = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let legacy = hex(&seed);
+        std::fs::write(&path, &legacy).unwrap();
+
+        assert_eq!(
+            signing_key(dir.path()).unwrap().verifying_key(),
+            expected.verifying_key()
+        );
+        let protected = std::fs::read(&path).unwrap();
+        assert!(protected.starts_with(DPAPI_SEED));
+        assert!(
+            !protected
+                .windows(legacy.len())
+                .any(|bytes| bytes == legacy.as_bytes())
+        );
+        assert_eq!(
+            signing_key(dir.path()).unwrap().verifying_key(),
+            expected.verifying_key()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), protected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_invalid_protected_seed_stays_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SEED_NAME);
+        let damaged = [DPAPI_SEED, b"invalid"].concat();
+        std::fs::write(&path, &damaged).unwrap();
+
+        assert!(signing_key(dir.path()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        assert!(!dir.path().join(PUBLIC_NAME).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_seed_is_private_and_its_contents_survive_reopening() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SEED_NAME);
+        let expected = signing_key(dir.path()).unwrap().verifying_key();
+        let original = std::fs::read(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(signing_key(dir.path()).unwrap().verifying_key(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
@@ -903,7 +1197,7 @@ mod tests {
         let base = scratch("ok");
         let dist = base.join("dist");
         std::fs::create_dir_all(dist.join("app/assets")).unwrap();
-        std::fs::write(dist.join("gravecord.exe"), "exe-old").unwrap();
+        std::fs::write(dist.join("rustycord.exe"), "exe-old").unwrap();
         std::fs::write(dist.join("app/assets/stale.svg"), "x").unwrap();
         let (exe, assets) = source(&base, "new");
         assert_eq!(
@@ -911,7 +1205,7 @@ mod tests {
             Portable::Refreshed
         );
         assert_eq!(
-            std::fs::read(dist.join("gravecord.exe")).unwrap(),
+            std::fs::read(dist.join("rustycord.exe")).unwrap(),
             b"exe-new"
         );
         assert_eq!(
@@ -928,22 +1222,22 @@ mod tests {
         let base = scratch("locked");
         let dist = base.join("dist");
         std::fs::create_dir_all(dist.join("app/assets/icons")).unwrap();
-        std::fs::write(dist.join("gravecord.exe"), "exe-old").unwrap();
+        std::fs::write(dist.join("rustycord.exe"), "exe-old").unwrap();
         std::fs::write(dist.join("app/assets/icons/a.svg"), "asset-old").unwrap();
         let (exe, assets) = source(&base, "new");
         // Held open without sharing: replacing it fails, the way a running exe does.
         let held = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
-            .open(dist.join("gravecord.exe"))
+            .open(dist.join("rustycord.exe"))
             .unwrap();
         let outcome = refresh_portable(&dist, &exe, &assets).unwrap();
         drop(held);
-        let next = dist.join("gravecord-next");
+        let next = dist.join("rustycord-next");
         assert_eq!(outcome, Portable::Beside(next.clone()));
         // The old folder is exactly as it was: old exe, old assets.
         assert_eq!(
-            std::fs::read(dist.join("gravecord.exe")).unwrap(),
+            std::fs::read(dist.join("rustycord.exe")).unwrap(),
             b"exe-old"
         );
         assert_eq!(
@@ -952,14 +1246,14 @@ mod tests {
         );
         // The new folder is complete and consistent.
         assert_eq!(
-            std::fs::read(next.join("gravecord.exe")).unwrap(),
+            std::fs::read(next.join("rustycord.exe")).unwrap(),
             b"exe-new"
         );
         assert_eq!(
             std::fs::read(next.join("app/assets/icons/a.svg")).unwrap(),
             b"asset-new"
         );
-        assert!(!dist.join("gravecord.exe.tmp").exists());
+        assert!(!dist.join("rustycord.exe.tmp").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

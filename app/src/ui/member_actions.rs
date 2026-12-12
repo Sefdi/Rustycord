@@ -214,8 +214,8 @@ impl Root {
     pub(crate) fn script_fixture_roles(&mut self) -> String {
         const FIXTURE: Id = 1_568_692_564_637_524_109;
         let names = [
-            ("coloured", "gravecord red", 0x00e9_1e63_u32),
-            ("plain", "gravecord plain", 0),
+            ("coloured", "rustycord red", 0x00e9_1e63_u32),
+            ("plain", "rustycord plain", 0),
         ];
         for (slot, name, colour) in names {
             let _ = self.requests.send(Request::Rest {

@@ -13,7 +13,7 @@ const page = await connect();
 try {
   const result = await page.evaluate(`(() => {
     ${PRELUDE}
-    const key = '__gravecordBadgeReference';
+    const key = '__rustycordBadgeReference';
     const guild = '1568692564637524109';
     const store = req(458294).default;
     if (${restore}) {

@@ -46,7 +46,7 @@ fn owned_hidden_window(window: &gpui::Window) -> Result<windows::Win32::Foundati
         .position(|unit| *unit == 0)
         .unwrap_or(name.len());
     // The desktop created by xtask::headless; refuse a manually launched capture on the user's desktop.
-    if String::from_utf16_lossy(&name[..end]) != "gravecord-headless" {
+    if String::from_utf16_lossy(&name[..end]) != "rustycord-headless" {
         return Err("window is not on the hidden test desktop".into());
     }
     Ok(hwnd)

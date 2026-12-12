@@ -143,7 +143,7 @@ const GENERIC_KEY: &str = "settings.generic";
 
 /// A harness run that must not write settings keeps its choices in memory only.
 fn writes_blocked() -> bool {
-    storage::is_capture_run() && std::env::var("GRAVECORD_NO_SETTINGS_WRITE").as_deref() == Ok("1")
+    storage::is_capture_run() && std::env::var("RUSTYCORD_NO_SETTINGS_WRITE").as_deref() == Ok("1")
 }
 
 fn save_local(key: &str, value: Value) {

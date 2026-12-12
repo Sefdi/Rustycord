@@ -4,10 +4,10 @@
 //! then every hour (`setInterval(checkForUpdates, HOUR)`); an error (`UPDATE_ERROR`) shows nothing. The title bar's
 //! button is in `ui.rs`; its click is `AUTO_UPDATER_QUIT_AND_INSTALL`.
 //!
-//! gravecord has no Squirrel and puts no file of its own in a release. As P.T.'s updater does, it asks GitHub's REST API
+//! rustycord has no Squirrel and puts no file of its own in a release. As P.T.'s updater does, it asks GitHub's REST API
 //! for the release (`/repos/{owner}/{repo}/releases/latest`; the Nightly channel that tester builds follow reads the
-//! rolling `nightly` pre-release at `/releases/tags/nightly`) and takes its `gravecord-setup.exe` asset with GitHub's
-//! upload digest. The repository is the workspace's unless the build names another (`GRAVECORD_UPDATE_REPOSITORY`;
+//! rolling `nightly` pre-release at `/releases/tags/nightly`) and takes its `rustycord-setup.exe` asset with GitHub's
+//! upload digest. The repository is the workspace's unless the build names another (`RUSTYCORD_UPDATE_REPOSITORY`;
 //! testers cannot read a private one). The setup is downloaded into the app's data folder, checked against the digest
 //! and then against the Ed25519-signed update manifest `cargo xtask package` appends to it (`verify_signed`,
 //! `dc_release`, key in `release_key.rs`), and run silently with the installer's own arguments (`docs/installer.md`).
@@ -16,7 +16,7 @@
 //! it, and the old file is deleted. The staged setup stays installable throughout.
 //!
 //! On Linux the AppImage updates itself the same way (`cargo xtask package-linux --appimage`): the release carries
-//! `gravecord-<version>-x86_64.AppImage`, its zsync control file (`.zsync`) and its update manifest (`.manifest`),
+//! `rustycord-<version>-x86_64.AppImage`, its zsync control file (`.zsync`) and its update manifest (`.manifest`),
 //! signed with the same release key. The manifest is checked first; then only the blocks the running AppImage lacks
 //! are downloaded (zsync-rs, seeded with the running file) into the data folder, and the result is checked against the
 //! manifest's SHA-256. The button replaces the AppImage file in place and starts it once this process has quit. Other
@@ -41,10 +41,10 @@ use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// The stable channel's feed for the workspace's repository, as [`Channel::feed`] builds it: `update.json` of the
-/// latest release. `GRAVECORD_UPDATE_FEED` or the `update.feed` storage key replace the channel's feed.
+/// latest release. `RUSTYCORD_UPDATE_FEED` or the `update.feed` storage key replace the channel's feed.
 #[cfg(test)]
 pub const DEFAULT_FEED: &str =
-    "https://api.github.com/repos/LoreanXavier/gravecord/releases/latest";
+    "https://api.github.com/repos/Sefdi/Rustycord/releases/latest";
 /// The renderer checks again every hour (`HOUR` in module 578152).
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// A release answer larger than this is not read (release notes and assets make it some kilobytes).
@@ -58,20 +58,20 @@ const MAX_REDIRECTS: usize = 5;
 /// This build's version: the package's, or the stamped one `cargo xtask package --channel nightly` gave a tester
 /// build (`0.0.0-nightly.202611171830`).
 pub fn current_version() -> Version {
-    let text = option_env!("GRAVECORD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    let text = option_env!("RUSTYCORD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
     Version::parse(text).expect("the build version is a valid version")
 }
 
 /// Whether this is a tester build (`cargo xtask package --channel nightly`): it follows the nightly feed by default and
 /// always keeps a log file (`crate::logging::start_tester_file`).
 pub fn tester_build() -> bool {
-    option_env!("GRAVECORD_CHANNEL") == Some("nightly")
+    option_env!("RUSTYCORD_CHANNEL") == Some("nightly")
 }
 
-/// The repository whose releases carry the feeds: `GRAVECORD_UPDATE_REPOSITORY` at build time (testers cannot read a
+/// The repository whose releases carry the feeds: `RUSTYCORD_UPDATE_REPOSITORY` at build time (testers cannot read a
 /// private repository's releases, so a tester build may name a public one), else the workspace's.
 pub fn repository() -> &'static str {
-    option_env!("GRAVECORD_UPDATE_REPOSITORY").unwrap_or(env!("CARGO_PKG_REPOSITORY"))
+    option_env!("RUSTYCORD_UPDATE_REPOSITORY").unwrap_or(env!("CARGO_PKG_REPOSITORY"))
 }
 
 /// Which builds an install follows.
@@ -295,7 +295,7 @@ fn redirect_allowed(feed: &Url, target: &Url, policy: Policy) -> bool {
 // ---- the feed ----
 
 /// The release asset that is the setup file.
-pub const SETUP_ASSET: &str = "gravecord-setup.exe";
+pub const SETUP_ASSET: &str = "rustycord-setup.exe";
 
 /// What a release must carry for this copy to update: the Windows setup, or the Linux AppImage with its zsync control
 /// file and signed update manifest.
@@ -315,9 +315,9 @@ pub struct AppImageAssets {
     pub manifest: Url,
 }
 
-/// Whether `name` is a release's AppImage for this machine (`gravecord-<version>-x86_64.AppImage`).
+/// Whether `name` is a release's AppImage for this machine (`rustycord-<version>-x86_64.AppImage`).
 fn is_appimage_asset(name: &str) -> bool {
-    name.starts_with("gravecord-")
+    name.starts_with("rustycord-")
         && name.ends_with(&format!("-{}.AppImage", std::env::consts::ARCH))
 }
 
@@ -610,7 +610,7 @@ pub fn verify_file(path: &Path, size: u64, sha256: &[u8; 32]) -> Result<()> {
 }
 
 fn final_name(version: &Version) -> String {
-    format!("gravecord-setup-{version}.exe")
+    format!("rustycord-setup-{version}.exe")
 }
 
 /// Downloads the setup file into `dir`, verified. A file left by an earlier run is reused when it verifies. An
@@ -812,7 +812,7 @@ fn spawn_detached(path: &Path, args: &[OsString]) -> std::io::Result<()> {
         .map(drop)
 }
 
-/// The folder of the running exe when it is a gravecord install (the installer's record is beside it). Updates apply
+/// The folder of the running exe when it is a rustycord install (the installer's record is beside it). Updates apply
 /// to installs only: a portable folder or a development build is never replaced.
 pub fn installed_dir(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
@@ -980,7 +980,7 @@ fn set_state(state: State) {
 
 /// The feed address in force: the environment, then the `update.feed` storage key, then the channel's feed.
 pub fn configured_feed() -> Result<Url> {
-    let text = std::env::var("GRAVECORD_UPDATE_FEED")
+    let text = std::env::var("RUSTYCORD_UPDATE_FEED")
         .ok()
         .or_else(|| {
             crate::storage::get("update.feed").and_then(|value| value.as_str().map(str::to_owned))
@@ -1007,7 +1007,7 @@ pub fn quit_and_install() -> Result<()> {
         );
     }
     let exe = std::env::current_exe()?;
-    let dir = installed_dir(&exe).context("this copy of gravecord is not installed")?;
+    let dir = installed_dir(&exe).context("this copy of Rustycord is not installed")?;
     apply_with(
         &ready,
         &dir,
@@ -1533,7 +1533,7 @@ pub fn replace_appimage(
     relaunch(target).context("could not start the updated AppImage")
 }
 
-/// Starts `appimage` once this process has quit, as the Windows setup's `--launch` does: gravecord runs one copy at a
+/// Starts `appimage` once this process has quit, as the Windows setup's `--launch` does: rustycord runs one copy at a
 /// time, so the new one must not start while this one still holds the claim.
 #[cfg(target_os = "linux")]
 fn relaunch_when_closed(appimage: &Path) -> std::io::Result<()> {

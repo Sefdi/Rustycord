@@ -146,7 +146,7 @@ pub(in crate::ui) struct State {
     pub(in crate::ui) connections_asked: bool,
     /// The authorized apps were asked for on their own (a bot's DM).
     pub(in crate::ui) tokens_asked: bool,
-    /// The Gravecord group's pages (`mods.rs`).
+    /// The Rustycord group's pages (`mods.rs`).
     pub(in crate::ui) mods: super::mods::State,
     /// The dialog a connection button opens first (`connection_dialogs.rs`).
     pub(in crate::ui) conn: Option<super::connection_dialogs::Dlg>,

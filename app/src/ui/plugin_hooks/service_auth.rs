@@ -3,7 +3,7 @@
 //! the answered location traded for the service's token. Not part of the pinned client.
 //!
 //! The tokens are the account's, one per service and account (the original's `tokens[userId]`): kept in the system
-//! credential store under `gravecord-plugins`, never in `storage.json`, a backup or a log. A capture build keeps them
+//! credential store under `rustycord-plugins`, never in `storage.json`, a backup or a log. A capture build keeps them
 //! in memory only (`plugin token <Id> fake` puts a stand-in there) and never trades a code: the modal posts no grant
 //! and an inert run refuses the trade.
 
@@ -15,9 +15,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 /// The credential store's service name for the plugins' tokens.
-const STORE: &str = "gravecord-plugins";
+const STORE: &str = "rustycord-plugins";
 
-/// The plugin tokens' credential service, a profile's own under `GRAVECORD_PROFILE`.
+/// The plugin tokens' credential service, a profile's own under `RUSTYCORD_PROFILE`.
 fn store() -> dc_auth::credentials::Store {
     dc_auth::credentials::Store::new(match dc_auth::credentials::profile() {
         Some(profile) => format!("{STORE}-{profile}"),

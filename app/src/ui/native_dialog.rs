@@ -73,7 +73,7 @@ pub(super) fn open_paths(
         let _ = cx;
         let (tx, rx) = oneshot::channel();
         let spawn = std::thread::Builder::new()
-            .name("gravecord-open-dialog".into())
+            .name("rustycord-open-dialog".into())
             .spawn(move || {
                 let result = win::open_paths(options, filters);
                 let _ = tx.send(result);
@@ -117,7 +117,7 @@ pub(super) fn save_path(
         let suggested_name = suggested_name.map(str::to_owned);
         let (tx, rx) = oneshot::channel();
         let spawn = std::thread::Builder::new()
-            .name("gravecord-save-dialog".into())
+            .name("rustycord-save-dialog".into())
             .spawn(move || {
                 let result = win::save_path(&directory, suggested_name.as_deref(), filters);
                 let _ = tx.send(result);
@@ -330,15 +330,15 @@ mod tests {
             r"\\server\share\file.json"
         );
         assert_eq!(
-            strip_unc_prefix(Path::new(r"C:\Projects\gravecord")),
-            r"C:\Projects\gravecord"
+            strip_unc_prefix(Path::new(r"C:\Projects\rustycord")),
+            r"C:\Projects\rustycord"
         );
     }
 
     #[test]
     fn default_extension_prefers_suggested_name_then_first_filter() {
         assert_eq!(
-            default_extension(Some("gravecord-plugins-2026-11-20.json"), JSON_FILTERS).as_deref(),
+            default_extension(Some("rustycord-plugins-2026-11-20.json"), JSON_FILTERS).as_deref(),
             Some("json")
         );
         assert_eq!(

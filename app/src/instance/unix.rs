@@ -71,7 +71,7 @@ fn socket_path(dir: &Path, profile: &Path) -> PathBuf {
     let normalized = profile.to_string_lossy();
     let normalized = normalized.trim_end_matches('/');
     dir.join(format!(
-        "gravecord.{:x}.sock",
+        "rustycord.{:x}.sock",
         Md5::digest(normalized.as_bytes())
     ))
 }
@@ -138,7 +138,7 @@ fn serve(path: &Path, listener: UnixListener) -> anyhow::Result<Instance> {
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     let worker = std::thread::Builder::new()
-        .name("gravecord-instance".into())
+        .name("rustycord-instance".into())
         .spawn(move || {
             for stream in listener.incoming() {
                 if stopped.load(Ordering::Acquire) {
@@ -172,7 +172,7 @@ mod tests {
 
     fn temp(tag: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("gravecord-instance-{}-{tag}", std::process::id()));
+            std::env::temp_dir().join(format!("rustycord-instance-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("i.sock")
     }
@@ -181,12 +181,12 @@ mod tests {
     fn profiles_with_a_trailing_slash_share_a_claim_but_other_profiles_do_not() {
         let dir = Path::new("/run/user/1000");
         assert_eq!(
-            socket_path(dir, Path::new("/home/a/.config/gravecord/")),
-            socket_path(dir, Path::new("/home/a/.config/gravecord"))
+            socket_path(dir, Path::new("/home/a/.config/rustycord/")),
+            socket_path(dir, Path::new("/home/a/.config/rustycord"))
         );
         assert_ne!(
-            socket_path(dir, Path::new("/home/a/.config/gravecord")),
-            socket_path(dir, Path::new("/home/b/.config/gravecord"))
+            socket_path(dir, Path::new("/home/a/.config/rustycord")),
+            socket_path(dir, Path::new("/home/b/.config/rustycord"))
         );
     }
 

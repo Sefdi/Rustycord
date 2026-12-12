@@ -1,4 +1,4 @@
-"""Data coverage: every field real answers carry is read by gravecord or has a written reason.
+"""Data coverage: every field real answers carry is read by Rustycord or has a written reason.
 
     python tools/coverage.py record <folder of answer .json files> <area>
         Inventories every key path of the answers (arrays as `[]`, map keys that are ids as `{id}`), with how many

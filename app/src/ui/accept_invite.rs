@@ -1013,9 +1013,9 @@ impl Root {
     #[cfg(feature = "capture")]
     pub(crate) fn script_accept_invite(&mut self, mode: &str, cx: &mut Context<Self>) -> String {
         let base_inv = ResolvedInvite {
-            code: "gravecord".into(),
+            code: "rustycord".into(),
             guild_id: Some("100".into()),
-            guild_name: Some("gravecord community".into()),
+            guild_name: Some("rustycord community".into()),
             guild_icon: None,
             guild_splash: None,
             channel_name: Some("general".into()),
@@ -1050,7 +1050,7 @@ impl Root {
         match mode.trim() {
             "loading" => {
                 self.accept_invite_modal = Some(AcceptInviteModal {
-                    code: "gravecord".into(),
+                    code: "rustycord".into(),
                     phase: AcceptInvitePhase::Loading,
                     settings_open: false,
                     nickname: Self::make_accept_nickname_editor(cx),
@@ -1083,7 +1083,7 @@ impl Root {
             }
             "limit" => {
                 self.accept_invite_modal = Some(AcceptInviteModal {
-                    code: "gravecord".into(),
+                    code: "rustycord".into(),
                     phase: AcceptInvitePhase::Ready(Box::new(base_inv)),
                     settings_open: false,
                     nickname: Self::make_accept_nickname_editor(cx),
@@ -1100,7 +1100,7 @@ impl Root {
                 let mut inv = base_inv;
                 inv.target_application_name = Some("Watch Together".into());
                 self.accept_invite_modal = Some(AcceptInviteModal {
-                    code: "gravecord".into(),
+                    code: "rustycord".into(),
                     phase: AcceptInvitePhase::Ready(Box::new(inv)),
                     settings_open: false,
                     nickname: Self::make_accept_nickname_editor(cx),
@@ -1120,7 +1120,7 @@ impl Root {
             }
             _ => {
                 self.accept_invite_modal = Some(AcceptInviteModal {
-                    code: "gravecord".into(),
+                    code: "rustycord".into(),
                     phase: AcceptInvitePhase::Ready(Box::new(base_inv)),
                     settings_open: true,
                     nickname: Self::make_accept_nickname_editor(cx),
@@ -1164,7 +1164,7 @@ mod tests {
             "ok": true,
             "status": 200,
             "body": {
-                "code": "gravecord",
+                "code": "rustycord",
                 "guild": { "id": "123", "name": "Test" },
                 "channel": { "id": "456", "name": "general" }
             }

@@ -1307,7 +1307,7 @@ impl Root {
 
     #[cfg(feature = "capture")]
     pub(crate) fn script_dm_rail(&mut self, words: &[&str], cx: &mut Context<Self>) -> String {
-        if std::env::var("GRAVECORD_NO_SETTINGS_WRITE").as_deref() != Ok("1")
+        if std::env::var("RUSTYCORD_NO_SETTINGS_WRITE").as_deref() != Ok("1")
             || (self.guild != Some(1568692564637524109) && self.capture_dm_rail.is_none())
         {
             return "DM rail preview must start in fixture guild with settings-write guard".into();

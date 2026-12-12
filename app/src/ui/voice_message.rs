@@ -1502,7 +1502,7 @@ enum RecPhase {
 
 /// The one voice recording of the app (the official controller allows one at a time).
 pub(super) struct RecState {
-    /// A forced answer for the experiment gate: `GRAVECORD_EXPERIMENT_VOICE_RECORDING=1|0` or `vm rec on|off`.
+    /// A forced answer for the experiment gate: `RUSTYCORD_EXPERIMENT_VOICE_RECORDING=1|0` or `vm rec on|off`.
     pub(super) forced: Option<bool>,
     channel: Option<u64>,
     phase: RecPhase,
@@ -1518,7 +1518,7 @@ pub(super) struct RecState {
 impl RecState {
     pub(super) fn new() -> Self {
         Self {
-            forced: std::env::var("GRAVECORD_EXPERIMENT_VOICE_RECORDING")
+            forced: std::env::var("RUSTYCORD_EXPERIMENT_VOICE_RECORDING")
                 .ok()
                 .and_then(|value| match value.as_str() {
                     "1" => Some(true),
@@ -1866,7 +1866,7 @@ impl Root {
             }
         }
         self.voice_rec.borrow_mut().finalizing = false;
-        if !crate::storage::is_capture_run() && std::env::var_os("GRAVECORD_INERT").is_none() {
+        if !crate::storage::is_capture_run() && std::env::var_os("RUSTYCORD_INERT").is_none() {
             let _ = crate::sounds::play("voice_message_recording_stopped");
         }
         self.voice_rec.borrow_mut().pending_stop_toast = true;

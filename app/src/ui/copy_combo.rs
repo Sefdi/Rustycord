@@ -129,7 +129,7 @@ pub fn build_version_copy_text() -> String {
     )
 }
 
-/// The footer's second line, where the official client names its host version: gravecord's version, the commit it
+/// The footer's second line, where the official client names its host version: rustycord's version, the commit it
 /// was built from (`crate::provenance`) and the architecture, `0.1.0 (1a2b3c4) (x64)`. A capture build leaves the
 /// commit out, so the settings screens it is compared on stay the same from one commit to the next.
 pub fn host_version() -> String {

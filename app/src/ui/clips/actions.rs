@@ -137,10 +137,10 @@ pub(super) fn export_trimmed(
     })
 }
 
-/// Where exports go: the Downloads folder (a capture run may point `GRAVECORD_EXPORT_DIR` elsewhere).
+/// Where exports go: the Downloads folder (a capture run may point `RUSTYCORD_EXPORT_DIR` elsewhere).
 fn export_folder() -> Option<PathBuf> {
     #[cfg(feature = "capture")]
-    if let Some(dir) = std::env::var_os("GRAVECORD_EXPORT_DIR") {
+    if let Some(dir) = std::env::var_os("RUSTYCORD_EXPORT_DIR") {
         return Some(PathBuf::from(dir));
     }
     crate::storage::home_dir().map(|home| home.join("Downloads"))
@@ -471,7 +471,7 @@ pub(in crate::ui) struct ShareClip {
 
 /// Where a shared clip is written before it is uploaded.
 fn share_folder() -> PathBuf {
-    std::env::temp_dir().join("gravecord-clip-share")
+    std::env::temp_dir().join("rustycord-clip-share")
 }
 
 impl Root {

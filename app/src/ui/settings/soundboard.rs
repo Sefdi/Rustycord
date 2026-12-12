@@ -440,9 +440,9 @@ mod tests {
 
     #[test]
     fn the_server_list_starts_with_all_servers() {
-        let options = server_options(["gravecord fixture".to_owned(), "Second".to_owned()]);
+        let options = server_options(["rustycord fixture".to_owned(), "Second".to_owned()]);
         let names: Vec<&str> = options.iter().map(|option| option.as_ref()).collect();
-        assert_eq!(names, ["All Servers", "gravecord fixture", "Second"]);
+        assert_eq!(names, ["All Servers", "rustycord fixture", "Second"]);
         assert_eq!(server_options(Vec::new()).len(), 1);
     }
 

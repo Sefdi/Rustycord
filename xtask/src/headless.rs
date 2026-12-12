@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 #[cfg(windows)]
-const DESKTOP: &str = "gravecord-headless";
+const DESKTOP: &str = "rustycord-headless";
 #[cfg(windows)]
 const ATTACH_WAIT: Duration = Duration::from_secs(5);
 

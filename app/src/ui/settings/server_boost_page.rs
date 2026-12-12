@@ -146,7 +146,7 @@ fn answer_lines(chars: usize) -> f32 {
     chars.div_ceil(100).max(1) as f32
 }
 
-/// "gravecord fixture" as "gf": the first letter of each word.
+/// "rustycord fixture" as "rf": the first letter of each word.
 fn acronym(name: &str) -> String {
     name.split_whitespace()
         .filter_map(|word| word.chars().next())

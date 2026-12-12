@@ -97,7 +97,7 @@ fn scratch_file(bytes: &[u8]) -> Option<std::path::PathBuf> {
         .ok()?
         .as_nanos();
     let dir = std::env::temp_dir()
-        .join("gravecord-gifmaker")
+        .join("rustycord-gifmaker")
         .join(nanos.to_string());
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(FILE_NAME);

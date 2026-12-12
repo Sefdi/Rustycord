@@ -620,10 +620,10 @@ fn apply_failed() -> &'static str {
 }
 
 /// The folders searched for the segmentation model: next to the executable, in this run's data folder, and the one
-/// `GRAVECORD_SEGMENTATION_MODELS` names.
+/// `RUSTYCORD_SEGMENTATION_MODELS` names.
 fn model_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(dir) = std::env::var_os("GRAVECORD_SEGMENTATION_MODELS") {
+    if let Some(dir) = std::env::var_os("RUSTYCORD_SEGMENTATION_MODELS") {
         dirs.push(std::path::PathBuf::from(dir));
     }
     if let Some(exe_dir) = std::env::current_exe()
@@ -638,11 +638,11 @@ fn model_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
-/// Capture builds only: `GRAVECORD_VIDEO_BACKGROUND_DEMO=1` counts as a camera being there, so the harness can draw
+/// Capture builds only: `RUSTYCORD_VIDEO_BACKGROUND_DEMO=1` counts as a camera being there, so the harness can draw
 /// the grid on a machine without one. No device is opened either way.
 fn demo_camera() -> bool {
     cfg!(feature = "capture")
-        && std::env::var("GRAVECORD_VIDEO_BACKGROUND_DEMO").as_deref() == Ok("1")
+        && std::env::var("RUSTYCORD_VIDEO_BACKGROUND_DEMO").as_deref() == Ok("1")
 }
 
 /// A list of strings kept in storage.

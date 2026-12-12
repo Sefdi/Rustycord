@@ -4,7 +4,7 @@
 //! Every scenario in `tests/plugins-off/scenarios.txt` is captured headless (`headless.rs`) in three runs of the same
 //! capture build:
 //!
-//! - `reference`: `GRAVECORD_PLUGINS_BYPASS=1`, every hook site takes the pinned client's path without reading the
+//! - `reference`: `RUSTYCORD_PLUGINS_BYPASS=1`, every hook site takes the pinned client's path without reading the
 //!   plugin state (`app/src/plugins.rs`, `bypassed`);
 //! - `master-off`: the master switch off, every plugin turned on and every setting changed from its default;
 //! - `each-off`: the master switch on and every plugin turned off.
@@ -47,7 +47,7 @@ const SETTLE: &str = "settle 20000";
 
 thread_local! {
     /// The last signed-in launch: Discord flags an account after bursts of logins, so
-    /// launches are spaced like perf's (`perf::launch_gap`, `GRAVECORD_PERF_GAP_SECS`).
+    /// launches are spaced like perf's (`perf::launch_gap`, `RUSTYCORD_PERF_GAP_SECS`).
     static LAST_LAUNCH: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     /// `--replay <folder>`: every launch is answered by a local replay of that recording (`replay.rs`) instead of
     /// Discord, a server of its own for each launch so each starts from the recording's beginning, as perf's do.
@@ -162,16 +162,16 @@ fn capture(
     // SAFETY: xtask is single-threaded here; nothing else reads the environment while it changes.
     unsafe {
         for (key, value) in [
-            ("GRAVECORD_INERT", "1"),
-            ("GRAVECORD_NO_SETTINGS_WRITE", "1"),
-            ("GRAVECORD_CACHE", "1"),
+            ("RUSTYCORD_INERT", "1"),
+            ("RUSTYCORD_NO_SETTINGS_WRITE", "1"),
+            ("RUSTYCORD_CACHE", "1"),
         ] {
             std::env::set_var(key, value);
         }
         if mode == Mode::Reference {
-            std::env::set_var("GRAVECORD_PLUGINS_BYPASS", "1");
+            std::env::set_var("RUSTYCORD_PLUGINS_BYPASS", "1");
         } else {
-            std::env::remove_var("GRAVECORD_PLUGINS_BYPASS");
+            std::env::remove_var("RUSTYCORD_PLUGINS_BYPASS");
         }
     }
     let args = vec![
@@ -194,9 +194,9 @@ fn capture(
             )?;
             // SAFETY: as above; the replay server's threads never read the environment.
             unsafe {
-                std::env::set_var("GRAVECORD_REPLAY", &server.url);
+                std::env::set_var("RUSTYCORD_REPLAY", &server.url);
                 std::env::set_var(
-                    "GRAVECORD_REPLAY_ACCOUNT",
+                    "RUSTYCORD_REPLAY_ACCOUNT",
                     server.account.as_deref().unwrap_or("0"),
                 );
             }
@@ -399,9 +399,9 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
     }
     let args = names.as_slice();
     let target = target_dir(repo);
-    let exe = target.join("debug").join("gravecord.exe");
+    let exe = target.join("debug").join("rustycord.exe");
     let status = Command::new("cargo")
-        .args(["build", "-p", "gravecord", "--features", "capture"])
+        .args(["build", "-p", "rustycord", "--features", "capture"])
         .current_dir(repo)
         .status()
         .context("building the capture build")?;

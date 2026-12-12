@@ -31,7 +31,7 @@ fn retry_delay(failures: u32) -> u32 {
 
 fn callback_message() -> u32 {
     static MESSAGE: OnceLock<u32> = OnceLock::new();
-    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("gravecord.TrayCallback")) })
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("rustycord.TrayCallback")) })
 }
 fn restart_message() -> u32 {
     static MESSAGE: OnceLock<u32> = OnceLock::new();
@@ -39,7 +39,7 @@ fn restart_message() -> u32 {
 }
 fn setup_quit_message() -> u32 {
     static MESSAGE: OnceLock<u32> = OnceLock::new();
-    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("gravecord.QuitForSetup")) })
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("rustycord.QuitForSetup")) })
 }
 
 struct OwnedIcon(HICON);
@@ -205,7 +205,7 @@ impl Native {
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = callback_message();
         data.hIcon = icon;
-        for (slot, unit) in data.szTip.iter_mut().zip("gravecord".encode_utf16()) {
+        for (slot, unit) in data.szTip.iter_mut().zip("Rustycord".encode_utf16()) {
             *slot = unit;
         }
         let existed = self.present.get();

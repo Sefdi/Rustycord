@@ -253,7 +253,7 @@ impl Root {
         const FIXTURE: Id = 1568692564637524109;
         if action == "fixture" {
             if self.guild != Some(FIXTURE)
-                || std::env::var("GRAVECORD_NO_SETTINGS_WRITE").as_deref() != Ok("1")
+                || std::env::var("RUSTYCORD_NO_SETTINGS_WRITE").as_deref() != Ok("1")
             {
                 return "fixture setup refused".into();
             }

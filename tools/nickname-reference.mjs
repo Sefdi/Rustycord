@@ -8,7 +8,7 @@ const page = await connect();
 try {
   console.log(JSON.stringify(await page.evaluate(`(() => {
     ${PRELUDE}
-    const key = '__gravecordNicknameReference';
+    const key = '__rustycordNicknameReference';
     const store = req(994500).A;
     const search = req(450827).A;
     // Refresh only this user's derived search index; no dispatcher or relationship mutation.

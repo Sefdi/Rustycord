@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn main() {
-    if std::env::var_os("GRAVECORD_SIM_TRACE").is_some() {
+    if std::env::var_os("RUSTYCORD_SIM_TRACE").is_some() {
         use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
         tracing_subscriber::registry()
             .with(

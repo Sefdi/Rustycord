@@ -64,7 +64,7 @@ pub(in crate::ui) fn command_options() -> Vec<Opt> {
 }
 
 fn frame_cache_dir() -> PathBuf {
-    std::env::temp_dir().join("gravecord-petpet-frames")
+    std::env::temp_dir().join("rustycord-petpet-frames")
 }
 
 fn ensure_frames_loaded(root: &Root) {
@@ -290,7 +290,7 @@ impl Root {
         let frames = STATE.with(|c| c.borrow().frames.clone());
         let task = cx.background_executor().spawn(async move {
             let gif = compose_gif(&base_bytes, &frames, delay_ms, resolution)?;
-            let dir = std::env::temp_dir().join("gravecord-petpet");
+            let dir = std::env::temp_dir().join("rustycord-petpet");
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let path = dir.join("petpet.gif");
             std::fs::write(&path, &gif).map_err(|e| e.to_string())?;

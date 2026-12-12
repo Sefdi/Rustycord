@@ -217,7 +217,7 @@ const DATAPRIVACY: &[Node] = &[
                     label: "Activity Privacy",
                     badge: false,
                     description: &[(
-                        "Control how your game and app activity is shared—what's visible and who sees it. You're sharing activity with gravecord fixture and 1 other server.",
+                        "Control how your game and app activity is shared—what's visible and who sees it. You're sharing activity with Rustycord Fixture and 1 other server.",
                         false,
                     )],
                     icon: Some("settings_lead_profile_privacy_to_activity_privacy_navigator"),
@@ -2471,7 +2471,7 @@ macro_rules! system_general {
 const SYSTEM_GENERAL: &[Node] = system_general!();
 
 /// Not in the pinned client: Linux's window rows, remembering the window (`window_state.rs`) and the desktop's own
-/// title bar instead of gravecord's (`window_frame.rs`).
+/// title bar instead of rustycord's (`window_frame.rs`).
 #[cfg(target_os = "linux")]
 const SYSTEM_GENERAL: &[Node] = system_general!(
     Node::Switch {
@@ -2479,7 +2479,7 @@ const SYSTEM_GENERAL: &[Node] = system_general!(
         label: "Remember the window's size and position",
         badge: false,
         description: &[(
-            "Opens gravecord where you closed it. On Wayland your desktop chooses where windows go, so only the size and whether it was maximized come back.",
+            "Opens Rustycord where you closed it. On Wayland your desktop chooses where windows go, so only the size and whether it was maximized come back.",
             false,
         )],
         on: true,
@@ -2489,7 +2489,7 @@ const SYSTEM_GENERAL: &[Node] = system_general!(
         label: "Use your desktop's title bar",
         badge: false,
         description: &[(
-            "Shows your desktop's title bar and window buttons above gravecord instead of its own.",
+            "Shows your desktop's title bar and window buttons above Rustycord instead of its own.",
             false,
         )],
         on: false,
@@ -2751,7 +2751,7 @@ const ACTIVITYPRIVACY: &[Node] = &[
             },
             Node::Switch {
                 key: "activity_sharing_per_guild_setting",
-                label: "gravecord fixture",
+                label: "rustycord fixture",
                 badge: false,
                 description: &[("1 member", false)],
                 on: true,

@@ -6,7 +6,7 @@
 //! with the times of the pictures they encode. The element choices and settings follow Serein's `screen/gstreamer.rs`
 //! (`crates/discord-voice`, MIT OR Apache-2.0); the session handling follows the Media Foundation encoder beside this.
 //!
-//! `GRAVECORD_H264_ENCODER` names one element to use instead (`x264enc` tests the path without a GPU).
+//! `RUSTYCORD_H264_ENCODER` names one element to use instead (`x264enc` tests the path without a GPU).
 
 use super::{Config, Output, Profile};
 use crate::{Error, Result};
@@ -145,7 +145,7 @@ impl Encoder {
     pub(super) fn new_with_gop(config: Config, gop_override: Option<u32>) -> Result<Self> {
         gst::init().map_err(|_| Error::unavailable("GStreamer is unavailable"))?;
         let gop = gop_override.unwrap_or_else(|| config.gop()).max(1);
-        let chosen = std::env::var("GRAVECORD_H264_ENCODER").ok();
+        let chosen = std::env::var("RUSTYCORD_H264_ENCODER").ok();
         let candidates: Vec<&'static str> = match chosen.as_deref() {
             Some(name) if !name.is_empty() => vec![Box::leak(name.to_owned().into_boxed_str())],
             _ => ELEMENTS.to_vec(),

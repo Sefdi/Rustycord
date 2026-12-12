@@ -1,11 +1,11 @@
 //! The log file behind Debug Logging (Voice & Video > Advanced): "Saves debug logs to voice module folder that you can
 //! upload to Discord Support". The official switch lives in the native voice module; here it switches a file logger
-//! on and off while the app runs, writing the debug events of gravecord's own crates into a file of the voice folder.
+//! on and off while the app runs, writing the debug events of rustycord's own crates into a file of the voice folder.
 //! `--log <file>` (runs driven from outside) keeps writing every debug event to its file, as before.
 //!
 //! Debug events may name user ids, so the files stay on this machine unless the user uploads them (Upload Logs).
 //! Addresses are written as scheme, host and path only: every line passes `dc_http::redact::text` on its way into a
-//! file, so no query string, fragment or user name and password of an address reaches one. gravecord's own log lines
+//! file, so no query string, fragment or user name and password of an address reaches one. rustycord's own log lines
 //! print no request or response header.
 
 use std::fs::File;
@@ -81,7 +81,7 @@ impl Write for Writer {
             }
             if let Some(sink) = tester {
                 if sink.written + buffer.len() as u64 > TESTER_FILE_BYTES
-                    && let Some((file, _)) = new_file(&sink.folder, "gravecord")
+                    && let Some((file, _)) = new_file(&sink.folder, "rustycord")
                 {
                     sink.file = file;
                     sink.written = 0;
@@ -109,7 +109,7 @@ impl<'a> MakeWriter<'a> for Writer {
 
 /// Whether a debug log file takes an event of this target: the app and its own crates, not the HTTP stack's chatter.
 fn ours(target: &str) -> bool {
-    target.starts_with("gravecord") || target.starts_with("dc_") || target.starts_with("app")
+    target.starts_with("rustycord") || target.starts_with("dc_") || target.starts_with("app")
 }
 
 /// Installs the global subscriber. Nothing is written until a file is open.
@@ -172,7 +172,7 @@ fn new_file(folder: &Path, prefix: &str) -> Option<(File, PathBuf)> {
 
 /// Switches the debug log file on: a new file in `folder`, the older ones beyond [`KEEP_FILES`] removed.
 pub fn start_file(folder: &Path) -> Option<PathBuf> {
-    let (file, path) = new_file(folder, "gravecord-voice")?;
+    let (file, path) = new_file(folder, "rustycord-voice")?;
     let mut sinks = SINKS.lock().ok()?;
     sinks.debug = Some(file);
     DEBUG.store(true, Ordering::Release);
@@ -181,12 +181,12 @@ pub fn start_file(folder: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-/// A tester build's log, on from start to exit: the debug events of gravecord's own crates in a new
-/// `gravecord-<seconds>.log` of `folder`, a new file every [`TESTER_FILE_BYTES`], the newest [`KEEP_FILES`] kept.
+/// A tester build's log, on from start to exit: the debug events of rustycord's own crates in a new
+/// `rustycord-<seconds>.log` of `folder`, a new file every [`TESTER_FILE_BYTES`], the newest [`KEEP_FILES`] kept.
 /// Addresses in it have no queries (`dc_http::redact`) and tokens are never logged. Lines can still name user ids
 /// and the paths of requests (a channel or message id), so read a file before posting it publicly.
 pub fn start_tester_file(folder: &Path) -> Option<PathBuf> {
-    let (file, path) = new_file(folder, "gravecord")?;
+    let (file, path) = new_file(folder, "rustycord")?;
     let mut sinks = SINKS.lock().ok()?;
     sinks.tester = Some(TesterSink {
         folder: folder.to_owned(),

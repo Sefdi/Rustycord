@@ -73,7 +73,7 @@ impl RecordingCollector {
 }
 
 pub(crate) fn recordings_dir() -> PathBuf {
-    std::env::temp_dir().join("gravecord-screen-recorder")
+    std::env::temp_dir().join("rustycord-screen-recorder")
 }
 
 /// Builds `VideoInput` and optional `AudioInput` and atomically writes `recording-<ts>.mp4`.
@@ -214,7 +214,7 @@ mod tests {
         collector.push_audio(&vec![0.05f32; 3840]);
 
         let dir =
-            std::env::temp_dir().join(format!("gravecord-screen-rec-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rustycord-screen-rec-test-{}", std::process::id()));
         let path = collector.finish(&dir).expect("write mp4");
         let bytes = fs::read(&path).expect("read mp4");
         assert!(bytes.len() > 64);

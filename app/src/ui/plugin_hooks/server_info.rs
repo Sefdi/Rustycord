@@ -741,7 +741,7 @@ mod tests {
 
     #[test]
     fn acronyms_and_levels_follow_the_original() {
-        assert_eq!(acronym("gravecord fixture"), "gf");
+        assert_eq!(acronym("rustycord fixture"), "rf");
         assert_eq!(acronym("Bob's Place Here"), "BPH");
         assert_eq!(verification(Some(2)), "Medium");
         assert_eq!(verification(Some(9)), "?");

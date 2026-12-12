@@ -50,12 +50,17 @@ pub fn md5_hex(input: &str) -> String {
 }
 
 pub fn normalized_base_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        Some(trimmed.to_owned())
-    } else {
-        None
+    let url = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
     }
+    Some(url.as_str().trim_end_matches('/').to_owned())
 }
 
 pub fn subsonic_now_playing_url(
@@ -64,27 +69,13 @@ pub fn subsonic_now_playing_url(
     password: &str,
     salt: &str,
 ) -> Option<String> {
+    if username.trim().is_empty() || password.is_empty() {
+        return None;
+    }
     let base = normalized_base_url(server_url)?;
     let token = md5_hex(&format!("{password}{salt}"));
     Some(format!(
-        "{base}/rest/getNowPlaying.view?u={}&t={token}&s={}&v=1.12.0&c=gravecord-rpc&f=json",
-        percent_encode(username),
-        percent_encode(salt)
-    ))
-}
-
-pub fn subsonic_cover_url(
-    server_url: &str,
-    cover_art: &str,
-    username: &str,
-    password: &str,
-    salt: &str,
-) -> Option<String> {
-    let base = normalized_base_url(server_url)?;
-    let token = md5_hex(&format!("{password}{salt}"));
-    Some(format!(
-        "{base}/rest/getCoverArt?id={}&u={}&t={token}&s={}&v=1.12.0&c=gravecord-rpc",
-        percent_encode(cover_art),
+        "{base}/rest/getNowPlaying.view?u={}&t={token}&s={}&v=1.12.0&c=rustycord-rpc&f=json",
         percent_encode(username),
         percent_encode(salt)
     ))
@@ -119,23 +110,19 @@ pub fn navidrome_format_template(
 pub fn parse_navidrome_activity(
     body: &Value,
     username: &str,
-    password: &str,
-    server_url: &str,
-    salt: &str,
     opts: &Value,
     now_ms: i64,
 ) -> Option<Value> {
     let entries = body["subsonic-response"]["nowPlaying"]["entry"].as_array()?;
     let target_user = username.trim();
-    let entry = entries
-        .iter()
-        .find(|e| {
-            target_user.is_empty()
-                || e["username"]
-                    .as_str()
-                    .is_some_and(|u| u.eq_ignore_ascii_case(target_user))
-        })
-        .or_else(|| entries.first())?;
+    if target_user.is_empty() {
+        return None;
+    }
+    let entry = entries.iter().find(|entry| {
+        entry["username"]
+            .as_str()
+            .is_some_and(|playing_user| playing_user.eq_ignore_ascii_case(target_user))
+    })?;
     let title = entry["title"].as_str().unwrap_or("Unknown Track");
     let artist = entry["artist"].as_str().unwrap_or("Unknown Artist");
     let album = entry["album"].as_str().unwrap_or("");
@@ -199,12 +186,6 @@ pub fn parse_navidrome_activity(
     let end_ms = (duration_secs > 0 && !paused).then_some(start_ms + duration_secs * 1000);
 
     let mut assets = serde_json::Map::new();
-    if opts["nd_albumArtMode"].as_str() == Some("instance")
-        && let Some(cover_id) = entry["coverArt"].as_str()
-        && let Some(cover_url) = subsonic_cover_url(server_url, cover_id, username, password, salt)
-    {
-        assets.insert("large_image".to_owned(), json!(cover_url));
-    }
     if opts["nd_showAlbum"].as_bool().unwrap_or(true) {
         let large_text = navidrome_format_template(
             opts["nd_largeTextString"].as_str().unwrap_or("{album}"),
@@ -267,7 +248,10 @@ pub fn parse_abs_activity(body: &Value, server_url: &str, now_ms: i64) -> Option
     {
         assets.insert(
             "large_image".to_owned(),
-            json!(format!("{base}/api/items/{library_item_id}/cover")),
+            json!(format!(
+                "{base}/api/items/{}/cover",
+                percent_encode(library_item_id)
+            )),
         );
     }
     assets.insert("large_text".to_owned(), json!(title));
@@ -513,7 +497,10 @@ pub fn parse_jellyfin_activity(
         if let Some(id) = cover_id {
             assets.insert(
                 "large_image".to_owned(),
-                json!(format!("{base}/Items/{id}/Images/Primary")),
+                json!(format!(
+                    "{base}/Items/{}/Images/Primary",
+                    percent_encode(id)
+                )),
             );
         }
     }
@@ -596,7 +583,10 @@ pub fn parse_plex_activity(
     let mut assets = serde_json::Map::new();
     if opts["px_showCover"].as_bool().unwrap_or(false)
         && !opts["px_privacyMode"].as_bool().unwrap_or(false)
-        && let Some(thumb) = item["thumb"].as_str()
+        && let Some(thumb) = item["thumb"]
+            .as_str()
+            .and_then(|url| url.split(['?', '#']).next())
+            .filter(|path| path.starts_with('/') && !path.contains('\\'))
         && let Some(base) = normalized_base_url(server_url)
     {
         assets.insert("large_image".to_owned(), json!(format!("{base}{thumb}")));
@@ -749,6 +739,16 @@ mod tests {
     }
 
     #[test]
+    fn media_server_base_does_not_embed_credentials() {
+        assert!(normalized_base_url("https://media.example/subsonic?q=private").is_none());
+        assert!(normalized_base_url("https://user:pass@media.example").is_none());
+        assert_eq!(
+            normalized_base_url("https://media.example/subsonic/").as_deref(),
+            Some("https://media.example/subsonic")
+        );
+    }
+
+    #[test]
     fn parses_navidrome_statsfm_and_gensokyo_payloads() {
         let nd = json!({
             "subsonic-response": {
@@ -758,6 +758,7 @@ mod tests {
                         "title": "Bad Apple!!",
                         "artist": "Alstroemeria Records",
                         "album": "Lovelight",
+                        "coverArt": "cover-123",
                         "duration": 318,
                         "minutesAgo": 1
                     }]
@@ -769,22 +770,16 @@ mod tests {
             "nd_detailsString": "{song}",
             "nd_stateString": "{artist}",
             "nd_largeTextString": "{album}",
+            "nd_albumArtMode": "instance",
             "nd_showAlbum": true,
             "nd_hideOnPause": true
         });
-        let act = parse_navidrome_activity(
-            &nd,
-            "alice",
-            "pw",
-            "https://nd.local",
-            "salt",
-            &opts,
-            1_000_000,
-        )
-        .unwrap();
+        let act = parse_navidrome_activity(&nd, "alice", &opts, 1_000_000).unwrap();
         assert_eq!(act["details"], json!("Bad Apple!!"));
         assert_eq!(act["state"], json!("Alstroemeria Records"));
         assert_eq!(act["assets"]["large_text"], json!("Lovelight"));
+        assert!(act["assets"].get("large_image").is_none());
+        assert!(parse_navidrome_activity(&nd, "other-user", &opts, 1_000_000).is_none());
 
         let sfm = json!({
             "item": {

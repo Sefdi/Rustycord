@@ -1,4 +1,4 @@
-//! Inert mode (`GRAVECORD_INERT=1`, capture feature only): the app can look and read but cannot act on the outside
+//! Inert mode (`RUSTYCORD_INERT=1`, capture feature only): the app can look and read but cannot act on the outside
 //! world. Requests from the UI are default-denied in `net.rs`; gpui skips the system effects (clipboard, browser,
 //! file dialogs, quit, window close and minimise); capture devices, log out and the like call `skip` here.
 //! Every refusal or skip is logged as `inert: ...` and counted, so the crawler counts the control as wired.
@@ -12,7 +12,7 @@ static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Whether this run is inert. Always false without the capture feature.
 pub fn on() -> bool {
-    cfg!(feature = "capture") && std::env::var("GRAVECORD_INERT").as_deref() == Ok("1")
+    cfg!(feature = "capture") && std::env::var("RUSTYCORD_INERT").as_deref() == Ok("1")
 }
 
 /// Turns the mode on in gpui too. Called once at start.
@@ -146,15 +146,6 @@ mod tests {
                     activities: Vec::new(),
                     since: 0,
                     afk: false,
-                },
-                Inert::Deny,
-            ),
-            (
-                Request::QuestActivityComplete {
-                    key: "questify:activity:1".into(),
-                    quest_id: "987654321098765432".into(),
-                    app_id: "123456789012345678".into(),
-                    target: 10,
                 },
                 Inert::Deny,
             ),

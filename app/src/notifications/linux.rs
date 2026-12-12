@@ -6,7 +6,7 @@
 //! click (notification spec 1.2, `ActivationToken`) so a Wayland compositor gives the window focus; reading the
 //! channel closes its notifications, as Windows takes a channel's toasts out of the Action Center.
 //! The taskbar badge and the window's flashing go out as the `com.canonical.Unity.LauncherEntry` signal, which KDE's
-//! task manager and most docks (Dash to Dock, Plank, Latte) read for gravecord.desktop: the count, and urgency while a
+//! task manager and most docks (Dash to Dock, Plank, Latte) read for rustycord.desktop: the count, and urgency while a
 //! mention waits. Capture runs never construct this worker.
 
 use super::{Command, Notice};
@@ -70,7 +70,7 @@ fn close(bus: &zbus::blocking::Connection, ids: &[u32]) {
     }
 }
 
-/// `Notify`: the notice with its body as the default action, under gravecord's desktop entry (which the server shows
+/// `Notify`: the notice with its body as the default action, under rustycord's desktop entry (which the server shows
 /// it as, and finds its icon and settings by), the author's avatar as its icon, and the server's own timeout.
 fn show(
     bus: &zbus::blocking::Connection,
@@ -81,7 +81,7 @@ fn show(
     use zbus::zvariant::Value;
     let hints: HashMap<&str, Value> = HashMap::from([
         ("category", Value::from("im.received")),
-        ("desktop-entry", Value::from("gravecord")),
+        ("desktop-entry", Value::from("rustycord")),
     ]);
     let icon = icon
         .map(|path| path.to_string_lossy().into_owned())
@@ -92,7 +92,7 @@ fn show(
         Some(SERVICE),
         "Notify",
         &(
-            "gravecord",
+            "Rustycord",
             0u32,
             icon.as_str(),
             notice.title.as_str(),
@@ -214,10 +214,10 @@ fn update_launcher(launcher: Launcher) {
     ]);
     let sent = bus.emit_signal(
         None::<&str>,
-        "/com/canonical/unity/launcherentry/gravecord",
+        "/com/canonical/unity/launcherentry/rustycord",
         "com.canonical.Unity.LauncherEntry",
         "Update",
-        &("application://gravecord.desktop", properties),
+        &("application://rustycord.desktop", properties),
     );
     if let Err(error) = sent {
         tracing::debug!(%error, "launcher entry not updated");
@@ -236,7 +236,7 @@ pub(super) fn run(commands: Receiver<Command>, updates: UnboundedSender<Update>)
     if let Some(bus) = bus.clone() {
         let listener = (updates.clone(), shown.clone());
         let started = std::thread::Builder::new()
-            .name("gravecord-notification-clicks".to_owned())
+            .name("rustycord-notification-clicks".to_owned())
             .spawn(move || {
                 if let Err(error) = listen(&bus, listener.0, listener.1) {
                     tracing::warn!(%error, "notification clicks unavailable");

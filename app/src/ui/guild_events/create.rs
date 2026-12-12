@@ -222,10 +222,10 @@ impl Create {
     }
 }
 
-/// The local time. Capture runs may fix it (`GRAVECORD_NOW=2026-11-10T13:10:00`) so the date fields match a recorded frame.
+/// The local time. Capture runs may fix it (`RUSTYCORD_NOW=2026-11-10T13:10:00`) so the date fields match a recorded frame.
 pub(super) fn now() -> NaiveDateTime {
     #[cfg(feature = "capture")]
-    if let Some(fixed) = std::env::var("GRAVECORD_NOW")
+    if let Some(fixed) = std::env::var("RUSTYCORD_NOW")
         .ok()
         .and_then(|text| NaiveDateTime::parse_from_str(&text, "%Y-%m-%dT%H:%M:%S").ok())
     {
@@ -892,12 +892,12 @@ impl Root {
         cx.notify();
     }
 
-    /// Capture runs: with `GRAVECORD_EVENT_DELETE_AFTER_CREATE` set, the event just created is deleted again at once
+    /// Capture runs: with `RUSTYCORD_EVENT_DELETE_AFTER_CREATE` set, the event just created is deleted again at once
     /// (`DELETE /guilds/{guild}/scheduled-events/{event}`, `deleteGuildEvent`), so a proof of the create request leaves
     /// nothing behind.
     #[cfg(feature = "capture")]
     fn delete_proof_event(&mut self, event: &Value) {
-        if std::env::var_os("GRAVECORD_EVENT_DELETE_AFTER_CREATE").is_none() {
+        if std::env::var_os("RUSTYCORD_EVENT_DELETE_AFTER_CREATE").is_none() {
             return;
         }
         let (Some(guild), Some(id)) = (event["guild_id"].as_str(), event["id"].as_str()) else {

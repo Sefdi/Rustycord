@@ -5,7 +5,10 @@ use crate::paths::{self, MANIFEST, UNINSTALLER};
 use crate::payload::Archive;
 use crate::winsys;
 use anyhow::{Context, Result, bail};
+use std::io::{Read as _, Seek as _, Write as _};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 pub struct Plan {
     pub dir: PathBuf,
@@ -139,7 +142,7 @@ impl Manifest {
 }
 
 pub fn read_manifest(dir: &Path) -> Option<Manifest> {
-    std::fs::read_to_string(dir.join(MANIFEST))
+    std::fs::read_to_string(checked_install_path(dir, MANIFEST).ok()?)
         .ok()
         .map(|text| Manifest::parse(&text))
 }
@@ -156,6 +159,29 @@ pub fn size_kib(archive: &Archive) -> u32 {
 
 const STAGED: &str = ".gc-new";
 const BACKUP: &str = ".gc-old";
+
+fn checked_install_path(dir: &Path, name: &str) -> Result<PathBuf> {
+    let relative = paths::safe_relative(name).context("unsafe install path")?;
+    let mut candidate = dir.to_path_buf();
+    for component in relative.components() {
+        candidate.push(component.as_os_str());
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => {
+                bail!(
+                    "{} is a link inside the install folder",
+                    candidate.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Could not check {}", candidate.display()));
+            }
+        }
+    }
+    Ok(dir.join(relative))
+}
 
 fn sibling(target: &Path, suffix: &str) -> PathBuf {
     let mut name = target.file_name().unwrap_or_default().to_owned();
@@ -184,12 +210,20 @@ fn stage(files: &[(PathBuf, &[u8])], on_written: &mut dyn FnMut(u64)) -> Result<
                 new: sibling(target, STAGED),
                 backup: sibling(target, BACKUP),
             };
-            // Listed before it is written, so a failed write is cleaned up as well.
-            let new = item.new.clone();
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&item.new)
+                .with_context(|| {
+                    format!("Could not open a staging file for {}", target.display())
+                })?;
             staged.push(item);
-            std::fs::write(&new, data)
+            file.write_all(data)
                 .with_context(|| format!("Could not write {}", target.display()))?;
-            let back = std::fs::read(&new)
+            let mut back = Vec::new();
+            file.rewind()
+                .and_then(|()| file.read_to_end(&mut back))
                 .with_context(|| format!("Could not verify {}", target.display()))?;
             anyhow::ensure!(
                 back == *data,
@@ -253,7 +287,7 @@ fn commit_with(
                 }
                 discard(staged);
                 return Err(anyhow::anyhow!(
-                    "Could not replace {}: {error}. Nothing was changed; close gravecord and run setup again.",
+                    "Could not replace {}: {error}. Nothing was changed; close Rustycord and run setup again.",
                     item.target.display()
                 ));
             }
@@ -268,8 +302,7 @@ fn commit_with(
 /// Removes `.gc-new` and `.gc-old` files an interrupted update left beside the files of `names`.
 fn sweep_leftovers(dir: &Path, names: &[String]) {
     for name in names {
-        if let Some(relative) = paths::safe_relative(name) {
-            let target = dir.join(relative);
+        if let Ok(target) = checked_install_path(dir, name) {
             let _ = std::fs::remove_file(sibling(&target, STAGED));
             let _ = std::fs::remove_file(sibling(&target, BACKUP));
         }
@@ -298,33 +331,35 @@ pub fn install(
     // The exe goes first in the swap; the record is added last.
     let mut files: Vec<(PathBuf, &[u8])> = Vec::new();
     let mut ordered: Vec<&crate::payload::Entry> = archive.entries.iter().collect();
-    ordered.sort_by_key(|entry| entry.path != "gravecord.exe");
+    ordered.sort_by_key(|entry| entry.path != "rustycord.exe");
     for entry in ordered {
-        let target = plan
-            .dir
-            .join(paths::safe_relative(&entry.path).context("unsafe path")?);
+        let target = checked_install_path(&plan.dir, &entry.path)?;
         files.push((target, &entry.data));
         manifest.files.push(entry.path.clone());
     }
-    files.push((plan.dir.join(UNINSTALLER), stub));
+    files.push((checked_install_path(&plan.dir, UNINSTALLER)?, stub));
     manifest.files.push(UNINSTALLER.into());
 
     // The shortcut and key names are known before anything is written, so the record can ship with the files.
     let mut start_menu = None;
     let mut desktop = None;
     if plan.register {
+        winsys::check_uninstall_registration(&plan.reg_key, &plan.dir)?;
+        let exe = plan.dir.join("rustycord.exe");
         let link = winsys::start_menu_dir()?.join(format!("{}.lnk", plan.shortcut_name));
+        winsys::check_shortcut_destination(&link, &exe)?;
         manifest.shortcuts.push(link.clone());
         start_menu = Some(link);
         if plan.desktop_shortcut {
             let link = winsys::desktop_dir()?.join(format!("{}.lnk", plan.shortcut_name));
+            winsys::check_shortcut_destination(&link, &exe)?;
             manifest.shortcuts.push(link.clone());
             desktop = Some(link);
         }
         manifest.reg_keys.push(plan.reg_key.clone());
     }
     let record = manifest.render().into_bytes();
-    files.push((plan.dir.join(MANIFEST), &record));
+    files.push((checked_install_path(&plan.dir, MANIFEST)?, &record));
 
     let mut leftovers = manifest.files.clone();
     if let Some(old) = &old {
@@ -345,8 +380,8 @@ pub fn install(
     // lists (a run that named others): the record is the whole of what the uninstaller will remove.
     if let Some(old) = &old {
         for file in old.files.iter().filter(|f| !manifest.files.contains(f)) {
-            if let Some(relative) = paths::safe_relative(file) {
-                let _ = std::fs::remove_file(plan.dir.join(relative));
+            if let Ok(path) = checked_install_path(&plan.dir, file) {
+                let _ = std::fs::remove_file(path);
             }
         }
         prune_empty(&plan.dir, &old.files);
@@ -356,7 +391,7 @@ pub fn install(
                 .iter()
                 .any(|kept| paths::same_path(kept, link))
         }) {
-            let _ = std::fs::remove_file(link);
+            winsys::remove_owned_shortcut(link, &plan.dir);
         }
         for key in old.reg_keys.iter().filter(|key| {
             !manifest
@@ -364,13 +399,16 @@ pub fn install(
                 .iter()
                 .any(|kept| kept.eq_ignore_ascii_case(key))
         }) {
-            let _ = winsys::unregister_uninstall(key);
+            let _ = winsys::unregister_uninstall(key, &plan.dir);
+        }
+        if !old.reg_keys.is_empty() {
+            winsys::remove_discord_protocol(&plan.dir);
         }
     }
 
     if plan.register {
         progress(920, "Adding shortcuts");
-        let exe = plan.dir.join("gravecord.exe");
+        let exe = plan.dir.join("rustycord.exe");
         for link in start_menu.iter().chain(desktop.iter()) {
             winsys::create_shortcut(link, &exe, &plan.dir)?;
         }
@@ -383,7 +421,6 @@ pub fn install(
                 size_kib: size_kib(archive),
             },
         )?;
-        winsys::register_discord_protocol(&exe)?;
     }
     progress(1000, "Done");
     Ok(())
@@ -393,13 +430,14 @@ pub fn install(
 fn prune_empty(root: &Path, files: &[String]) {
     let mut dirs: Vec<PathBuf> = files
         .iter()
-        .filter_map(|file| paths::safe_relative(file))
+        .filter_map(|file| checked_install_path(root, file).ok())
+        .filter_map(|path| path.strip_prefix(root).ok().map(Path::to_path_buf))
         .flat_map(|relative| {
             relative
                 .ancestors()
                 .skip(1)
-                .filter(|a| !a.as_os_str().is_empty())
-                .map(|a| root.join(a))
+                .filter(|ancestor| !ancestor.as_os_str().is_empty())
+                .map(|ancestor| root.join(ancestor))
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -413,6 +451,7 @@ fn prune_empty(root: &Path, files: &[String]) {
 pub struct Removal {
     pub purge_data: bool,
     pub data_dir: PathBuf,
+    pub purge_default_credentials: bool,
 }
 
 /// Removes what the record lists. The running uninstaller itself is left for `winsys::delete_self_later`.
@@ -423,18 +462,18 @@ pub fn uninstall(dir: &Path, removal: &Removal) -> Result<()> {
 
 /// `me` is the running executable, which is skipped however its path is spelled (case, `/`, a junction, 8.3 names).
 fn uninstall_as(dir: &Path, removal: &Removal, me: Option<&Path>) -> Result<()> {
+    paths::check_install_dir(dir).map_err(anyhow::Error::msg)?;
     let Some(manifest) = read_manifest(dir) else {
         bail!(
-            "{} is not a gravecord install (no {MANIFEST}).",
+            "{} is not a Rustycord install (no {MANIFEST}).",
             dir.display()
         );
     };
     let mut leftover = Vec::new();
     for file in &manifest.files {
-        let Some(relative) = paths::safe_relative(file) else {
+        let Ok(path) = checked_install_path(dir, file) else {
             continue;
         };
-        let path = dir.join(relative);
         let _ = std::fs::remove_file(sibling(&path, STAGED));
         let _ = std::fs::remove_file(sibling(&path, BACKUP));
         if me.is_some_and(|me| paths::same_path(me, &path)) {
@@ -446,16 +485,16 @@ fn uninstall_as(dir: &Path, removal: &Removal, me: Option<&Path>) -> Result<()> 
     }
     if !leftover.is_empty() {
         bail!(
-            "Could not remove: {} (is gravecord still running?)",
+            "Could not remove: {} (is Rustycord still running?)",
             leftover.join(", ")
         );
     }
     prune_empty(dir, &manifest.files);
     for link in &manifest.shortcuts {
-        let _ = std::fs::remove_file(link);
+        winsys::remove_owned_shortcut(link, dir);
     }
     for key in &manifest.reg_keys {
-        winsys::unregister_uninstall(key)?;
+        winsys::unregister_uninstall(key, dir)?;
     }
     // A registered install may have an "open on startup" value; one that starts this folder's exe goes with it. An
     // install made with no registration (the tests) never touches the registry.
@@ -464,6 +503,9 @@ fn uninstall_as(dir: &Path, removal: &Removal, me: Option<&Path>) -> Result<()> 
         winsys::remove_discord_protocol(dir);
     }
     if removal.purge_data {
+        if removal.purge_default_credentials {
+            winsys::forget_default_credentials()?;
+        }
         remove_data(&removal.data_dir)?;
     }
     let _ = std::fs::remove_file(dir.join(MANIFEST));
@@ -471,7 +513,7 @@ fn uninstall_as(dir: &Path, removal: &Removal, me: Option<&Path>) -> Result<()> 
 }
 
 fn remove_data(dir: &Path) -> Result<()> {
-    if dir.file_name().is_some_and(|name| name == "gravecord") && dir.is_dir() {
+    if dir.file_name().is_some_and(|name| name == "rustycord") && dir.is_dir() {
         std::fs::remove_dir_all(dir)
             .with_context(|| format!("Could not remove {}", dir.display()))?;
     }
@@ -506,9 +548,9 @@ mod tests {
     fn manifest_round_trips_and_skips_unsafe_lines() {
         let manifest = Manifest {
             version: "2".into(),
-            files: vec!["gravecord.exe".into(), "app/assets/a.svg".into()],
-            reg_keys: vec!["gravecord".into()],
-            shortcuts: vec![PathBuf::from(r"C:\x\gravecord.lnk")],
+            files: vec!["rustycord.exe".into(), "app/assets/a.svg".into()],
+            reg_keys: vec!["rustycord".into()],
+            shortcuts: vec![PathBuf::from(r"C:\x\rustycord.lnk")],
         };
         assert_eq!(Manifest::parse(&manifest.render()), manifest);
         let hostile = Manifest::parse(
@@ -520,7 +562,7 @@ mod tests {
 
     #[test]
     fn install_update_and_removal_of_files() {
-        let dir = scratch("flow").join("gravecord");
+        let dir = scratch("flow").join("rustycord");
         let mut plan = Plan::new(dir.clone());
         plan.register = false;
         std::fs::create_dir_all(&dir).unwrap();
@@ -529,7 +571,7 @@ mod tests {
         let mut last = 0;
         install(
             &archive(&[
-                "gravecord.exe",
+                "rustycord.exe",
                 "app/assets/icons/a.svg",
                 "app/assets/old.svg",
             ]),
@@ -547,7 +589,7 @@ mod tests {
 
         // An update drops files the new version no longer ships, and leaves foreign files alone.
         install(
-            &archive(&["gravecord.exe", "app/assets/icons/a.svg"]),
+            &archive(&["rustycord.exe", "app/assets/icons/a.svg"]),
             b"stub",
             &plan,
             &mut |_, _| {},
@@ -558,11 +600,12 @@ mod tests {
 
         let removal = Removal {
             purge_data: false,
-            data_dir: scratch("data").join("gravecord"),
+            data_dir: scratch("data").join("rustycord"),
+            purge_default_credentials: false,
         };
         uninstall(&dir, &removal).unwrap();
         // The test binary is not in the folder, so even the uninstaller copy is removed here.
-        assert!(!dir.join("gravecord.exe").exists() && !dir.join("app").exists());
+        assert!(!dir.join("rustycord.exe").exists() && !dir.join("app").exists());
         assert!(dir.join("keep-me.txt").exists(), "foreign file survives");
         assert!(!dir.join(MANIFEST).exists());
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
@@ -575,7 +618,7 @@ mod tests {
     fn record(reg: &[&str], links: &[&str]) -> Manifest {
         Manifest {
             version: "0.3.0".into(),
-            files: vec!["gravecord.exe".into(), UNINSTALLER.into()],
+            files: vec!["rustycord.exe".into(), UNINSTALLER.into()],
             reg_keys: reg.iter().map(|key| (*key).to_owned()).collect(),
             shortcuts: links.iter().map(PathBuf::from).collect(),
         }
@@ -589,27 +632,27 @@ mod tests {
         let start = base
             .join("Start Menu")
             .join("Programs")
-            .join("gravecord.lnk");
+            .join("Rustycord.lnk");
         let old = record(
-            &["gravecord"],
+            &["rustycord"],
             &[
                 start.to_str().unwrap(),
-                desktop.join("gravecord.lnk").to_str().unwrap(),
+                desktop.join("Rustycord.lnk").to_str().unwrap(),
             ],
         );
         // Exactly what `updater::setup_args` passes.
-        let args = options(&["--silent", "--launch", "--dir", r"C:\x\gravecord"]);
-        let plan = Plan::silent(base.join("gravecord"), Some(&old), Some(&desktop), &args);
+        let args = options(&["--silent", "--launch", "--dir", r"C:\x\rustycord"]);
+        let plan = Plan::silent(base.join("rustycord"), Some(&old), Some(&desktop), &args);
         assert!(plan.register);
         assert!(
             plan.desktop_shortcut,
             "the desktop shortcut stays in the record"
         );
-        assert_eq!(plan.reg_key, "gravecord");
-        assert_eq!(plan.shortcut_name, "gravecord");
+        assert_eq!(plan.reg_key, "rustycord");
+        assert_eq!(plan.shortcut_name, "Rustycord");
         // Without one, none is added.
-        let old = record(&["gravecord"], &[start.to_str().unwrap()]);
-        let plan = Plan::silent(base.join("gravecord"), Some(&old), Some(&desktop), &args);
+        let old = record(&["rustycord"], &[start.to_str().unwrap()]);
+        let plan = Plan::silent(base.join("rustycord"), Some(&old), Some(&desktop), &args);
         assert!(plan.register && !plan.desktop_shortcut);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -620,11 +663,11 @@ mod tests {
         let desktop = base.join("Desktop");
         std::fs::create_dir_all(&desktop).unwrap();
         let old = record(
-            &["gravecord-uptest"],
+            &["rustycord-uptest"],
             &[
-                desktop.join("gravecord uptest.lnk").to_str().unwrap(),
+                desktop.join("rustycord uptest.lnk").to_str().unwrap(),
                 base.join("Programs")
-                    .join("gravecord uptest.lnk")
+                    .join("rustycord uptest.lnk")
                     .to_str()
                     .unwrap(),
             ],
@@ -632,9 +675,9 @@ mod tests {
         let args = options(&["--silent", "--launch", "--dir", r"C:\x\uptest"]);
         let plan = Plan::silent(base.join("uptest"), Some(&old), Some(&desktop), &args);
         assert!(plan.register && plan.desktop_shortcut);
-        assert_eq!(plan.reg_key, "gravecord-uptest", "not the default key");
+        assert_eq!(plan.reg_key, "rustycord-uptest", "not the default key");
         assert_eq!(
-            plan.shortcut_name, "gravecord uptest",
+            plan.shortcut_name, "rustycord uptest",
             "not the default shortcut"
         );
         // An install made with --no-register stays unregistered.
@@ -650,27 +693,27 @@ mod tests {
         assert!(plan.register && !plan.desktop_shortcut);
         assert_eq!(
             (plan.reg_key.as_str(), plan.shortcut_name.as_str()),
-            ("gravecord", "gravecord")
+            ("rustycord", "Rustycord")
         );
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn the_command_line_still_overrides_what_the_record_chose() {
-        let old = record(&["gravecord-a"], &[r"C:\nowhere\Programs\gravecord a.lnk"]);
+        let old = record(&["rustycord-a"], &[r"C:\nowhere\Programs\rustycord a.lnk"]);
         let args = options(&[
             "--silent",
             "--dir",
             r"C:\x\a",
             "--reg-key",
-            "gravecord-b",
+            "rustycord-b",
             "--shortcut-name",
-            "gravecord b",
+            "rustycord b",
             "--desktop",
         ]);
         let plan = Plan::silent(PathBuf::from(r"C:\x\a"), Some(&old), None, &args);
-        assert_eq!(plan.reg_key, "gravecord-b");
-        assert_eq!(plan.shortcut_name, "gravecord b");
+        assert_eq!(plan.reg_key, "rustycord-b");
+        assert_eq!(plan.shortcut_name, "rustycord b");
         assert!(plan.register && plan.desktop_shortcut);
         let args = options(&["--silent", "--dir", r"C:\x\a", "--no-register"]);
         assert!(!Plan::silent(PathBuf::from(r"C:\x\a"), Some(&old), None, &args).register);
@@ -681,26 +724,48 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_the_new_record_drops_are_removed_with_it() {
+    fn shortcuts_outside_the_known_folders_are_left_alone_during_an_update() {
         let base = scratch("drop-links");
-        let dir = base.join("gravecord");
+        let dir = base.join("rustycord");
         std::fs::create_dir_all(&dir).unwrap();
         let link = base.join("old shortcut.lnk");
         std::fs::write(&link, "lnk").unwrap();
         let mut old = record(&[], &[link.to_str().unwrap()]);
         old.version = "1".into();
         std::fs::write(dir.join(MANIFEST), old.render()).unwrap();
-        // An explicitly unregistered run: the new record lists no shortcut, so the old one goes.
         install(
-            &archive(&["gravecord.exe"]),
+            &archive(&["rustycord.exe"]),
             b"stub",
             &plan_in(&dir),
             &mut |_, _| {},
         )
         .unwrap();
-        assert!(!link.exists());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "lnk");
         assert!(read_manifest(&dir).unwrap().shortcuts.is_empty());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_paths_refuse_a_nested_directory_junction() {
+        let base = scratch("junction-path");
+        let install_dir = base.join("rustycord");
+        let other = base.join("other");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let junction = install_dir.join("linked");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&other)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{:?}", status);
+        assert!(checked_install_path(&install_dir, "linked/asset.svg").is_err());
+        assert!(checked_install_path(&install_dir, "assets/asset.svg").is_ok());
+        std::fs::remove_dir(&junction).unwrap();
+        std::fs::remove_dir(&other).unwrap();
+        std::fs::remove_dir(&install_dir).unwrap();
+        std::fs::remove_dir(&base).unwrap();
     }
 
     #[test]
@@ -710,7 +775,8 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "x").unwrap();
         let removal = Removal {
             purge_data: true,
-            data_dir: dir.join("gravecord"),
+            data_dir: dir.join("rustycord"),
+            purge_default_credentials: false,
         };
         assert!(uninstall(&dir, &removal).is_err());
         assert!(dir.join("a.txt").exists());
@@ -718,15 +784,15 @@ mod tests {
     }
 
     #[test]
-    fn data_is_only_removed_when_asked_and_named_gravecord() {
+    fn data_is_only_removed_when_asked_and_named_rustycord() {
         let base = scratch("purge");
-        let data = base.join("gravecord");
+        let data = base.join("rustycord");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("storage.json"), "{}").unwrap();
         remove_data(&base.join("other")).unwrap();
         assert!(data.exists());
         remove_data(&base).unwrap();
-        assert!(base.exists(), "a folder not named gravecord is left alone");
+        assert!(base.exists(), "a folder not named rustycord is left alone");
         remove_data(&data).unwrap();
         assert!(!data.exists());
         let _ = std::fs::remove_dir_all(&base);
@@ -734,9 +800,9 @@ mod tests {
 
     #[test]
     fn refuses_system_folders() {
-        let mut plan = Plan::new(PathBuf::from(r"C:\Windows\gravecord"));
+        let mut plan = Plan::new(PathBuf::from(r"C:\Windows\rustycord"));
         plan.register = false;
-        assert!(install(&archive(&["gravecord.exe"]), b"s", &plan, &mut |_, _| {}).is_err());
+        assert!(install(&archive(&["rustycord.exe"]), b"s", &plan, &mut |_, _| {}).is_err());
     }
 
     fn plan_in(dir: &Path) -> Plan {
@@ -778,9 +844,9 @@ mod tests {
 
     #[test]
     fn a_failed_staging_leaves_the_old_install_untouched_and_no_staged_files() {
-        let dir = scratch("stagefail").join("gravecord");
+        let dir = scratch("stagefail").join("rustycord");
         let plan = plan_in(&dir);
-        let files = ["gravecord.exe", "app/assets/a.svg", "app/assets/b.svg"];
+        let files = ["rustycord.exe", "app/assets/a.svg", "app/assets/b.svg"];
         install(&versioned("1", &files), b"stub1", &plan, &mut |_, _| {}).unwrap();
         // A non-empty folder where b.svg's staged file must go: the third write fails.
         let block = dir.join("app/assets/b.svg.gc-new");
@@ -791,22 +857,22 @@ mod tests {
             .to_string();
         assert!(error.contains("b.svg"), "{error}");
         assert_eq!(
-            std::fs::read(dir.join("gravecord.exe")).unwrap(),
-            b"1:gravecord.exe"
+            std::fs::read(dir.join("rustycord.exe")).unwrap(),
+            b"1:rustycord.exe"
         );
         assert_eq!(std::fs::read(dir.join(UNINSTALLER)).unwrap(), b"stub1");
         assert_eq!(read_manifest(&dir).unwrap().version, "1");
         assert!(!dir.join("app/assets/a.svg.gc-new").exists());
-        assert!(!dir.join("gravecord.exe.gc-new").exists());
+        assert!(!dir.join("rustycord.exe.gc-new").exists());
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]
     fn a_locked_file_during_the_swap_rolls_the_exe_back() {
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = scratch("swapfail").join("gravecord");
+        let dir = scratch("swapfail").join("rustycord");
         let plan = plan_in(&dir);
-        let files = ["gravecord.exe", "app/assets/a.svg"];
+        let files = ["rustycord.exe", "app/assets/a.svg"];
         install(&versioned("1", &files), b"stub1", &plan, &mut |_, _| {}).unwrap();
         // The exe swaps first and succeeds; a.svg is held open with no sharing, so its swap fails.
         let held = std::fs::OpenOptions::new()
@@ -823,8 +889,8 @@ mod tests {
         );
         drop(held);
         assert_eq!(
-            std::fs::read(dir.join("gravecord.exe")).unwrap(),
-            b"1:gravecord.exe"
+            std::fs::read(dir.join("rustycord.exe")).unwrap(),
+            b"1:rustycord.exe"
         );
         assert_eq!(
             std::fs::read(dir.join("app/assets/a.svg")).unwrap(),
@@ -835,8 +901,8 @@ mod tests {
         // With the lock gone the same update goes through.
         install(&versioned("2", &files), b"stub2", &plan, &mut |_, _| {}).unwrap();
         assert_eq!(
-            std::fs::read(dir.join("gravecord.exe")).unwrap(),
-            b"2:gravecord.exe"
+            std::fs::read(dir.join("rustycord.exe")).unwrap(),
+            b"2:rustycord.exe"
         );
         assert_eq!(read_manifest(&dir).unwrap().version, "2");
         assert!(strays(&dir).is_empty());
@@ -845,9 +911,9 @@ mod tests {
 
     #[test]
     fn a_failure_injected_mid_swap_restores_every_earlier_step() {
-        let dir = scratch("inject").join("gravecord");
+        let dir = scratch("inject").join("rustycord");
         std::fs::create_dir_all(&dir).unwrap();
-        let names = ["gravecord.exe", "b", "c", "new-only"];
+        let names = ["rustycord.exe", "b", "c", "new-only"];
         for name in &names[..3] {
             std::fs::write(dir.join(name), format!("old-{name}")).unwrap();
         }
@@ -882,13 +948,13 @@ mod tests {
 
     #[test]
     fn a_crash_between_swaps_is_completed_by_running_setup_again() {
-        let dir = scratch("crash").join("gravecord");
+        let dir = scratch("crash").join("rustycord");
         let plan = plan_in(&dir);
-        let files = ["gravecord.exe", "app/assets/a.svg"];
+        let files = ["rustycord.exe", "app/assets/a.svg"];
         install(&versioned("1", &files), b"stub1", &plan, &mut |_, _| {}).unwrap();
         // The state a crash leaves: exe swapped (old one parked), assets still old, staged files lying around.
-        std::fs::rename(dir.join("gravecord.exe"), dir.join("gravecord.exe.gc-old")).unwrap();
-        std::fs::write(dir.join("gravecord.exe"), "2:gravecord.exe").unwrap();
+        std::fs::rename(dir.join("rustycord.exe"), dir.join("rustycord.exe.gc-old")).unwrap();
+        std::fs::write(dir.join("rustycord.exe"), "2:rustycord.exe").unwrap();
         std::fs::write(dir.join("app/assets/a.svg.gc-new"), "half").unwrap();
         install(&versioned("2", &files), b"stub2", &plan, &mut |_, _| {}).unwrap();
         assert_eq!(
@@ -903,10 +969,10 @@ mod tests {
     #[test]
     fn uninstall_skips_the_running_uninstaller_under_any_spelling() {
         let base = scratch("spelling");
-        let dir = base.join("Gravecord Ünï");
+        let dir = base.join("Rustycord Ünï");
         let plan = plan_in(&dir);
         install(
-            &versioned("1", &["gravecord.exe", "app/assets/a.svg"]),
+            &versioned("1", &["rustycord.exe", "app/assets/a.svg"]),
             b"stub",
             &plan,
             &mut |_, _| {},
@@ -914,19 +980,20 @@ mod tests {
         .unwrap();
         let removal = || Removal {
             purge_data: false,
-            data_dir: base.join("data").join("gravecord"),
+            data_dir: base.join("data").join("rustycord"),
+            purge_default_credentials: false,
         };
         let upper = PathBuf::from(dir.join(UNINSTALLER).to_string_lossy().to_uppercase());
         uninstall_as(&dir, &removal(), Some(&upper)).unwrap();
         assert!(dir.join(UNINSTALLER).exists(), "upper-case spelling");
-        assert!(!dir.join("gravecord.exe").exists() && !dir.join(MANIFEST).exists());
+        assert!(!dir.join("rustycord.exe").exists() && !dir.join(MANIFEST).exists());
         // Forward slashes and a dotted spelling, on a fresh install.
         for spelling in [
             PathBuf::from(dir.join(UNINSTALLER).to_string_lossy().replace('\\', "/")),
             dir.join("app").join("..").join(UNINSTALLER),
         ] {
             install(
-                &versioned("1", &["gravecord.exe"]),
+                &versioned("1", &["rustycord.exe"]),
                 b"stub",
                 &plan,
                 &mut |_, _| {},

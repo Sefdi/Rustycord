@@ -71,10 +71,10 @@ impl HasWindowHandle for Owner {
     }
 }
 
-/// Progress lines go to the file named by `GRAVECORD_TEST_LOG` too: on the hidden desktop the console output is lost.
+/// Progress lines go to the file named by `RUSTYCORD_TEST_LOG` too: on the hidden desktop the console output is lost.
 fn note(line: &str) {
     eprintln!("step: {line}");
-    if let Some(path) = std::env::var_os("GRAVECORD_TEST_LOG") {
+    if let Some(path) = std::env::var_os("RUSTYCORD_TEST_LOG") {
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
@@ -88,7 +88,7 @@ fn note(line: &str) {
 
 /// The crate's own debug lines go to the same log file.
 fn log_steps() {
-    let Some(path) = std::env::var_os("GRAVECORD_TEST_LOG") else {
+    let Some(path) = std::env::var_os("RUSTYCORD_TEST_LOG") else {
         return;
     };
     let writer = move || {
@@ -151,14 +151,14 @@ fn the_captcha_page_loads_and_the_relay_passes_a_fake_token() {
         note("watchdog: the surface never came up");
         std::process::exit(3);
     });
-    let dir = std::env::temp_dir().join(format!("gravecord-webhost-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rustycord-webhost-test-{}", std::process::id()));
 
     // hCaptcha's public test sitekey. The widget renders; nobody clicks it.
-    // `GRAVECORD_TEST_SITEKEY` and `GRAVECORD_TEST_DATA_DIR` reproduce a given challenge and profile; the default is
+    // `RUSTYCORD_TEST_SITEKEY` and `RUSTYCORD_TEST_DATA_DIR` reproduce a given challenge and profile; the default is
     // hCaptcha's test sitekey in a new folder.
-    let sitekey = std::env::var("GRAVECORD_TEST_SITEKEY")
+    let sitekey = std::env::var("RUSTYCORD_TEST_SITEKEY")
         .unwrap_or_else(|_| "10000000-ffff-ffff-ffff-000000000001".to_owned());
-    let captcha_dir = std::env::var_os("GRAVECORD_TEST_DATA_DIR")
+    let captcha_dir = std::env::var_os("RUSTYCORD_TEST_DATA_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| dir.join("captcha"));
     note(&format!(
@@ -198,7 +198,7 @@ fn the_captcha_page_loads_and_the_relay_passes_a_fake_token() {
     );
     note("widget rendered");
     // A picture of the widget, for whoever runs this: the page draws it a moment after it says it rendered.
-    if let Some(path) = std::env::var_os("GRAVECORD_TEST_PNG") {
+    if let Some(path) = std::env::var_os("RUSTYCORD_TEST_PNG") {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(4) {
             pump_owner();
@@ -251,7 +251,7 @@ fn the_captcha_page_loads_and_the_relay_passes_a_fake_token() {
 }
 
 /// A runtime that cannot start must say so: run with `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` naming an empty folder, or
-/// with `GRAVECORD_TEST_DATA_DIR` naming a folder that cannot be written. Exits 0 when the surface reported a failure,
+/// with `RUSTYCORD_TEST_DATA_DIR` naming a folder that cannot be written. Exits 0 when the surface reported a failure,
 /// 2 when the widget rendered after all, 3 when nothing was reported.
 #[test]
 #[ignore = "needs a broken WebView2 setup; run on the hidden desktop"]
@@ -259,10 +259,10 @@ fn a_runtime_that_cannot_start_reports_a_failure() {
     log_steps();
     let owner = Owner::new();
     note(&format!("runtime: {:?}", dc_webhost::runtime()));
-    let dir = std::env::var_os("GRAVECORD_TEST_DATA_DIR")
+    let dir = std::env::var_os("RUSTYCORD_TEST_DATA_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("gravecord-webhost-fail-{}", std::process::id()))
+            std::env::temp_dir().join(format!("rustycord-webhost-fail-{}", std::process::id()))
         });
     note(&format!("data dir: {}", dir.display()));
     let host = WebHost::captcha(
@@ -306,7 +306,7 @@ fn a_stuck_page_leaves_the_screen_when_dropped() {
     use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
     log_steps();
     let owner = Owner::new();
-    let dir = std::env::temp_dir().join(format!("gravecord-webhost-stuck-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rustycord-webhost-stuck-{}", std::process::id()));
     let host = WebHost::captcha(
         &owner,
         dir,
@@ -358,17 +358,17 @@ fn a_stuck_page_leaves_the_screen_when_dropped() {
 
 /// The image challenge opens in a surface grown to hold it: the widget renders in the 302 x 78 slot, the test opens the
 /// challenge (`hcaptcha.execute`, as a click on the checkbox does), the app's answer to `Challenge(true)` is to spread
-/// the surface over the window with the checkbox kept in its slot, and the page centres the challenge and dims the rest. `GRAVECORD_TEST_PNG` names the picture
+/// the surface over the window with the checkbox kept in its slot, and the page centres the challenge and dims the rest. `RUSTYCORD_TEST_PNG` names the picture
 /// before; the one after has `-open` added. Nothing is solved.
 #[test]
 #[ignore = "needs WebView2 and network; run on the hidden desktop"]
 fn the_challenge_opens_in_a_surface_grown_to_hold_it() {
     log_steps();
     let owner = Owner::sized(1000, 900);
-    let sitekey = std::env::var("GRAVECORD_TEST_SITEKEY")
+    let sitekey = std::env::var("RUSTYCORD_TEST_SITEKEY")
         .unwrap_or_else(|_| "10000000-ffff-ffff-ffff-000000000001".to_owned());
     let dir = std::env::temp_dir().join(format!(
-        "gravecord-webhost-challenge-{}",
+        "rustycord-webhost-challenge-{}",
         std::process::id()
     ));
     let slot =
@@ -376,7 +376,7 @@ fn the_challenge_opens_in_a_surface_grown_to_hold_it() {
     let host = WebHost::captcha(&owner, dir, slot, &sitekey, None, false, Some(AGENT))
         .expect("captcha surface");
     let picture = |host: &WebHost, suffix: &str| {
-        let Some(path) = std::env::var_os("GRAVECORD_TEST_PNG") else {
+        let Some(path) = std::env::var_os("RUSTYCORD_TEST_PNG") else {
             return;
         };
         let path = std::path::PathBuf::from(path);

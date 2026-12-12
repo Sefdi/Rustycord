@@ -25,7 +25,7 @@ fn scratch_dir() -> Option<PathBuf> {
         .ok()?
         .as_nanos();
     let dir = std::env::temp_dir()
-        .join("gravecord-paste")
+        .join("rustycord-paste")
         .join(nanos.to_string());
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)

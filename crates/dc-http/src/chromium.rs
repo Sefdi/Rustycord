@@ -68,7 +68,7 @@ pub fn keep_tls_profile_in(path: std::path::PathBuf) {
     if TLS_PROFILE_FILE.get().is_some() {
         return;
     }
-    let force_pq = std::env::var_os("GRAVECORD_FORCE_PQ_TLS").as_deref()
+    let force_pq = std::env::var_os("RUSTYCORD_FORCE_PQ_TLS").as_deref()
         == Some(std::ffi::OsStr::new("1"));
     if !force_pq && load_compact_tls_flag(&path, now_unix_secs()) {
         COMPACT_TLS_FALLBACK.store(true, Ordering::Relaxed);
@@ -301,15 +301,56 @@ pub fn cookie_snapshot(url: &str) -> Vec<(String, String)> {
 /// host, or to the same host and port. A hop to any other host is refused, so the identity never reaches a site
 /// outside Discord through a redirect.
 pub fn may_follow(previous: &Uri, next: &Uri) -> bool {
+    match previous.scheme_str() {
+        Some("https") => {
+            next.scheme_str() == Some("https")
+                && (same_origin(previous, next)
+                    || next.host().is_some_and(crate::plain::is_discord_host))
+        }
+        Some("http") => {
+            previous.host().is_some_and(is_loopback_host) && same_origin(previous, next)
+        }
+        _ => false,
+    }
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub(crate) fn is_loopback_url(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(is_loopback_host)
+}
+
+fn same_origin(previous: &Uri, next: &Uri) -> bool {
     fn port(uri: &Uri) -> Option<u16> {
         uri.port_u16().or(match uri.scheme_str() {
-            Some("https" | "wss") => Some(443),
-            Some("http" | "ws") => Some(80),
+            Some("https") => Some(443),
+            Some("http") => Some(80),
             _ => None,
         })
     }
-    next.host().is_some_and(crate::plain::is_discord_host)
-        || (next.host().is_some() && next.host() == previous.host() && port(next) == port(previous))
+    previous.scheme_str() == next.scheme_str()
+        && previous.host().is_some()
+        && previous.host() == next.host()
+        && port(previous) == port(next)
+}
+
+pub(crate) fn authenticated_redirects(limit: usize) -> wreq::redirect::Policy {
+    wreq::redirect::Policy::custom(move |attempt| {
+        if attempt.previous.len() > limit {
+            attempt.error("too many redirects")
+        } else if attempt.previous.last().is_some_and(|previous| {
+            same_origin(previous, &attempt.uri) && may_follow(previous, &attempt.uri)
+        }) {
+            attempt.follow()
+        } else {
+            attempt.error("authenticated redirect outside the original HTTPS origin refused")
+        }
+    })
 }
 
 /// Ten hops as a browser allows, never off Discord ([`may_follow`]).
@@ -554,6 +595,7 @@ mod tests {
         let cdn = uri("https://cdn.discordapp.com/attachments/1/2/a.png");
         assert!(may_follow(&cdn, &uri("https://media.discordapp.net/a.png")));
         assert!(may_follow(&cdn, &uri("https://discord.com/a")));
+        assert!(!may_follow(&cdn, &uri("http://discord.com/a")));
         assert!(!may_follow(&cdn, &uri("https://example.com/a.png")));
         assert!(!may_follow(&cdn, &uri("https://evildiscordapp.net/a")));
         let local = uri("http://127.0.0.1:4000/a");

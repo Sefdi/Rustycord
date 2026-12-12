@@ -1348,7 +1348,7 @@ impl Root {
             SafetyHubViolation {
                 id: "v-2".to_owned(),
                 description: "harassment".to_owned(),
-                guild_name: Some("gravecord fixture".to_owned()),
+                guild_name: Some("rustycord fixture".to_owned()),
                 origin: ViolationOrigin::OwnedGuild,
                 actions: vec!["Server invite links paused for 7 days".to_owned()],
                 expiration_date: Some("Expires June 1, 2027".to_owned()),

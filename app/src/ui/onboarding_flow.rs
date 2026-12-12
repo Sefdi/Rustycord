@@ -816,7 +816,7 @@ impl Root {
             _ => OnboardingStep::Prompt(0),
         };
         self.onboarding_flow_modal = Some(OnboardingFlowModal {
-            guild_name: "gravecord fixture".to_owned(),
+            guild_name: "rustycord fixture".to_owned(),
             step,
             loading: false,
             not_applicable: false,
@@ -833,7 +833,7 @@ impl Root {
                 },
             ],
             prompts: vec![OnboardingPrompt {
-                title: "What brings you to gravecord fixture?".to_owned(),
+                title: "What brings you to rustycord fixture?".to_owned(),
                 required: true,
                 options: vec![
                     OnboardingOption {

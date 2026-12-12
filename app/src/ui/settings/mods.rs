@@ -1,4 +1,4 @@
-//! The Gravecord group of the settings sidebar: the master switch, the Plugins list and Backup & Restore. Not part of
+//! The Rustycord group of the settings sidebar: the master switch, the Plugins list and Backup & Restore. Not part of
 //! the pinned client, so there is no capture to match: the pages are built from the settings layer's own pieces
 //! (headings, rows, switches, radio dots, buttons, tokens) so they read as part of it. The plugins are in
 //! `crate::plugins`.
@@ -325,11 +325,9 @@ fn report_lines(report: &Report) -> Vec<String> {
     )];
     if !report.kept.is_empty() {
         lines.push(format!(
-            "{} plugin{} it turns on {} not built in yet. Their settings are kept and apply once {} built in.",
+            "Saved settings for {} unavailable plugin{}. Enable them manually when they become available.",
             report.kept.len(),
             if report.kept.len() == 1 { "" } else { "s" },
-            if report.kept.len() == 1 { "is" } else { "are" },
-            if report.kept.len() == 1 { "it is" } else { "they are" },
         ));
     }
     if !report.invalid.is_empty() {
@@ -457,7 +455,7 @@ impl Root {
         cx.notify();
     }
 
-    /// The Gravecord page: the master switch and what is on.
+    /// The Rustycord page: the master switch and what is on.
     pub(super) fn mods_page(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let state = plugins::snapshot();
         // Imported plugins that were on in the backup but are not built in yet.
@@ -685,7 +683,7 @@ impl Root {
                                 .rounded(px(8.))
                                 .bg(color("--background-mod-normal"))
                                 .child(subtle(
-                                    "Plugins are turned off on the Gravecord page. Switches here are kept and apply once plugins are on.",
+                                    "Plugins are turned off on the Rustycord page. Switches here are kept and apply once plugins are on.",
                                 ))
                                 .into_any_element(),
                         );
@@ -2044,7 +2042,7 @@ impl Root {
     fn save_backup(&mut self, cx: &mut Context<Self>) {
         let directory = crate::storage::home_dir().unwrap_or_default();
         let name = format!(
-            "gravecord-plugins-{}.json",
+            "rustycord-plugins-{}.json",
             chrono::Local::now().format("%Y-%m-%d")
         );
         let body =
@@ -2509,7 +2507,7 @@ mod tests {
             report_lines(&report),
             vec![
                 "Imported 1 plugin (1 turned on).",
-                "2 plugins it turns on are not built in yet. Their settings are kept and apply once they are built in.",
+                "Saved settings for 2 unavailable plugins. Enable them manually when they become available.",
                 "VoiceStats: voice time with 2 people.",
                 "Not imported: Quick CSS and themes.",
             ]

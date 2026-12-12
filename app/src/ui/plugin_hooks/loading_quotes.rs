@@ -41,7 +41,7 @@ pub(in crate::ui) fn select_tip(official_count: usize, seed: usize) -> Result<us
     let Some(cfg) = crate::plugins::with(read_in) else {
         return Ok(seed % official_count.max(1));
     };
-    // Gravecord renders official static loading tips (no event overrides), so `replaceEvents` lets custom pool run.
+    // Rustycord renders official static loading tips (no event overrides), so `replaceEvents` lets custom pool run.
     let _ = cfg.replace_events;
     match pick_quote(&cfg, official_count, seed) {
         QuoteChoice::Official(idx) => Ok(idx),

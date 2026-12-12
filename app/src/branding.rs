@@ -6,7 +6,7 @@ use std::{path::Path, sync::Arc};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IconSet {
     #[default]
-    Gravecord,
+    Rustycord,
     Original,
 }
 impl IconSet {
@@ -14,12 +14,12 @@ impl IconSet {
         if name == Some("original") {
             Self::Original
         } else {
-            Self::Gravecord
+            Self::Rustycord
         }
     }
     pub fn name(self) -> &'static str {
         match self {
-            Self::Gravecord => "gravecord",
+            Self::Rustycord => "rustycord",
             Self::Original => "original",
         }
     }
@@ -37,13 +37,13 @@ pub fn select(set: IconSet) {
 }
 pub fn home_path() -> &'static str {
     match selected() {
-        IconSet::Gravecord => "branding/gravecord/ui/rail_home.svg",
+        IconSet::Rustycord => "branding/rustycord/ui/rail_home.svg",
         IconSet::Original => "icons/home.svg",
     }
 }
 pub fn preview(set: IconSet) -> Arc<Image> {
     let bytes: &'static [u8] = match set {
-        IconSet::Gravecord => include_bytes!("../assets/branding/gravecord/app/gravecord_32.png"),
+        IconSet::Rustycord => include_bytes!("../assets/branding/rustycord/app/rustycord_32.png"),
         IconSet::Original => include_bytes!("../assets/branding/original/app/app_32.png"),
     };
     Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
@@ -51,13 +51,13 @@ pub fn preview(set: IconSet) -> Arc<Image> {
 pub fn login_logo() -> Arc<Image> {
     Arc::new(Image::from_bytes(
         ImageFormat::Svg,
-        include_bytes!("../assets/branding/gravecord/login/mark_and_wordmark.svg").to_vec(),
+        include_bytes!("../assets/branding/rustycord/login/mark_and_wordmark.svg").to_vec(),
     ))
 }
 pub fn qr_logo() -> Arc<Image> {
     Arc::new(Image::from_bytes(
         ImageFormat::Png,
-        include_bytes!("../assets/branding/gravecord/app/gravecord_64.png").to_vec(),
+        include_bytes!("../assets/branding/rustycord/app/rustycord_64.png").to_vec(),
     ))
 }
 
@@ -107,7 +107,7 @@ fn ico_frame(bytes: &[u8], size: u32) -> Option<Vec<u8>> {
 pub fn app_pixels(set: IconSet, size: u32) -> Option<Vec<u8>> {
     let root = crate::find_assets()?;
     let file = match set {
-        IconSet::Gravecord => "gravecord/app/gravecord.ico",
+        IconSet::Rustycord => "rustycord/app/rustycord.ico",
         IconSet::Original => "original/app/app.ico",
     };
     decode_icon(&root.join("branding").join(file), size)
@@ -223,20 +223,20 @@ mod tests {
                 .unwrap()
                 .into_rgba8();
                 let expected = (width, premultiplied(reference));
-                for set in [IconSet::Gravecord, IconSet::Original] {
+                for set in [IconSet::Rustycord, IconSet::Original] {
                     assert_eq!(tray_at(&root, set, icon, width).unwrap(), expected);
                 }
             }
             for icon in [Default, Unread] {
                 assert_ne!(
-                    tray_at(&root, IconSet::Gravecord, icon, width),
+                    tray_at(&root, IconSet::Rustycord, icon, width),
                     tray_at(&root, IconSet::Original, icon, width),
                 );
             }
         }
         assert_ne!(
-            tray_at(&root, IconSet::Gravecord, Connected, 16),
-            tray_at(&root, IconSet::Gravecord, Speaking, 16),
+            tray_at(&root, IconSet::Rustycord, Connected, 16),
+            tray_at(&root, IconSet::Rustycord, Speaking, 16),
         );
     }
 
@@ -244,7 +244,7 @@ mod tests {
     fn both_tray_sets_supply_all_states_at_each_optical_size() {
         use crate::tray::Icon::*;
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-        for set in [IconSet::Gravecord, IconSet::Original] {
+        for set in [IconSet::Rustycord, IconSet::Original] {
             for icon in [Default, Unread, Connected, Speaking, Muted, Deafened] {
                 for width in [16, 20, 21, 22, 24, 29, 32, 40, 48, 64, 80] {
                     let (size, pixels) = tray_at(&root, set, icon, width).unwrap();
@@ -256,17 +256,17 @@ mod tests {
         }
     }
     #[test]
-    fn unset_or_unknown_icon_choice_defaults_to_gravecord() {
-        assert_eq!(IconSet::from_name(None), IconSet::Gravecord);
-        assert_eq!(IconSet::from_name(Some("future")), IconSet::Gravecord);
-        for set in [IconSet::Gravecord, IconSet::Original] {
+    fn unset_or_unknown_icon_choice_defaults_to_rustycord() {
+        assert_eq!(IconSet::from_name(None), IconSet::Rustycord);
+        assert_eq!(IconSet::from_name(Some("future")), IconSet::Rustycord);
+        for set in [IconSet::Rustycord, IconSet::Original] {
             assert_eq!(IconSet::from_name(Some(set.name())), set);
         }
     }
     #[test]
     fn both_icon_sets_show_the_official_badges_at_their_native_size() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-        for set in [IconSet::Gravecord, IconSet::Original] {
+        for set in [IconSet::Rustycord, IconSet::Original] {
             for index in 0..11 {
                 let pixels = badge_at(&root, set, index).expect("valid native ICO frame");
                 assert_eq!(pixels.len(), 16 * 16 * 4);
@@ -283,7 +283,7 @@ mod tests {
             }
         }
         assert_eq!(
-            badge_at(&root, IconSet::Gravecord, 0),
+            badge_at(&root, IconSet::Rustycord, 0),
             badge_at(&root, IconSet::Original, 0)
         );
         assert!(ico_frame(&[0, 0, 1, 0, 255, 255], 16).is_none());

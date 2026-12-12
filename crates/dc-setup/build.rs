@@ -3,16 +3,16 @@
 mod version_info;
 
 fn main() {
-    println!("cargo:rerun-if-changed=../../app/assets/branding/gravecord/app/gravecord.ico");
+    println!("cargo:rerun-if-changed=../../app/assets/branding/rustycord/app/rustycord.ico");
     println!("cargo:rerun-if-changed=../../app/Cargo.toml");
     println!("cargo:rerun-if-changed=../dc-release/src/version_info.rs");
     println!("cargo:rerun-if-changed=setup.rc");
     println!("cargo:rerun-if-changed=setup.manifest.xml");
-    println!("cargo:rerun-if-env-changed=GRAVECORD_BUILD_VERSION");
+    println!("cargo:rerun-if-env-changed=RUSTYCORD_BUILD_VERSION");
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::copy(
-        "../../app/assets/branding/gravecord/app/gravecord.ico",
-        out.join("gravecord.ico"),
+        "../../app/assets/branding/rustycord/app/rustycord.ico",
+        out.join("rustycord.ico"),
     )
     .unwrap();
     // The setup carries the version of the app it installs.
@@ -21,8 +21,8 @@ fn main() {
     std::fs::write(
         out.join("version.rc"),
         version_info::rc(&version_info::Binary {
-            description: "gravecord Setup",
-            internal_name: "gravecord-setup",
+            description: "Rustycord Setup",
+            internal_name: "rustycord-setup",
             version: &version,
         }),
     )

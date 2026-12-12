@@ -69,7 +69,7 @@ impl Group {
             .expect("P-256 signing keys can be made");
         let external = ExternalSender::new(
             signer.public().to_vec().into(),
-            BasicCredential::new(b"gravecord call simulator".to_vec()).into(),
+            BasicCredential::new(b"rustycord call simulator".to_vec()).into(),
         )
         .tls_serialize_detached()
         .expect("an external sender serializes");

@@ -15,7 +15,7 @@
 //!   user did not pick, whose default changed in this very list);
 //! - switching, not switching, ignoring and "never show" each clear what was remembered.
 //!
-//! Discord Certified devices (a vendor and model database) are not part of gravecord, so every device is the
+//! Discord Certified devices (a vendor and model database) are not part of rustycord, so every device is the
 //! not-certified kind.
 
 use std::collections::BTreeSet;

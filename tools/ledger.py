@@ -1,11 +1,11 @@
-"""The parity ledger: every UI module of the pinned client, the en-US text it shows, and where gravecord ports it.
+"""The parity ledger: every UI module of the pinned client, the en-US text it shows, and where Rustycord ports it.
 
     python tools/ledger.py            writes LEDGER.tsv and prints the summary
     python tools/ledger.py --missing  also prints the unported modules with the most text, biggest first
 
 A UI module is a module of design/snapshot/modules that renders elements (`.jsx`) and shows at least one message
 (`t["xxxxxx"]` / `t.xxxxxx`): a dialog, a card, a menu, a settings section. It counts as ported when a source file of
-gravecord names its id (the code cites the module it ports: "module 560296", "(965086 `ep`)"). A module that is ported
+Rustycord names its id (the code cites the module it ports: "module 560296", "(965086 `ep`)"). A module that is ported
 without citing its id shows as unported until the citation is added, so the ledger also keeps the code honest about
 its sources.
 

@@ -38,7 +38,7 @@ impl Binding {
         CLOSE_TO_TRAY.store(state.close_to_tray, Ordering::Relaxed);
         let item = Item { state, sender };
         std::thread::Builder::new()
-            .name("gravecord-tray".into())
+            .name("rustycord-tray".into())
             .spawn(move || run(item, receive))
             .ok()?;
         Some(Self {
@@ -69,7 +69,7 @@ fn run(item: Item, states: mpsc::Receiver<State>) {
         Ok(handle) => handle,
         Err(error) => {
             ONLINE.store(false, Ordering::Relaxed);
-            tracing::info!(%error, "no tray icon; closing the window quits gravecord");
+            tracing::info!(%error, "no tray icon; closing the window quits rustycord");
             return;
         }
     };
@@ -110,11 +110,11 @@ fn pixmaps(set: crate::branding::IconSet, icon: Icon) -> Vec<ksni::Icon> {
 
 impl ksni::Tray for Item {
     fn id(&self) -> String {
-        "gravecord".into()
+        "rustycord".into()
     }
 
     fn title(&self) -> String {
-        "gravecord".into()
+        "Rustycord".into()
     }
 
     fn category(&self) -> ksni::Category {
@@ -127,7 +127,7 @@ impl ksni::Tray for Item {
 
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
-            title: "gravecord".into(),
+            title: "Rustycord".into(),
             ..Default::default()
         }
     }
@@ -139,7 +139,7 @@ impl ksni::Tray for Item {
     fn menu(&self) -> Vec<KsniItem<Self>> {
         let mut menu: Vec<KsniItem<Self>> = vec![
             StandardItem {
-                label: "Open gravecord".into(),
+                label: "Open Rustycord".into(),
                 activate: Box::new(|item: &mut Self| item.send(Action::Show)),
                 ..Default::default()
             }
@@ -208,16 +208,16 @@ mod tests {
             Icon::Muted,
             Icon::Deafened,
         ] {
-            let icons = pixmaps(crate::branding::IconSet::Gravecord, icon);
+            let icons = pixmaps(crate::branding::IconSet::Rustycord, icon);
             assert_eq!(icons.len(), SIZES.len(), "{icon:?}");
             for found in &icons {
                 assert_eq!(found.data.len(), (found.width * found.height * 4) as usize);
             }
         }
         let (_, rgba) =
-            crate::branding::tray_rgba(crate::branding::IconSet::Gravecord, Icon::Default, 22)
+            crate::branding::tray_rgba(crate::branding::IconSet::Rustycord, Icon::Default, 22)
                 .unwrap();
-        let argb = &pixmaps(crate::branding::IconSet::Gravecord, Icon::Default)[0].data;
+        let argb = &pixmaps(crate::branding::IconSet::Rustycord, Icon::Default)[0].data;
         let opaque = rgba
             .chunks_exact(4)
             .position(|pixel| pixel[3] == 255)

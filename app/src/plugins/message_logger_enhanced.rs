@@ -577,6 +577,13 @@ pub(crate) fn file_extension(attachment: &Value) -> String {
         .unwrap_or_else(|| ".png".to_owned())
 }
 
+pub(crate) fn attachment_cdn_url<'a>(attachment: &'a Value, key: &str) -> Option<&'a str> {
+    attachment[key].as_str().filter(|url| {
+        url.starts_with("https://cdn.discordapp.com/")
+            || url.starts_with("https://media.discordapp.net/")
+    })
+}
+
 /// `isAttachmentGoodToCache` with the native checks: under the size limit, a listed type, an id and extension
 /// that cannot leave the folder, and a Discord CDN address.
 pub(crate) fn good_to_cache(attachment: &Value, size_limit_mb: f64, extensions: &str) -> bool {
@@ -587,22 +594,19 @@ pub(crate) fn good_to_cache(attachment: &Value, size_limit_mb: f64, extensions: 
     let ext = file_extension(attachment);
     let bare = ext.trim_start_matches('.').to_lowercase();
     let id = attachment["id"].as_str().unwrap_or_default();
-    let cdn = |key: &str| {
-        attachment[key].as_str().is_some_and(|url| {
-            url.starts_with("https://cdn.discordapp.com/")
-                || url.starts_with("https://media.discordapp.net/")
-        })
-    };
     !id.is_empty()
         && id.chars().all(|c| c.is_ascii_digit())
-        && !bare.contains(['/', '\\'])
+        && !bare.is_empty()
+        && bare
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric())
         && allowed_extensions(extensions).contains(&bare)
-        && cdn("url")
+        && attachment_cdn_url(attachment, "url").is_some()
 }
 
 /// The address of a saved picture in a re-added message: the app asks for it as for any picture, and the network
 /// side reads the file instead (`saved_image_bytes`), as the original hands its saved files out as `blob:` addresses.
-pub(crate) const SAVED_SCHEME: &str = "gravecord-saved-image:";
+pub(crate) const SAVED_SCHEME: &str = "rustycord-saved-image:";
 
 static IMAGES_DIR: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
 
@@ -610,6 +614,12 @@ static IMAGES_DIR: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::Rw
 pub(crate) fn set_images_dir(dir: std::path::PathBuf) {
     if let Ok(mut known) = IMAGES_DIR.write() {
         *known = Some(dir);
+    }
+}
+
+pub(crate) fn clear_images_dir() {
+    if let Ok(mut known) = IMAGES_DIR.write() {
+        *known = None;
     }
 }
 
@@ -789,6 +799,13 @@ mod tests {
         let exts = "png,jpg";
         assert_eq!(file_extension(&attachment), ".PNG");
         assert!(good_to_cache(&attachment, 12., exts));
+        let mut proxied = attachment.clone();
+        proxied["proxy_url"] = json!("https://media.example/image.png");
+        assert!(attachment_cdn_url(&proxied, "proxy_url").is_none());
+        assert_eq!(
+            attachment_cdn_url(&proxied, "url"),
+            attachment["url"].as_str()
+        );
         assert!(!good_to_cache(&attachment, 0.0001, exts));
         assert!(!good_to_cache(&attachment, 12., "jpg"));
         assert_eq!(allowed_extensions(" PNG ,exe,"), ["png"]);
@@ -799,11 +816,11 @@ mod tests {
     #[test]
     fn saved_addresses_stay_in_the_folder() {
         assert_eq!(
-            saved_name("gravecord-saved-image:123.png?width=4"),
+            saved_name("rustycord-saved-image:123.png?width=4"),
             Some("123.png")
         );
-        assert_eq!(saved_name("gravecord-saved-image:../x.png"), None);
-        assert_eq!(saved_name("gravecord-saved-image:12.p/g"), None);
+        assert_eq!(saved_name("rustycord-saved-image:../x.png"), None);
+        assert_eq!(saved_name("rustycord-saved-image:12.p/g"), None);
         assert_eq!(saved_name("https://cdn.discordapp.com/123.png"), None);
     }
 

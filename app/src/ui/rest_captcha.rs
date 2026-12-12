@@ -423,7 +423,7 @@ impl Root {
                                             .line_height(px(20.))
                                             .text_color(color("--text-default"))
                                             .child(
-                                                "Please confirm you're not a robot. Complete the verification in your browser, then return to Gravecord.",
+                                                "Please confirm you're not a robot. Complete the verification in your browser, then return to Rustycord.",
                                             ),
                                     )
                                     .when_some(retry_note, |body, note| {

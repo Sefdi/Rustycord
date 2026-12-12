@@ -1,4 +1,4 @@
-//! `cargo xtask parity [--screen X]`: renders gravecord offscreen on the hidden desktop and diffs it against a golden.
+//! `cargo xtask parity [--screen X]`: renders rustycord offscreen on the hidden desktop and diffs it against a golden.
 //!
 //! Pixel diff only so far. The layout-tree diff and calibrated thresholds (section 8.3) are open:
 //! this prints the measured mismatch and never reports a pass.
@@ -107,11 +107,11 @@ fn diff_image(ours: &RgbaImage, golden: &RgbaImage) -> RgbaImage {
 
 /// The name of a run's own copy of the app.
 fn is_run_copy(name: &str) -> bool {
-    name.starts_with("gravecord-run-") && name.ends_with(".exe")
+    name.starts_with("rustycord-run-") && name.ends_with(".exe")
 }
 
 /// Each run starts its own copy of the built app, beside it. A running app holds its file, so an app that is still
-/// running, or stuck, would otherwise stop the next build from replacing `gravecord.exe` for every other run. Copies
+/// running, or stuck, would otherwise stop the next build from replacing `rustycord.exe` for every other run. Copies
 /// of finished runs are removed here; one that is still running cannot be, and is left for a later run.
 pub(crate) fn run_copy(built: &Path) -> Result<PathBuf> {
     let dir = built.parent().context("the built app has no folder")?;
@@ -125,7 +125,7 @@ pub(crate) fn run_copy(built: &Path) -> Result<PathBuf> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
-    let copy = dir.join(format!("gravecord-run-{}-{stamp}.exe", std::process::id()));
+    let copy = dir.join(format!("rustycord-run-{}-{stamp}.exe", std::process::id()));
     // Another build may be writing the file at this moment: try again shortly.
     let mut tries = 0;
     loop {
@@ -164,7 +164,7 @@ fn render(repo: &Path, out: &Path, script: Option<&str>) -> Result<()> {
         .args([
             "build",
             "-p",
-            "gravecord",
+            "rustycord",
             "--features",
             "capture",
             "--quiet",
@@ -172,16 +172,16 @@ fn render(repo: &Path, out: &Path, script: Option<&str>) -> Result<()> {
         .current_dir(repo)
         .status()?;
     if !status.success() {
-        bail!("gravecord did not build");
+        bail!("rustycord did not build");
     }
     let _ = fs::remove_file(out);
-    let exe = run_copy(&target_dir(repo).join("debug").join("gravecord.exe"))?;
+    let exe = run_copy(&target_dir(repo).join("debug").join("rustycord.exe"))?;
     let mut args = vec![
         "--capture".to_owned(),
         out.display().to_string(),
-        // `GRAVECORD_SETTLE_MS` shortens the wait after the script: the call view hides its controls two seconds after
+        // `RUSTYCORD_SETTLE_MS` shortens the wait after the script: the call view hides its controls two seconds after
         // the pointer stops, so its frames with the controls showing are taken sooner.
-        std::env::var("GRAVECORD_SETTLE_MS").unwrap_or_else(|_| "2000".to_owned()),
+        std::env::var("RUSTYCORD_SETTLE_MS").unwrap_or_else(|_| "2000".to_owned()),
     ];
     if let Some(script) = script {
         args.extend(["--script".to_owned(), script.to_owned()]);
@@ -189,8 +189,8 @@ fn render(repo: &Path, out: &Path, script: Option<&str>) -> Result<()> {
     headless::spawn(&exe, &args, repo)?;
     let started = Instant::now();
     while !out.exists() {
-        // `GRAVECORD_RENDER_SECONDS`: a script that waits on a live call needs longer than the default.
-        let limit = std::env::var("GRAVECORD_RENDER_SECONDS")
+        // `RUSTYCORD_RENDER_SECONDS`: a script that waits on a live call needs longer than the default.
+        let limit = std::env::var("RUSTYCORD_RENDER_SECONDS")
             .ok()
             .and_then(|text| text.parse().ok())
             .map_or(RENDER_TIMEOUT, Duration::from_secs);
@@ -293,9 +293,9 @@ pub(crate) fn map_for(maps: &Path, screen: &str, variant: &str) -> PathBuf {
 mod tests {
     #[test]
     fn only_a_runs_own_copy_is_swept() {
-        assert!(super::is_run_copy("gravecord-run-1234-1700000000000.exe"));
-        assert!(!super::is_run_copy("gravecord.exe"));
-        assert!(!super::is_run_copy("gravecord-run-1234.pdb"));
+        assert!(super::is_run_copy("rustycord-run-1234-1700000000000.exe"));
+        assert!(!super::is_run_copy("rustycord.exe"));
+        assert!(!super::is_run_copy("rustycord-run-1234.pdb"));
         assert!(!super::is_run_copy("xtask.exe"));
     }
 
@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn longest_variant_prefix_picks_the_map() {
-        let dir = std::env::temp_dir().join("gravecord-parity-maps");
+        let dir = std::env::temp_dir().join("rustycord-parity-maps");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("friends-tab.json"), "{}").unwrap();
         fs::write(dir.join("friends-tab-add.json"), "{}").unwrap();

@@ -1,22 +1,22 @@
 //! `cargo xtask package-linux [--channel nightly] [--allow-dirty] [--arch] [--appimage]`, run on Linux: builds the
-//! release app and writes `gravecord-dist/linux/gravecord-<version>-x86_64-linux.tar.gz`, a folder holding the
-//! `gravecord` binary, `app/assets` beside it (where the app looks for them), the icon, the desktop entry, the licence
+//! release app and writes `rustycord-dist/linux/rustycord-<version>-x86_64-linux.tar.gz`, a folder holding the
+//! `rustycord` binary, `app/assets` beside it (where the app looks for them), the icon, the desktop entry, the licence
 //! and an install script for the user's own menu.
 //!
 //! - `--arch` also makes the Arch package of that build with `packaging/arch/PKGBUILD` (its prebuilt mode) and
-//!   makepkg: `gravecord-<version>-1-x86_64.pkg.tar.zst` beside the tarball.
+//!   makepkg: `rustycord-<version>-1-x86_64.pkg.tar.zst` beside the tarball.
 //! - `--appimage` also makes the self-updating AppImage with `packaging/appimage` (Anylinux: sharun and the uruntime),
-//!   in Anylinux's Arch container through podman or docker: `gravecord-<version>-x86_64.AppImage` and its `.zsync`,
+//!   in Anylinux's Arch container through podman or docker: `rustycord-<version>-x86_64.AppImage` and its `.zsync`,
 //!   which the app's updater reads from the repository's GitHub release (`latest`, or `nightly` for `--channel
 //!   nightly`), and `.manifest`, its update manifest signed with the release key as the Windows setup's is: the app
 //!   replaces itself only with an AppImage that manifest names. AppImage managers read the `.zsync` too.
-//!   `GRAVECORD_APPIMAGE_CONTAINER=none` runs the scripts here instead, for a CI job already in that container.
+//!   `RUSTYCORD_APPIMAGE_CONTAINER=none` runs the scripts here instead, for a CI job already in that container.
 //!
 //! The source checks are the Windows package's: a clean tree on `integration` or `main`, or `--allow-dirty` for a
 //! local test package, stamped dirty. `--channel nightly` stamps the version and channel as there and writes to
-//! `gravecord-dist/nightly/linux`. With `--appimage` the release key (`GRAVECORD_RELEASE_KEYS`, else
-//! `~/gravecord-release-keys`) must be the one `app/src/release_key.rs` holds, as for `cargo xtask package`.
-//! `GRAVECORD_DIST_DIR`, `GRAVECORD_PACKAGE_SKIP_BUILD` and `GRAVECORD_UPDATE_REPOSITORY` work as they do there.
+//! `rustycord-dist/nightly/linux`. With `--appimage` the release key (`RUSTYCORD_RELEASE_KEYS`, else
+//! `~/rustycord-release-keys`) must be the one `app/src/release_key.rs` holds, as for `cargo xtask package`.
+//! `RUSTYCORD_DIST_DIR`, `RUSTYCORD_PACKAGE_SKIP_BUILD` and `RUSTYCORD_UPDATE_REPOSITORY` work as they do there.
 
 use crate::package;
 use anyhow::{Context, Result, bail};
@@ -24,11 +24,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const TARGET_DIR: &str = "target/dist-linux";
-const NAME: &str = "gravecord";
+const NAME: &str = "rustycord";
 
 /// The desktop entry every Linux package carries (the PKGBUILD's source build reads the same file). `Exec` and `Icon`
 /// name the installed program and icon, which the archive's install script rewrites to its folder.
-const DESKTOP_ENTRY: &str = include_str!("../../packaging/linux/gravecord.desktop");
+const DESKTOP_ENTRY: &str = include_str!("../../packaging/linux/rustycord.desktop");
 
 /// Desktop entry with LF line endings even when checked out with CRLF on Windows.
 fn desktop_entry() -> String {
@@ -37,35 +37,35 @@ fn desktop_entry() -> String {
 
 /// Installs the unpacked folder for the current user: a menu entry that also takes `discord://` links.
 const INSTALL_SCRIPT: &str = r#"#!/bin/sh
-# Adds gravecord to this user's application menu and makes it the handler of discord:// links.
+# Adds Rustycord to this user's application menu and makes it the handler of discord:// links.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$apps"
-sed -e "s|^Exec=gravecord|Exec=\"$here/gravecord\"|" -e "s|^Icon=gravecord|Icon=$here/gravecord.png|" \
-  "$here/gravecord.desktop" > "$apps/gravecord.desktop"
-command -v xdg-mime >/dev/null && xdg-mime default gravecord.desktop x-scheme-handler/discord || true
+sed -e "s|^Exec=rustycord|Exec=\"$here/rustycord\"|" -e "s|^Icon=rustycord|Icon=$here/rustycord.png|" \
+  "$here/rustycord.desktop" > "$apps/rustycord.desktop"
+command -v xdg-mime >/dev/null && xdg-mime default rustycord.desktop x-scheme-handler/discord || true
 command -v update-desktop-database >/dev/null && update-desktop-database "$apps" || true
-echo "installed $apps/gravecord.desktop"
+echo "installed $apps/rustycord.desktop"
 "#;
 
 fn build(repo: &Path, nightly: Option<&str>, commit: &str, dirty: bool) -> Result<()> {
     let mut command = Command::new("cargo");
     match nightly {
         Some(version) => command
-            .env("GRAVECORD_CHANNEL", "nightly")
-            .env("GRAVECORD_BUILD_VERSION", version),
+            .env("RUSTYCORD_CHANNEL", "nightly")
+            .env("RUSTYCORD_BUILD_VERSION", version),
         None => command
-            .env_remove("GRAVECORD_CHANNEL")
-            .env_remove("GRAVECORD_BUILD_VERSION"),
+            .env_remove("RUSTYCORD_CHANNEL")
+            .env_remove("RUSTYCORD_BUILD_VERSION"),
     };
     let status = command
         .current_dir(repo)
-        .env("GRAVECORD_BUILD_COMMIT", commit)
-        .env("GRAVECORD_BUILD_DIRTY", if dirty { "1" } else { "0" })
+        .env("RUSTYCORD_BUILD_COMMIT", commit)
+        .env("RUSTYCORD_BUILD_DIRTY", if dirty { "1" } else { "0" })
         .env("CARGO_BUILD_JOBS", "4")
-        .args(["build", "--release", "-j", "4", "--target-dir", TARGET_DIR])
-        .args(["-p", "gravecord"])
+        .args(["build", "--release", "--locked", "-j", "4", "--target-dir", TARGET_DIR])
+        .args(["-p", "rustycord"])
         .status()
         .context("could not run cargo")?;
     if !status.success() {
@@ -86,7 +86,7 @@ fn make_executable(_: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Lays out the archive's folder: `<dir>/gravecord`, `<dir>/app/assets`, the icon, the desktop entry, the licence and
+/// Lays out the archive's folder: `<dir>/rustycord`, `<dir>/app/assets`, the icon, the desktop entry, the licence and
 /// the script.
 fn stage(dir: &Path, binary: &Path, assets: &Path, icon: &Path, license: &Path) -> Result<()> {
     if dir.exists() {
@@ -96,8 +96,8 @@ fn stage(dir: &Path, binary: &Path, assets: &Path, icon: &Path, license: &Path) 
     std::fs::copy(binary, dir.join(NAME))?;
     make_executable(&dir.join(NAME))?;
     package::mirror(assets, &dir.join("app").join("assets"))?;
-    std::fs::copy(icon, dir.join("gravecord.png"))?;
-    std::fs::write(dir.join("gravecord.desktop"), desktop_entry())?;
+    std::fs::copy(icon, dir.join("rustycord.png"))?;
+    std::fs::write(dir.join("rustycord.desktop"), desktop_entry())?;
     std::fs::copy(license, dir.join("LICENSE"))?;
     std::fs::write(dir.join("install.sh"), INSTALL_SCRIPT)?;
     make_executable(&dir.join("install.sh"))?;
@@ -121,14 +121,14 @@ fn update_information(repository: &str, nightly: bool) -> Result<String> {
         .context("the update repository is not owner/name")?;
     let tag = if nightly { "nightly" } else { "latest" };
     Ok(format!(
-        "gh-releases-zsync|{owner}|{name}|{tag}|gravecord-*-x86_64.AppImage.zsync"
+        "gh-releases-zsync|{owner}|{name}|{tag}|rustycord-*-x86_64.AppImage.zsync"
     ))
 }
 
-/// The repository whose releases the app checks (`app/src/updater.rs`): `GRAVECORD_UPDATE_REPOSITORY`, else the
+/// The repository whose releases the app checks (`app/src/updater.rs`): `RUSTYCORD_UPDATE_REPOSITORY`, else the
 /// workspace's.
 fn update_repository(repo: &Path) -> Result<String> {
-    if let Ok(named) = std::env::var("GRAVECORD_UPDATE_REPOSITORY")
+    if let Ok(named) = std::env::var("RUSTYCORD_UPDATE_REPOSITORY")
         && !named.is_empty()
     {
         return Ok(named);
@@ -153,8 +153,8 @@ fn arch_package(repo: &Path, dist: &Path, staged: &Path, version: &str) -> Resul
     // Only repackaged: the build machine need not have the runtime dependencies (--nodeps).
     match Command::new("makepkg")
         .current_dir(&work)
-        .env("GRAVECORD_PREBUILT", &staged)
-        .env("GRAVECORD_PKGVER", pkgver(version))
+        .env("RUSTYCORD_PREBUILT", &staged)
+        .env("RUSTYCORD_PKGVER", pkgver(version))
         .env("PKGDEST", &dist)
         .env("BUILDDIR", work.join("build"))
         .env_remove("SRCDEST")
@@ -165,7 +165,7 @@ fn arch_package(repo: &Path, dist: &Path, staged: &Path, version: &str) -> Resul
             println!(
                 "arch: {}",
                 dist.join(format!(
-                    "gravecord-{}-1-x86_64.pkg.tar.zst",
+                    "rustycord-{}-1-x86_64.pkg.tar.zst",
                     pkgver(version)
                 ))
                 .display()
@@ -175,7 +175,7 @@ fn arch_package(repo: &Path, dist: &Path, staged: &Path, version: &str) -> Resul
         Ok(_) => bail!("makepkg failed"),
         Err(_) => {
             println!(
-                "makepkg is not on PATH: run `GRAVECORD_PREBUILT={} GRAVECORD_PKGVER={} makepkg -d` in {}",
+                "makepkg is not on PATH: run `RUSTYCORD_PREBUILT={} RUSTYCORD_PKGVER={} makepkg -d` in {}",
                 staged.display(),
                 pkgver(version),
                 work.display()
@@ -216,7 +216,8 @@ fn signed_manifest(
 }
 
 /// The container the AppImage is made in: Anylinux's Arch image, whose libraries the AppImage bundles.
-const APPIMAGE_IMAGE: &str = "ghcr.io/pkgforge-dev/archlinux:latest";
+const APPIMAGE_IMAGE: &str =
+    "ghcr.io/pkgforge-dev/archlinux@sha256:aea035da38a447d166224961595380562638e1d30f77fdb234f66c7eb295c6c0";
 
 /// The self-updating AppImage of the staged build, made by `packaging/appimage` in the container, into `dist`.
 fn appimage(
@@ -227,11 +228,11 @@ fn appimage(
     nightly: bool,
     key: &ed25519_dalek::SigningKey,
 ) -> Result<()> {
-    let name = format!("gravecord-{version}-x86_64.AppImage");
+    let name = format!("rustycord-{version}-x86_64.AppImage");
     // quick-sharun takes the output folder's AppImage as the one it made: an older one there would be taken instead.
     for entry in std::fs::read_dir(dist)?.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
-        if file.starts_with("gravecord-")
+        if file.starts_with("rustycord-")
             && (file.ends_with("-x86_64.AppImage")
                 || file.ends_with("-x86_64.AppImage.zsync")
                 || file.ends_with("-x86_64.AppImage.manifest"))
@@ -252,7 +253,7 @@ fn appimage(
     if nightly {
         settings.push(("DEVEL_RELEASE", "1".to_owned()));
     }
-    let engine = std::env::var("GRAVECORD_APPIMAGE_CONTAINER").ok();
+    let engine = std::env::var("RUSTYCORD_APPIMAGE_CONTAINER").ok();
     let status = if engine.as_deref() == Some("none") {
         let mut command = Command::new("sh");
         command
@@ -274,7 +275,7 @@ fn appimage(
                         .is_ok_and(|output| output.status.success())
                 })
                 .context(
-                    "--appimage needs podman or docker (or GRAVECORD_APPIMAGE_CONTAINER=none)",
+                    "--appimage needs podman or docker (or RUSTYCORD_APPIMAGE_CONTAINER=none)",
                 )?
                 .to_owned(),
         };
@@ -335,10 +336,11 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     if !cfg!(target_os = "linux") {
         bail!("package-linux builds the Linux release and runs on Linux");
     }
+    package::verify_gpui(repo)?;
     let source = package::read_source(repo)?;
-    let skip_build = std::env::var_os("GRAVECORD_PACKAGE_SKIP_BUILD").is_some();
+    let skip_build = std::env::var_os("RUSTYCORD_PACKAGE_SKIP_BUILD").is_some();
     if skip_build && !allow_dirty {
-        bail!("GRAVECORD_PACKAGE_SKIP_BUILD needs --allow-dirty");
+        bail!("RUSTYCORD_PACKAGE_SKIP_BUILD needs --allow-dirty");
     }
     let mut dirty = package::verdict(&source, allow_dirty)? || skip_build;
     // The AppImage updates itself and checks its manifest against the key the app is built with.
@@ -361,7 +363,7 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
         // A nightly's version is stamped into the binary when it is built: a reused one names another, and the
         // AppImage it went into would offer itself as an update forever.
         bail!(
-            "GRAVECORD_PACKAGE_SKIP_BUILD cannot make a nightly: its version is stamped at build time"
+            "RUSTYCORD_PACKAGE_SKIP_BUILD cannot make a nightly: its version is stamped at build time"
         );
     }
     let base = package::app_version(repo)?;
@@ -380,7 +382,7 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     }
     let binary = repo.join(TARGET_DIR).join("release").join(NAME);
     let assets = repo.join("app/assets");
-    let icon = repo.join("app/assets/branding/gravecord/app/gravecord_256.png");
+    let icon = repo.join("app/assets/branding/rustycord/app/rustycord_256.png");
     let license = repo.join("LICENSE");
     let dist = if nightly {
         package::dist_dir(repo).join("nightly").join("linux")
@@ -391,7 +393,7 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     println!("version: {version}");
     println!("{}", package::commit_line(&source.commit, dirty));
 
-    let folder = format!("gravecord-{version}-x86_64-linux");
+    let folder = format!("rustycord-{version}-x86_64-linux");
     let staged = dist.join(&folder);
     stage(&staged, &binary, &assets, &icon, &license)?;
     let archive: PathBuf = dist.join(format!("{folder}.tar.gz"));
@@ -428,18 +430,18 @@ mod tests {
     fn the_desktop_entry_opens_discord_links() {
         let entry = desktop_entry();
         assert!(entry.starts_with("[Desktop Entry]\n"));
-        assert!(entry.contains("\nExec=gravecord --url -- %u\n"));
+        assert!(entry.contains("\nExec=rustycord --url -- %u\n"));
         assert!(entry.contains("\nMimeType=x-scheme-handler/discord;\n"));
-        assert!(entry.contains("\nIcon=gravecord\n"));
+        assert!(entry.contains("\nIcon=rustycord\n"));
         // The install script rewrites exactly these two lines.
-        assert!(INSTALL_SCRIPT.contains("s|^Exec=gravecord|"));
-        assert!(INSTALL_SCRIPT.contains("s|^Icon=gravecord|"));
+        assert!(INSTALL_SCRIPT.contains("s|^Exec=rustycord|"));
+        assert!(INSTALL_SCRIPT.contains("s|^Icon=rustycord|"));
     }
 
     #[test]
     fn the_staged_folder_has_the_binary_its_assets_and_the_menu_files() {
         let root =
-            std::env::temp_dir().join(format!("gravecord-stage-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rustycord-stage-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let input = root.join("in");
         std::fs::create_dir_all(input.join("assets/icons")).unwrap();
@@ -456,10 +458,10 @@ mod tests {
             &input.join("LICENSE"),
         )
         .unwrap();
-        assert!(out.join("gravecord").is_file());
+        assert!(out.join("rustycord").is_file());
         assert!(out.join("app/assets/icons/a.svg").is_file());
-        assert!(out.join("gravecord.png").is_file());
-        assert!(out.join("gravecord.desktop").is_file());
+        assert!(out.join("rustycord.png").is_file());
+        assert!(out.join("rustycord.desktop").is_file());
         assert!(out.join("install.sh").is_file());
         assert!(out.join("LICENSE").is_file());
         let _ = std::fs::remove_dir_all(&root);
@@ -472,7 +474,7 @@ mod tests {
         let signed = signed_manifest(
             "0.3.3",
             "stable",
-            "gravecord-0.3.3-x86_64.AppImage",
+            "rustycord-0.3.3-x86_64.AppImage",
             b"elf",
             &key,
         );
@@ -495,7 +497,7 @@ mod tests {
         assert_eq!(manifest["version"], "0.3.3");
         assert_eq!(
             manifest["package"]["name"],
-            "gravecord-0.3.3-x86_64.AppImage"
+            "rustycord-0.3.3-x86_64.AppImage"
         );
         assert_eq!(manifest["package"]["size"], 3);
         assert_eq!(
@@ -507,8 +509,8 @@ mod tests {
     #[test]
     fn the_appimage_updates_from_the_updater_s_release_and_pacman_takes_the_version() {
         assert_eq!(
-            update_information("https://github.com/LoreanXavier/gravecord", false).unwrap(),
-            "gh-releases-zsync|LoreanXavier|gravecord|latest|gravecord-*-x86_64.AppImage.zsync"
+            update_information("https://github.com/Sefdi/Rustycord", false).unwrap(),
+            "gh-releases-zsync|Sefdi|Rustycord|latest|rustycord-*-x86_64.AppImage.zsync"
         );
         assert!(
             update_information("https://github.com/a/b/", true)

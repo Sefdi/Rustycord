@@ -1,6 +1,6 @@
 #!/bin/sh
 # Prepares the Arch Linux container the AppImage is made in (`cargo xtask package-linux --appimage` runs this in
-# ghcr.io/pkgforge-dev/archlinux, then make-appimage.sh): Anylinux's packaging tools, the libraries gravecord loads,
+# ghcr.io/pkgforge-dev/archlinux, then make-appimage.sh): Anylinux's packaging tools, the libraries rustycord loads,
 # and Anylinux's debloated Mesa, whose drivers need no LLVM and work on older kernels. After Anylinux's template
 # get-dependencies.sh and its setup action (https://github.com/pkgforge-dev/Anylinux-AppImages, MIT).
 
@@ -80,7 +80,7 @@ _pacman -S --noconfirm --needed \
 echo "Installing debloated packages..."
 echo "---------------------------------------------------------------"
 # A stalled download fails and is retried instead of waiting forever (wget has no read timeout of its own here).
-printf 'timeout = 60\ntries = 5\n' > /etc/wgetrc.gravecord
-export WGETRC=/etc/wgetrc.gravecord
+printf 'timeout = 60\ntries = 5\n' > /etc/wgetrc.rustycord
+export WGETRC=/etc/wgetrc.rustycord
 # Last: a pacman -S after this would bring back the bloated packages.
 get-debloated-pkgs --add-common --prefer-nano

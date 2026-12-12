@@ -1547,7 +1547,7 @@ mod tests {
 
     #[test]
     fn log_files_fill_the_limit_newest_first() {
-        let folder = std::env::temp_dir().join(format!("gravecord-logs-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("rustycord-logs-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let big = folder.join("big.log");
         let small = folder.join("small.log");

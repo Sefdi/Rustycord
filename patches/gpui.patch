@@ -1501,7 +1501,7 @@ index 5691782..1ba268f 100644
      window.paint_layer(line_bounds, |window| {
 -        let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
 -        let baseline_offset = point(px(0.), padding_top + layout.ascent);
-+        // gravecord: Chromium's rule. It rounds ascent and descent separately and floors the half-leading,
++        // rustycord: Chromium's rule. It rounds ascent and descent separately and floors the half-leading,
 +        // so text sits on the same pixel row as the official client.
 +        let rounded_ascent = layout.ascent.round();
 +        let rounded_descent = layout.descent.round();
@@ -5037,7 +5037,7 @@ index 4cce3e0..77fb805 100644
  const PATH_MULTISAMPLE_COUNT: u32 = 4;
  const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
  
-+/// gravecord: lets the text calibration override what the system reports.
++/// rustycord: lets the text calibration override what the system reports.
 +fn text_setting(name: &str, system: f32) -> f32 {
 +    std::env::var(name)
 +        .ok()
@@ -5334,11 +5334,11 @@ index 4cce3e0..77fb805 100644
 -                gamma_ratios: gpui::get_gamma_correction_ratios(render_params.GetGamma()),
 -                grayscale_enhanced_contrast: render_params.GetGrayscaleEnhancedContrast(),
 +                gamma_ratios: gpui::get_gamma_correction_ratios(text_setting(
-+                    "GRAVECORD_TEXT_GAMMA",
++                    "RUSTYCORD_TEXT_GAMMA",
 +                    render_params.GetGamma(),
 +                )),
 +                grayscale_enhanced_contrast: text_setting(
-+                    "GRAVECORD_TEXT_CONTRAST",
++                    "RUSTYCORD_TEXT_CONTRAST",
 +                    render_params.GetGrayscaleEnhancedContrast(),
 +                ),
                  subpixel_enhanced_contrast: render_params.GetEnhancedContrast(),

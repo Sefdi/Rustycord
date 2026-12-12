@@ -21,7 +21,7 @@ impl Client {
         );
         // A plain client: the account client carries a browser identity, which a webhook refuses (50067).
         let plain = reqwest::Client::builder()
-            .user_agent("gravecord-fixture")
+            .user_agent("rustycord-fixture")
             .build()
             .map_err(|error| Error::Transport(super::Transport::Plain(error.without_url())))?;
         let request = plain.post(url);

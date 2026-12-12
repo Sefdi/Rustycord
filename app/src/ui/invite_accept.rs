@@ -354,12 +354,12 @@ impl Root {
     /// Capture helper: `invite-accept [expanded|stream|app|group|friend|error]` opens the modal.
     #[cfg(feature = "capture")]
     pub(crate) fn script_invite_accept(&mut self, arg: &str, cx: &mut Context<Self>) -> String {
-        self.open_invite_accept("gravecord-demo".to_owned(), cx);
+        self.open_invite_accept("rustycord-demo".to_owned(), cx);
         if let Some(m) = self.invite_accept.as_mut() {
             m.target = if arg.contains("stream") {
                 InviteTarget::Guild {
                     guild_id: self.guild,
-                    guild_name: "gravecord fixture".to_owned(),
+                    guild_name: "rustycord fixture".to_owned(),
                     inviter_name: Some("LoreanXavier".to_owned()),
                     online: Some(12),
                     total: Some(48),
@@ -373,7 +373,7 @@ impl Root {
             } else if arg.contains("app") {
                 InviteTarget::Guild {
                     guild_id: self.guild,
-                    guild_name: "gravecord fixture".to_owned(),
+                    guild_name: "rustycord fixture".to_owned(),
                     inviter_name: Some("LoreanXavier".to_owned()),
                     online: Some(12),
                     total: Some(48),
@@ -399,7 +399,7 @@ impl Root {
             } else {
                 InviteTarget::Guild {
                     guild_id: self.guild,
-                    guild_name: "gravecord fixture".to_owned(),
+                    guild_name: "rustycord fixture".to_owned(),
                     inviter_name: Some("LoreanXavier".to_owned()),
                     online: Some(18),
                     total: Some(64),

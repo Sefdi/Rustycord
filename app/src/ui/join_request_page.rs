@@ -962,7 +962,7 @@ impl Root {
             "reject-reason" => {
                 self.open_reject_reason_modal(
                     self.guild.unwrap_or(100),
-                    "gravecord fixture".to_owned(),
+                    "rustycord fixture".to_owned(),
                     "req_demo_561446".to_owned(),
                     Some("Please read #rules and resubmit with your in-game tag.".to_owned()),
                     None,
@@ -978,7 +978,7 @@ impl Root {
         };
         self.join_request_modal = Some(JoinRequestModal {
             guild_id: self.guild.or(Some(100)),
-            guild_name: Some("gravecord fixture".to_owned()),
+            guild_name: Some("rustycord fixture".to_owned()),
             status,
             rejection_reason: reason,
             can_reapply: true,

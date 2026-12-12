@@ -222,7 +222,7 @@ fn panel_background_image(theme: Theme) -> Arc<RenderImage> {
         .clone()
 }
 
-/// Generates crisp vector-like emoji sprites for headless capture demos when `GRAVECORD_DEMO_EMOJI_PACKS=1` is set.
+/// Generates crisp vector-like emoji sprites for headless capture demos when `RUSTYCORD_DEMO_EMOJI_PACKS=1` is set.
 #[cfg(feature = "capture")]
 fn demo_emoji_sprite(kind: u8) -> Arc<gpui::Image> {
     let palette: [[u8; 3]; 14] = [
@@ -327,7 +327,7 @@ fn demo_payload() -> serde_json::Value {
 
 #[cfg(feature = "capture")]
 fn demo_mode_enabled() -> bool {
-    std::env::var("GRAVECORD_DEMO_EMOJI_PACKS").ok().as_deref() == Some("1")
+    std::env::var("RUSTYCORD_DEMO_EMOJI_PACKS").ok().as_deref() == Some("1")
 }
 
 #[cfg(not(feature = "capture"))]

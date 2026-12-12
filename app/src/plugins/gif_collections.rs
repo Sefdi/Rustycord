@@ -53,7 +53,7 @@ static STORE: LazyLock<Mutex<CollectionStore>> =
 
 pub fn store_path() -> PathBuf {
     crate::storage::data_dir()
-        .unwrap_or_else(|| std::env::temp_dir().join("gravecord"))
+        .unwrap_or_else(|| std::env::temp_dir().join("rustycord"))
         .join("plugins")
         .join("gif_collections.json")
 }

@@ -7,26 +7,26 @@
 mod version_info;
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/branding/gravecord/app/gravecord.ico");
+    println!("cargo:rerun-if-changed=assets/branding/rustycord/app/rustycord.ico");
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=../crates/dc-release/src/version_info.rs");
-    println!("cargo:rerun-if-env-changed=GRAVECORD_BUILD_VERSION");
+    println!("cargo:rerun-if-env-changed=RUSTYCORD_BUILD_VERSION");
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::copy(
-        "assets/branding/gravecord/app/gravecord.ico",
-        out.join("gravecord.ico"),
+        "assets/branding/rustycord/app/rustycord.ico",
+        out.join("rustycord.ico"),
     )
     .unwrap();
     // A nightly package names its stamped version; any other build is the crate's.
-    let version = std::env::var("GRAVECORD_BUILD_VERSION")
+    let version = std::env::var("RUSTYCORD_BUILD_VERSION")
         .ok()
         .filter(|text| !text.trim().is_empty())
         .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap());
     std::fs::write(
         out.join("version.rc"),
         version_info::rc(&version_info::Binary {
-            description: "gravecord",
-            internal_name: "gravecord",
+            description: "Rustycord",
+            internal_name: "rustycord",
             version: version.trim(),
         }),
     )
@@ -48,14 +48,14 @@ fn main() {
 /// The commit this build comes from and whether the tree had changes, as `commit.txt` (the full hash, or `unknown`
 /// outside a git checkout) and `dirty.txt` (`1` or `0`) in `OUT_DIR`. Files rather than `rustc-env`: a changed
 /// environment variable throws away the crate's whole incremental build, a changed file only what reads it. `cargo xtask package` sets both through
-/// `GRAVECORD_BUILD_COMMIT` and `GRAVECORD_BUILD_DIRTY` after its own checks; any other build asks git.
+/// `RUSTYCORD_BUILD_COMMIT` and `RUSTYCORD_BUILD_DIRTY` after its own checks; any other build asks git.
 fn provenance() {
-    println!("cargo:rerun-if-env-changed=GRAVECORD_BUILD_COMMIT");
-    println!("cargo:rerun-if-env-changed=GRAVECORD_BUILD_DIRTY");
-    let (commit, dirty) = match std::env::var("GRAVECORD_BUILD_COMMIT") {
+    println!("cargo:rerun-if-env-changed=RUSTYCORD_BUILD_COMMIT");
+    println!("cargo:rerun-if-env-changed=RUSTYCORD_BUILD_DIRTY");
+    let (commit, dirty) = match std::env::var("RUSTYCORD_BUILD_COMMIT") {
         Ok(commit) if !commit.trim().is_empty() => (
             commit.trim().to_owned(),
-            std::env::var("GRAVECORD_BUILD_DIRTY").as_deref() != Ok("0"),
+            std::env::var("RUSTYCORD_BUILD_DIRTY").as_deref() != Ok("0"),
         ),
         _ => from_git(),
     };

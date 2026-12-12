@@ -280,7 +280,7 @@ mod tests {
 
     fn fixture(name: &str, bytes: &[u8]) -> PathBuf {
         let path =
-            std::env::temp_dir().join(format!("gravecord-upload-{}-{name}", std::process::id()));
+            std::env::temp_dir().join(format!("rustycord-upload-{}-{name}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         path
     }

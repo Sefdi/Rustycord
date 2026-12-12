@@ -466,7 +466,7 @@ impl Root {
             return;
         }
         #[cfg(feature = "capture")]
-        if std::env::var("GRAVECORD_INVENTORY_SEND").as_deref() != Ok("1") {
+        if std::env::var("RUSTYCORD_INVENTORY_SEND").as_deref() != Ok("1") {
             tracing::info!("inventory reply suppressed in capture");
             return;
         }

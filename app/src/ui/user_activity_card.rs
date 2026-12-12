@@ -1135,7 +1135,7 @@ impl Root {
                 small_text: Some("Q&A Live".to_owned()),
                 platform: None,
                 session_platform: None,
-                guild_name: Some("gravecord fixture".to_owned()),
+                guild_name: Some("rustycord fixture".to_owned()),
                 channel_name: Some("General".to_owned()),
                 is_embedded: false,
                 show_channel_details: true,

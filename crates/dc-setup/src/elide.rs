@@ -56,27 +56,27 @@ mod tests {
 
     #[test]
     fn a_path_that_fits_is_unchanged() {
-        let path = r"C:\Users\x\gravecord";
+        let path = r"C:\Users\x\rustycord";
         assert_eq!(elide_path(path, &within(40)), path);
     }
 
     #[test]
     fn the_middle_goes_and_the_drive_and_the_end_stay() {
-        let path = r"C:\Users\someone\AppData\Local\Programs\gravecord";
+        let path = r"C:\Users\someone\AppData\Local\Programs\rustycord";
         let shown = elide_path(path, &within(34));
         assert!(shown.starts_with(r"C:\"), "{shown}");
         assert!(shown.contains('\u{2026}'), "{shown}");
-        assert!(shown.ends_with(r"Programs\gravecord"), "{shown}");
+        assert!(shown.ends_with(r"Programs\rustycord"), "{shown}");
         assert!(shown.chars().count() <= 34, "{shown}");
     }
 
     #[test]
     fn more_room_keeps_more_folders() {
-        let path = r"C:\Users\someone\AppData\Local\Programs\gravecord";
+        let path = r"C:\Users\someone\AppData\Local\Programs\rustycord";
         let narrow = elide_path(path, &within(30));
         let wide = elide_path(path, &within(40));
         assert!(wide.chars().count() > narrow.chars().count());
-        assert!(wide.ends_with(r"Local\Programs\gravecord"), "{wide}");
+        assert!(wide.ends_with(r"Local\Programs\rustycord"), "{wide}");
     }
 
     #[test]
@@ -96,9 +96,9 @@ mod tests {
 
     #[test]
     fn unicode_names_are_cut_on_characters() {
-        let path = r"C:\Kullanıcılar\Şükrü\Belgeler\gravecord";
+        let path = r"C:\Kullanıcılar\Şükrü\Belgeler\rustycord";
         let shown = elide_path(path, &within(22));
         assert!(shown.chars().count() <= 22, "{shown}");
-        assert!(shown.ends_with("gravecord"), "{shown}");
+        assert!(shown.ends_with("rustycord"), "{shown}");
     }
 }

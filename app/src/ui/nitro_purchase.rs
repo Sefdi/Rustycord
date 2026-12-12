@@ -5121,7 +5121,7 @@ impl Root {
                 .stores
                 .guild(gid)
                 .map(|g| g.name.clone())
-                .unwrap_or_else(|| "gravecord fixture".to_owned());
+                .unwrap_or_else(|| "rustycord fixture".to_owned());
             confirm.post_success_guild = Some((gid, name));
         } else if arg.contains("pending") {
             confirm.pending_payment = true;

@@ -1149,7 +1149,7 @@ impl Root {
             author: "onugeccen".to_owned(),
             content: "Check out this repeated link message flagged for review.".to_owned(),
             timestamp: Some("Today at 14:22".to_owned()),
-            guild_name: Some("gravecord fixture".to_owned()),
+            guild_name: Some("rustycord fixture".to_owned()),
         });
         match arg {
             "signal" => {

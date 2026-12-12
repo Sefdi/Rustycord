@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn prune_dir_enforces_byte_cap_oldest_first() {
         let dir = std::env::temp_dir().join(format!(
-            "gravecord-art-cache-test-{}-{}",
+            "rustycord-art-cache-test-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn self_heals_flattened_animated_cache_entries_and_keeps_real_apng() {
         let dir = std::env::temp_dir().join(format!(
-            "gravecord-art-cache-animated-test-{}-{}",
+            "rustycord-art-cache-animated-test-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)

@@ -473,7 +473,7 @@ mod pipe {
     use tokio::net::windows::named_pipe::ClientOptions;
 
     fn names(tag: &str) -> Vec<String> {
-        let base = format!(r"\\.\pipe\gravecord-rpc-test-{}-{tag}", std::process::id());
+        let base = format!(r"\\.\pipe\rustycord-rpc-test-{}-{tag}", std::process::id());
         vec![format!("{base}-0"), format!("{base}-1")]
     }
 
@@ -589,7 +589,7 @@ mod socket {
 
     fn names(tag: &str) -> (PathBuf, Vec<String>) {
         let dir =
-            std::env::temp_dir().join(format!("gravecord-rpc-test-{}-{tag}", std::process::id()));
+            std::env::temp_dir().join(format!("rustycord-rpc-test-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let names = (0..2)
             .map(|index| {

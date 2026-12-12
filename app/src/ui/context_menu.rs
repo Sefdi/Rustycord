@@ -6647,7 +6647,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> String {
         let sample = if text.trim().is_empty() {
-            "gravecord GPUI"
+            "Rustycord GPUI"
         } else {
             text.trim()
         };

@@ -78,7 +78,7 @@ fn name(path: &Path) -> String {
         .trim_end_matches('\\')
         .to_lowercase();
     format!(
-        "Local\\gravecord.{}.show",
+        "Local\\rustycord.{}.show",
         format_args!("{:x}", Md5::digest(normalized.as_bytes()))
     )
 }
@@ -149,7 +149,7 @@ fn claim_named_with(
     // Multiple launches only need one pending restore; a hidden window cannot accumulate a queue.
     let (sender, requests) = channel(1);
     let worker = std::thread::Builder::new()
-        .name("gravecord-instance".into())
+        .name("rustycord-instance".into())
         .spawn(move || {
             let handles = [cancel.raw(), request.raw()];
             loop {
@@ -191,11 +191,11 @@ mod tests {
     #[test]
     fn profile_case_and_separators_share_a_claim_but_other_profiles_do_not() {
         assert_eq!(
-            name(Path::new("C:/Data/Gravecord/")),
-            name(Path::new("c:\\data\\gravecord"))
+            name(Path::new("C:/Data/Rustycord/")),
+            name(Path::new("c:\\data\\rustycord"))
         );
         assert_ne!(
-            name(Path::new("C:/Data/Gravecord")),
+            name(Path::new("C:/Data/Rustycord")),
             name(Path::new("C:/Data/Other"))
         );
         assert_ne!(
@@ -204,8 +204,8 @@ mod tests {
         );
     }
 
-    const ENV: &str = "GRAVECORD_TEST_INSTANCE_KEY";
-    const ENV_WAIT: &str = "GRAVECORD_TEST_ACK_WAIT_MS";
+    const ENV: &str = "RUSTYCORD_TEST_INSTANCE_KEY";
+    const ENV_WAIT: &str = "RUSTYCORD_TEST_ACK_WAIT_MS";
     const CHILD: &str = "instance::windows::tests::second_launch_child";
 
     /// Runs in the child process only: makes the second launch against the key the parent made.
@@ -214,7 +214,7 @@ mod tests {
         let Ok(key) = std::env::var(ENV) else {
             return;
         };
-        assert!(key.starts_with("Local\\gravecord-test-"));
+        assert!(key.starts_with("Local\\rustycord-test-"));
         let wait = std::env::var(ENV_WAIT)
             .ok()
             .and_then(|value| value.parse().ok())
@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn a_second_launch_is_forwarded_once_the_first_acknowledges() {
-        let key = format!("Local\\gravecord-test-{}", uuid::Uuid::new_v4());
+        let key = format!("Local\\rustycord-test-{}", uuid::Uuid::new_v4());
         let Launch::Primary(Some(mut primary)) = claim_named(&key, false, ACK_WAIT).unwrap() else {
             panic!("first claim");
         };
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn a_second_launch_reports_a_first_instance_that_never_answers() {
-        let key = format!("Local\\gravecord-test-{}", uuid::Uuid::new_v4());
+        let key = format!("Local\\rustycord-test-{}", uuid::Uuid::new_v4());
         let Launch::Primary(Some(mut primary)) = claim_named(&key, false, ACK_WAIT).unwrap() else {
             panic!("first claim");
         };
@@ -302,13 +302,13 @@ mod tests {
 
     #[test]
     fn a_link_is_left_for_the_running_instance_before_it_is_signalled() {
-        let key = format!("Local\\gravecord-test-{}", uuid::Uuid::new_v4());
+        let key = format!("Local\\rustycord-test-{}", uuid::Uuid::new_v4());
         let Launch::Primary(Some(mut primary)) = claim_named(&key, false, ACK_WAIT).unwrap() else {
             panic!("first claim");
         };
         let mut requests = primary.take_requests().unwrap();
         let dir =
-            std::env::temp_dir().join(format!("gravecord-instance-link-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rustycord-instance-link-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let second = claim_named_with(&key, false, Duration::from_millis(100), || {
             crate::deep_link::write_pending(&dir, "discord://-/channels/1/2/3").unwrap();
@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn a_stale_acknowledgement_does_not_answer_a_later_launch() {
-        let key = format!("Local\\gravecord-test-{}", uuid::Uuid::new_v4());
+        let key = format!("Local\\rustycord-test-{}", uuid::Uuid::new_v4());
         let Launch::Primary(Some(primary)) = claim_named(&key, false, ACK_WAIT).unwrap() else {
             panic!("first claim");
         };

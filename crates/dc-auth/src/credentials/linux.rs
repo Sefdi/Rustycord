@@ -1,15 +1,9 @@
-//! Linux: the Secret Service (GNOME Keyring, KWallet, KeePassXC) through oo7, the same library gpui's Linux platform
-//! uses for its own credentials. A desktop with no Secret Service gets a file per entry instead, AES-256-GCM sealed
-//! with a key derived from the machine id and the user, readable by the user alone (mode 0600). That file is no
-//! stronger than its permissions: whoever can read the user's files on this machine can derive the key. It is the
-//! same trade Chromium's and Electron's `basic` store makes on Linux when no keyring answers.
-
 use super::CredentialError;
 use std::path::{Path, PathBuf};
 
 /// The attributes every entry carries, so a search never meets another program's items.
-const APPLICATION: &str = "gravecord";
-const LABEL: &str = "gravecord";
+const APPLICATION: &str = "rustycord";
+const LABEL: &str = "Rustycord";
 
 fn attributes(target: &str) -> Vec<(&str, &str)> {
     vec![("application", APPLICATION), ("target", target)]
@@ -21,9 +15,7 @@ fn keyring() -> Option<oo7::Keyring> {
 }
 
 pub fn read(target: &str) -> Result<Option<Vec<u8>>, CredentialError> {
-    let Some(keyring) = keyring() else {
-        return file::read(&file::dir().ok_or(CredentialError::NoStore)?, target);
-    };
+    let keyring = keyring().ok_or(CredentialError::NoStore)?;
     futures_lite::future::block_on(async {
         keyring
             .unlock()
@@ -34,7 +26,21 @@ pub fn read(target: &str) -> Result<Option<Vec<u8>>, CredentialError> {
             .await
             .map_err(|_| CredentialError::Unavailable)?;
         let Some(item) = items.into_iter().next() else {
-            return Ok(None);
+            let Some(dir) = file::dir() else {
+                return Ok(None);
+            };
+            let Some(secret) = file::read(&dir, target)? else {
+                return Ok(None);
+            };
+            let secret = zeroize::Zeroizing::new(secret);
+            keyring
+                .create_item(LABEL, &attributes(target), secret.as_slice(), false)
+                .await
+                .map_err(|_| CredentialError::Unavailable)?;
+            if file::delete(&dir, target).is_err() {
+                tracing::warn!("could not remove migrated credential file");
+            }
+            return Ok(Some(secret.to_vec()));
         };
         item.unlock()
             .await
@@ -48,13 +54,7 @@ pub fn read(target: &str) -> Result<Option<Vec<u8>>, CredentialError> {
 }
 
 pub fn write(target: &str, secret: &[u8]) -> Result<(), CredentialError> {
-    let Some(keyring) = keyring() else {
-        return file::write(
-            &file::dir().ok_or(CredentialError::NoStore)?,
-            target,
-            secret,
-        );
-    };
+    let keyring = keyring().ok_or(CredentialError::NoStore)?;
     futures_lite::future::block_on(async {
         keyring
             .unlock()
@@ -64,7 +64,13 @@ pub fn write(target: &str, secret: &[u8]) -> Result<(), CredentialError> {
             .create_item(LABEL, &attributes(target), secret, true)
             .await
             .map_err(|_| CredentialError::Unavailable)
-    })
+    })?;
+    if let Some(dir) = file::dir()
+        && file::delete(&dir, target).is_err()
+    {
+        tracing::warn!("could not remove old credential file");
+    }
+    Ok(())
 }
 
 pub fn delete(target: &str) -> Result<(), CredentialError> {
@@ -93,14 +99,17 @@ pub(super) mod file {
     use aes_gcm::aead::{Aead, KeyInit};
     use aes_gcm::{Aes256Gcm, Key, Nonce};
     use sha2::{Digest, Sha256};
+    #[cfg(test)]
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use zeroize::Zeroize;
 
     const MAGIC: &[u8; 4] = b"GCV1";
     const NONCE: usize = 12;
 
-    /// `$XDG_DATA_HOME/gravecord/credentials`, else `~/.local/share/gravecord/credentials`.
+    /// `$XDG_DATA_HOME/rustycord/credentials`, else `~/.local/share/rustycord/credentials`.
     pub fn dir() -> Option<PathBuf> {
         let data = std::env::var_os("XDG_DATA_HOME")
             .filter(|dir| !dir.is_empty())
@@ -110,7 +119,7 @@ pub(super) mod file {
                     .filter(|dir| !dir.is_empty())
                     .map(|home| Path::new(&home).join(".local/share"))
             })?;
-        Some(data.join("gravecord").join("credentials"))
+        Some(data.join("rustycord").join("credentials"))
     }
 
     fn path(dir: &Path, target: &str) -> PathBuf {
@@ -130,7 +139,7 @@ pub(super) mod file {
             .unwrap_or_default();
         let owner = std::fs::metadata(dir).map(|meta| meta.uid()).unwrap_or(0);
         let mut hash = Sha256::new();
-        hash.update(b"gravecord credential file\0");
+        hash.update(b"rustycord credential file\0");
         hash.update(machine.trim().as_bytes());
         hash.update(owner.to_le_bytes());
         hash.finalize().into()
@@ -144,11 +153,14 @@ pub(super) mod file {
     }
 
     pub fn read(dir: &Path, target: &str) -> Result<Option<Vec<u8>>, CredentialError> {
-        let bytes = match std::fs::read(path(dir, target)) {
-            Ok(bytes) => bytes,
+        let entry = path(dir, target);
+        match std::fs::symlink_metadata(&entry) {
+            Ok(metadata) if metadata.is_file() && metadata.mode() & 0o077 == 0 => {}
+            Ok(_) => return Err(CredentialError::Invalid),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(CredentialError::Unavailable),
-        };
+        }
+        let bytes = std::fs::read(entry).map_err(|_| CredentialError::Unavailable)?;
         let sealed = bytes
             .strip_prefix(MAGIC)
             .filter(|rest| rest.len() > NONCE)
@@ -160,6 +172,7 @@ pub(super) mod file {
             .map_err(|_| CredentialError::Invalid)
     }
 
+    #[cfg(test)]
     pub fn write(dir: &Path, target: &str, secret: &[u8]) -> Result<(), CredentialError> {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -208,9 +221,9 @@ mod tests {
 
     #[test]
     fn the_sealed_file_round_trips_is_private_and_holds_no_plain_token() {
-        let dir = std::env::temp_dir().join(format!("gravecord-cred-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rustycord-cred-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let target = "gravecord-test/session";
+        let target = "rustycord-test/session";
         assert_eq!(file::read(&dir, target).unwrap(), None);
         file::write(&dir, target, b"TEST.TOKEN.VALUE").unwrap();
         assert_eq!(
@@ -224,7 +237,7 @@ mod tests {
         let raw = std::fs::read(entries[0].path()).unwrap();
         assert!(!raw.windows(5).any(|part| part == b"TOKEN"));
         // Another entry does not read this one, and a damaged file is refused, not returned.
-        assert_eq!(file::read(&dir, "gravecord-test/other").unwrap(), None);
+        assert_eq!(file::read(&dir, "rustycord-test/other").unwrap(), None);
         let mut damaged = raw.clone();
         *damaged.last_mut().unwrap() ^= 1;
         std::fs::write(entries[0].path(), damaged).unwrap();

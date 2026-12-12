@@ -784,17 +784,17 @@ mod tests {
     }
 
     /// Draws the two names captured in the real client's profile popout (lawleis: Toon in Headbang, Adam: Neon in
-    /// Mainframe) when the fonts are in the capture cache, and writes the pictures to `GRAVECORD_NAME_STYLE_OUT`.
+    /// Mainframe) when the fonts are in the capture cache, and writes the pictures to `RUSTYCORD_NAME_STYLE_OUT`.
     #[test]
     fn the_captured_profile_names_draw() {
         let Some(cache) = std::env::var_os("LOCALAPPDATA").map(|dir| {
             std::path::PathBuf::from(dir)
-                .join("gravecord-capture")
+                .join("rustycord-capture")
                 .join("fonts")
         }) else {
             return;
         };
-        let out = std::env::var_os("GRAVECORD_NAME_STYLE_OUT").map(std::path::PathBuf::from);
+        let out = std::env::var_os("RUSTYCORD_NAME_STYLE_OUT").map(std::path::PathBuf::from);
         let cases: [(&str, &str, Effect, Rgb, f32); 2] = [
             (
                 "c00df4f25667809b",

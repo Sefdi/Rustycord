@@ -22,10 +22,10 @@ async fn live_remote_auth_socket_shows_a_code_and_stays_open() {
     log();
     let api = Arc::new(AuthApi::pinned(Identity::new()).unwrap());
     let mut config = remote::Config::default();
-    if let Ok(origin) = std::env::var("GRAVECORD_LIVE_ORIGIN") {
+    if let Ok(origin) = std::env::var("RUSTYCORD_LIVE_ORIGIN") {
         config.origin = origin;
     }
-    let hold = std::env::var("GRAVECORD_LIVE_HOLD_SECS")
+    let hold = std::env::var("RUSTYCORD_LIVE_HOLD_SECS")
         .ok()
         .and_then(|secs| secs.parse().ok())
         .unwrap_or(130);
@@ -83,8 +83,8 @@ async fn live_experiments_answers_in_time() {
 async fn live_cdn_picture_without_a_token() {
     log();
     let client = dc_http::Client::new(dc_proto::secrets::Token::new(""), Identity::new()).unwrap();
-    // `GRAVECORD_LIVE_AVATAR=<user>/<hash>` checks an account picture; the default is a default avatar.
-    let url = match std::env::var("GRAVECORD_LIVE_AVATAR") {
+    // `RUSTYCORD_LIVE_AVATAR=<user>/<hash>` checks an account picture; the default is a default avatar.
+    let url = match std::env::var("RUSTYCORD_LIVE_AVATAR") {
         Ok(path) => format!("https://cdn.discordapp.com/avatars/{path}.png?size=240"),
         Err(_) => "https://cdn.discordapp.com/embed/avatars/0.png".to_owned(),
     };

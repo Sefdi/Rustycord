@@ -1,11 +1,11 @@
-//! The Windows version resource (`VERSIONINFO`) of `gravecord.exe` and `gravecord-setup.exe`: what Explorer's
+//! The Windows version resource (`VERSIONINFO`) of `rustycord.exe` and `rustycord-setup.exe`: what Explorer's
 //! Details tab, Task Manager and `(Get-Item x).VersionInfo` show. The build scripts of `app` and `dc-setup` include
 //! this file with `#[path]` (a build script cannot depend on the crate it builds for), write [`rc`]'s text into
 //! `OUT_DIR` and compile it with the rest of their resources.
 
 /// The repository the binaries are built from.
-pub const REPOSITORY: &str = "https://github.com/LoreanXavier/gravecord";
-pub const PRODUCT: &str = "gravecord";
+pub const REPOSITORY: &str = "https://github.com/Sefdi/Rustycord";
+pub const PRODUCT: &str = "Rustycord";
 pub const COPYRIGHT: &str =
     "Copyright (C) gravecord contributors. Licensed under GPL-3.0-or-later.";
 
@@ -75,10 +75,10 @@ pub fn rc(binary: &Binary) -> String {
     text
 }
 
-/// The version a build stamps: `GRAVECORD_BUILD_VERSION` (a nightly package) or the app's own, read from
+/// The version a build stamps: `RUSTYCORD_BUILD_VERSION` (a nightly package) or the app's own, read from
 /// `app/Cargo.toml` at `manifest`.
 pub fn build_version(manifest: &str) -> Option<String> {
-    if let Some(version) = std::env::var("GRAVECORD_BUILD_VERSION")
+    if let Some(version) = std::env::var("RUSTYCORD_BUILD_VERSION")
         .ok()
         .filter(|text| !text.trim().is_empty())
     {
@@ -106,19 +106,19 @@ mod tests {
     #[test]
     fn the_script_names_every_field_once() {
         let text = rc(&Binary {
-            description: "gravecord Setup",
-            internal_name: "gravecord-setup",
+            description: "Rustycord Setup",
+            internal_name: "rustycord-setup",
             version: "0.3.0-nightly.1",
         });
         assert!(text.starts_with("1 VERSIONINFO\nFILEVERSION 0,3,0,0\n"));
         assert!(text.contains("FILEFLAGS 0x2L"));
         for field in [
-            "\"CompanyName\", \"gravecord\"",
-            "\"FileDescription\", \"gravecord Setup\"",
+            "\"CompanyName\", \"Rustycord\"",
+            "\"FileDescription\", \"Rustycord Setup\"",
             "\"FileVersion\", \"0.3.0-nightly.1\"",
-            "\"InternalName\", \"gravecord-setup\"",
-            "\"OriginalFilename\", \"gravecord-setup.exe\"",
-            "\"ProductName\", \"gravecord\"",
+            "\"InternalName\", \"rustycord-setup\"",
+            "\"OriginalFilename\", \"rustycord-setup.exe\"",
+            "\"ProductName\", \"Rustycord\"",
             "\"ProductVersion\", \"0.3.0-nightly.1\"",
             "GPL-3.0-or-later",
             "BLOCK \"040904B0\"",
@@ -128,8 +128,8 @@ mod tests {
         }
         assert!(
             rc(&Binary {
-                description: "gravecord",
-                internal_name: "gravecord",
+                description: "Rustycord",
+                internal_name: "rustycord",
                 version: "0.3.0",
             })
             .contains("FILEFLAGS 0x0L")
@@ -139,10 +139,10 @@ mod tests {
 
     #[test]
     fn the_version_comes_from_the_app_manifest() {
-        if std::env::var_os("GRAVECORD_BUILD_VERSION").is_some() {
+        if std::env::var_os("RUSTYCORD_BUILD_VERSION").is_some() {
             return;
         }
-        let manifest = "[package]\nname = \"gravecord\"\nversion = \"0.3.0\"\n";
+        let manifest = "[package]\nname = \"rustycord\"\nversion = \"0.3.0\"\n";
         assert_eq!(build_version(manifest).as_deref(), Some("0.3.0"));
         assert_eq!(build_version("[package]\n"), None);
     }

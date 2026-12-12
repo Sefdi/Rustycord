@@ -31,7 +31,7 @@ pub struct AudioSelection {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AudioMode {
-    /// Every application but gravecord and those listed.
+    /// Every application but rustycord and those listed.
     #[default]
     System,
     /// Only the applications listed.
@@ -78,7 +78,7 @@ pub struct AudioApplication {
 /// Whether this platform tells applications' sound apart, so the sound can be chosen per application.
 pub const CHOOSES_APPLICATIONS: bool = cfg!(target_os = "linux");
 
-/// The applications playing sound, but never gravecord; empty where [`CHOOSES_APPLICATIONS`] is false.
+/// The applications playing sound, but never rustycord; empty where [`CHOOSES_APPLICATIONS`] is false.
 pub fn audio_applications() -> Vec<AudioApplication> {
     #[cfg(target_os = "linux")]
     {

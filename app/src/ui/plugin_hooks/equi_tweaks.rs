@@ -17,7 +17,7 @@ fn flag(key: &str) -> bool {
     on() && crate::plugins::with(|s| s.value(ID, key) == Value::Bool(true))
 }
 
-#[allow(dead_code)] // Gravecord does not mirror self-camera feeds by default.
+#[allow(dead_code)] // Rustycord does not mirror self-camera feeds by default.
 pub(in crate::ui) fn no_mirrored_camera() -> bool {
     flag("noMirroredCamera")
 }
@@ -54,7 +54,7 @@ pub(in crate::ui) fn no_modal_animation() -> bool {
     flag("noModalAnimation")
 }
 
-#[allow(dead_code)] // Gravecord does not automatically display adopt-tag coachmarks.
+#[allow(dead_code)] // Rustycord does not automatically display adopt-tag coachmarks.
 pub(in crate::ui) fn disable_adopt_tag_prompt() -> bool {
     flag("disableAdoptTagPrompt")
 }

@@ -1,6 +1,6 @@
 //! The app's side of the local RPC server (`dc-rpc`): the REST questions it asks (`Directory`), the account it
 //! speaks for, and the events it hands to the UI. The server starts with the network task, so it lives as long as the
-//! login. A harness or capture run never starts it (`GRAVECORD_ALLOW_PRESENCE=1` allows it, as it allows a presence
+//! login. A harness or capture run never starts it (`RUSTYCORD_ALLOW_PRESENCE=1` allows it, as it allows a presence
 //! update), so no game can reach a capture run's account.
 
 use crate::net::Update;

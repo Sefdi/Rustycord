@@ -1473,7 +1473,7 @@ mod tests {
 
     #[test]
     fn a_link_names_its_platform_by_host() {
-        assert_eq!(platform_of("https://facebook.com/gravecord"), Some(0));
+        assert_eq!(platform_of("https://facebook.com/rustycord"), Some(0));
         assert_eq!(platform_of("https://www.youtube.com/x"), Some(7));
         assert_eq!(platform_of("https://artist.bandcamp.com/"), Some(10));
         assert_eq!(platform_of("https://example.com/"), None);
@@ -1483,8 +1483,8 @@ mod tests {
     #[test]
     fn the_box_shows_what_follows_the_platform_address() {
         assert_eq!(
-            link_tail("https://facebook.com/gravecord", Some(0)),
-            "gravecord"
+            link_tail("https://facebook.com/rustycord", Some(0)),
+            "rustycord"
         );
         assert_eq!(
             link_tail("https://example.com/a", None),

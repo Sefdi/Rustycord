@@ -82,7 +82,7 @@ pub enum Action {
     CheckUpdates = 6,
     Camera = 7,
     Disconnect = 8,
-    /// Brings the window back (the Linux icon's click and its "Open gravecord").
+    /// Brings the window back (the Linux icon's click and its "Open rustycord").
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Show = 9,
 }
@@ -143,7 +143,7 @@ impl State {
 
     /// None is a separator (desktop-core 1275).
     pub fn menu(self) -> Vec<Option<MenuItem>> {
-        let mut items = vec![Some(MenuItem::disabled("gravecord"))];
+        let mut items = vec![Some(MenuItem::disabled("Rustycord"))];
         let v = self.voice;
         if v.connected {
             let mut mute = MenuItem::action("Mute", Action::Mute);
@@ -186,7 +186,7 @@ impl State {
                 Action::Acknowledgements,
             )),
             None,
-            Some(MenuItem::action("Quit gravecord", Action::Quit)),
+            Some(MenuItem::action("Quit Rustycord", Action::Quit)),
         ]);
         items
     }

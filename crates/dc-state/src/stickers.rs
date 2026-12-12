@@ -1038,15 +1038,15 @@ mod tests {
             "fixt",
             0,
             no_emoji,
-            |_| Some("Gravecord Fixture".to_owned()),
+            |_| Some("Rustycord Fixture".to_owned()),
             |_| true,
         );
         assert_eq!(by_guild[0].score, 40.);
         let by_guild = store.search(
-            "grave",
+            "rusty",
             0,
             no_emoji,
-            |_| Some("Gravecord Fixture".to_owned()),
+            |_| Some("Rustycord Fixture".to_owned()),
             |_| true,
         );
         assert_eq!(by_guild[0].score, 56.);

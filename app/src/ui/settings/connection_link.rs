@@ -19,7 +19,7 @@
 //!
 //! Granting stays the user's: a capture build sends none of the requests after the browser hand-off (the consent
 //! GETs, the authorize POST, the acknowledgement or the callback); local fixtures (`fetched`, `gw`) stand in for their
-//! answers. `GRAVECORD_ALLOW_AUTHORIZE` lifts that for a deliberate run.
+//! answers. `RUSTYCORD_ALLOW_AUTHORIZE` lifts that for a deliberate run.
 
 use super::Root;
 use super::connection_dialogs::{Dlg, Slide};

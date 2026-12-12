@@ -1,6 +1,6 @@
 """Sweeps gpui's text gamma and contrast against the channel golden.
 
-Each setting renders gravecord offscreen on the hidden desktop. Scores cover text regions only: the mean absolute luminance
+Each setting renders Rustycord offscreen on the hidden desktop. Scores cover text regions only: the mean absolute luminance
 error, and the share of pixels past the parity tolerance. Run from the repository root after a capture build.
 """
 
@@ -16,14 +16,14 @@ from PIL import Image, ImageChops
 ROOT = Path(__file__).resolve().parent.parent
 GOLDEN = ROOT / "design/golden/windows/channel/text-darker-cozy@1.png"
 FRAME = ROOT / "design/parity/calibration.png"
-EXE = ROOT / "target/debug/gravecord.exe"
+EXE = ROOT / "target/debug/rustycord.exe"
 TEXT_REGION = (447, 90, 1100, 640)
 TOLERANCE = 24
 
 
 def render(gamma, contrast):
     FRAME.unlink(missing_ok=True)
-    env = dict(os.environ, GRAVECORD_TEXT_GAMMA=str(gamma), GRAVECORD_TEXT_CONTRAST=str(contrast))
+    env = dict(os.environ, RUSTYCORD_TEXT_GAMMA=str(gamma), RUSTYCORD_TEXT_CONTRAST=str(contrast))
     subprocess.run(
         ["cargo", "xtask", "headless", str(EXE.relative_to(ROOT)), "--capture", str(FRAME), "800"],
         cwd=ROOT,

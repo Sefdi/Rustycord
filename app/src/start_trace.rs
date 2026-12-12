@@ -1,6 +1,6 @@
 //! The start's timeline: the first moment each stage of the way from the process start to a complete first screen was
 //! reached (the window, the cache read, the gateway's READY, the open channel's messages, its pictures). Each stage is
-//! kept once, with the milliseconds since the process started, and written as a debug event (`target: "gravecord::start"`)
+//! kept once, with the milliseconds since the process started, and written as a debug event (`target: "rustycord::start"`)
 //! that names only the stage and the time: no ids, no content. The capture harness prints them in its `perf start` line.
 
 use std::sync::Mutex;
@@ -43,7 +43,7 @@ pub fn mark(stage: &'static str) {
     let ms = now_ms();
     stages.push((stage, ms));
     drop(stages);
-    tracing::debug!(target: "gravecord::start", stage, ms, "start stage");
+    tracing::debug!(target: "rustycord::start", stage, ms, "start stage");
 }
 
 /// Records `stage` as reached `ago` before now (a stage timed inside a network crate, `dc_proto::replay::stage`).
@@ -58,7 +58,7 @@ pub fn mark_ago(stage: &'static str, ago: std::time::Duration) {
     let ms = now_ms().saturating_sub(ago);
     stages.push((stage, ms));
     drop(stages);
-    tracing::debug!(target: "gravecord::start", stage, ms, "start stage");
+    tracing::debug!(target: "rustycord::start", stage, ms, "start stage");
 }
 
 /// Records how long the first `work` of its kind took (a READY applied on the UI thread, say), as `dur_<work>`.
@@ -72,7 +72,7 @@ pub fn took(work: &'static str, since: Instant) {
     }
     stages.push((work, ms));
     drop(stages);
-    tracing::debug!(target: "gravecord::start", work, ms, "start work took");
+    tracing::debug!(target: "rustycord::start", work, ms, "start work took");
 }
 
 /// Whether `stage` has been reached.

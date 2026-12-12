@@ -4,7 +4,7 @@
 //! The real call is made only by a shipped build. Under the `capture` feature, and in tests, a stub answers instead,
 //! because the system's prompt is drawn by another process and could appear on a real desktop: `cancel` (the
 //! default: the person closed the prompt), `wait` (the prompt stays open and never answers) or `ok` (a made-up
-//! credential), chosen by `GRAVECORD_WEBAUTHN_STUB`.
+//! credential), chosen by `RUSTYCORD_WEBAUTHN_STUB`.
 
 use gpui::Window;
 use tokio::sync::oneshot;
@@ -62,7 +62,7 @@ pub fn start(kind: Kind, window: isize, options: String) -> oneshot::Receiver<An
 
 /// The stub's answer after a short pause, as a person would take a moment.
 fn stub(kind: Kind, sender: oneshot::Sender<Answer>) {
-    let mode = std::env::var("GRAVECORD_WEBAUTHN_STUB").unwrap_or_default();
+    let mode = std::env::var("RUSTYCORD_WEBAUTHN_STUB").unwrap_or_default();
     crate::inert::note(&format!("webauthn {kind:?} stubbed ({mode:?})"));
     if mode == "wait" {
         // The prompt never closes: the sender stays alive for the rest of the run.

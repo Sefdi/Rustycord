@@ -422,7 +422,7 @@ impl Native {
             }
             native.context = pulse::pa_context_new(
                 pulse::pa_mainloop_get_api(native.mainloop),
-                c"gravecord screen audio".as_ptr(),
+                c"Rustycord screen audio".as_ptr(),
             );
             if native.context.is_null()
                 || pulse::pa_context_connect(
@@ -539,7 +539,7 @@ impl Monitor {
         let stream = unsafe {
             pulse::pa_stream_new(
                 native.context,
-                c"gravecord screen share audio".as_ptr(),
+                c"Rustycord screen share audio".as_ptr(),
                 &spec,
                 null(),
             )
@@ -957,7 +957,7 @@ mod tests {
     fn own() -> Own {
         Own {
             pid: 42,
-            binary: "gravecord".to_owned(),
+            binary: "rustycord".to_owned(),
         }
     }
 
@@ -1013,7 +1013,7 @@ mod tests {
                 all,
                 &AudioSelection::default(),
                 Some("7"),
-                Some("Gravecord"),
+                Some("Rustycord"),
                 parent
             ),
             None,
@@ -1128,7 +1128,7 @@ mod tests {
                 parent
             ),
             None,
-            "never gravecord, whatever is chosen"
+            "never rustycord, whatever is chosen"
         );
     }
 

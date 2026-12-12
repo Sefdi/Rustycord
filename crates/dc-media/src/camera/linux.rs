@@ -1,7 +1,7 @@
 //! Linux cameras through V4L2: single-plane memory-mapped streaming of YUYV or MJPEG, the formats nearly every webcam
 //! and virtual camera (v4l2loopback, OBS) offers, converted by the same code as the Windows backends (`frame.rs`).
 //! Adapted from Serein's `camera/linux.rs` (`crates/discord-voice`, MIT OR Apache-2.0): its minimal declarations of
-//! `linux/videodev2.h` and its streaming loop, with gravecord's targets and converter.
+//! `linux/videodev2.h` and its streaming loop, with rustycord's targets and converter.
 #![allow(unsafe_code)]
 
 use super::format::PixelFormat;

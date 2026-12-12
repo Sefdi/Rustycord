@@ -1,5 +1,5 @@
 //! Capture only: `avatar demo` gives a few people, the open server's icon and one profile banner an animated picture
-//! (the file named by `GRAVECORD_DEMO_AVATAR_FILE`, an animated WebP; the splash animation of the snapshot when unset),
+//! (the file named by `RUSTYCORD_DEMO_AVATAR_FILE`, an animated WebP; the splash animation of the snapshot when unset),
 //! in memory only, so that every surface that plays an animated avatar on hover can be seen at rest and hovered
 //! without a real animated account.
 
@@ -14,7 +14,7 @@ const SIDES: [u32; 7] = [16, 32, 64, 128, 256, 512, 1024];
 
 impl Root {
     pub(crate) fn script_avatar_demo(&mut self, cx: &mut Context<Self>) -> String {
-        let path = std::env::var_os("GRAVECORD_DEMO_AVATAR_FILE").unwrap_or_else(|| {
+        let path = std::env::var_os("RUSTYCORD_DEMO_AVATAR_FILE").unwrap_or_else(|| {
             "design/snapshot/desktop/bootstrap/splash/videos/connecting.webp".into()
         });
         let Ok(bytes) = std::fs::read(&path) else {

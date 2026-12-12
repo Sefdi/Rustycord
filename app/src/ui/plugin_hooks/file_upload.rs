@@ -13,6 +13,7 @@ use crate::plugins::file_upload::{
     ALL_SERVICES, FALLBACK_SERVICE_ORDER, FileUploadConfig, FileUploadSecrets, ID, SECRET_KEYS,
     ServiceType, is_configured, is_file_type_allowed, parse_fallback_order, parse_sharex_config,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use gpui::{
     AnyElement, AppContext as _, ClipboardItem, Context, Entity, FontWeight, IntoElement,
     ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, div,
@@ -23,7 +24,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-const STORE: &str = "gravecord-plugins";
+const STORE: &str = "rustycord-plugins";
+const SHAREX_SECRET_PREFIX: &str = "sharex:v1:";
 
 static SX_FILTERS: &[FileFilter] = &[
     FileFilter {
@@ -45,6 +47,42 @@ fn credential_store() -> dc_auth::credentials::Store {
 
 fn secret_entry(key: &str) -> String {
     format!("file-upload-{key}")
+}
+
+fn encode_upload_secret(key: &str, value: String) -> String {
+    if key == "sharexConfig"
+        && (value.starts_with(SHAREX_SECRET_PREFIX)
+            || !value.bytes().all(|byte| byte.is_ascii_graphic()))
+    {
+        format!(
+            "{SHAREX_SECRET_PREFIX}{}",
+            STANDARD_NO_PAD.encode(value.as_bytes())
+        )
+    } else {
+        value
+    }
+}
+
+fn decode_upload_secret(key: &str, value: &str) -> Option<String> {
+    if key == "sharexConfig"
+        && let Some(encoded) = value.strip_prefix(SHAREX_SECRET_PREFIX)
+    {
+        String::from_utf8(STANDARD_NO_PAD.decode(encoded).ok()?).ok()
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+fn load_upload_secrets() -> HashMap<String, String> {
+    let store = credential_store();
+    SECRET_KEYS
+        .iter()
+        .filter_map(|&key| {
+            let token = store.load(&secret_entry(key)).ok()??;
+            let value = decode_upload_secret(key, token.expose())?;
+            (!value.is_empty()).then(|| (key.to_owned(), value))
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -268,7 +306,7 @@ fn save_secret(key: &'static str, value: String) {
         if value.is_empty() {
             let _ = credential_store().forget(&entry);
         } else {
-            let tok = dc_proto::secrets::Token::new(value);
+            let tok = dc_proto::secrets::Token::new(encode_upload_secret(key, value));
             if credential_store().save(&entry, &tok).is_err() {
                 tracing::warn!("a file upload credential was not stored");
             }
@@ -342,19 +380,9 @@ impl Root {
             });
             return;
         }
-        let task = cx.background_executor().spawn(async move {
-            let store = credential_store();
-            let mut map = HashMap::new();
-            for &k in SECRET_KEYS {
-                if let Ok(Some(tok)) = store.load(&secret_entry(k)) {
-                    let v = tok.expose().to_owned();
-                    if !v.is_empty() {
-                        map.insert(k.to_owned(), v);
-                    }
-                }
-            }
-            map
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { load_upload_secrets() });
         cx.spawn(async move |this, cx| {
             let loaded = task.await;
             let _ = this.update(cx, |_, cx| {
@@ -384,19 +412,10 @@ impl Root {
         if !need {
             return;
         }
-        let store = credential_store();
-        let mut map = HashMap::new();
-        for &k in SECRET_KEYS {
-            if let Ok(Some(tok)) = store.load(&secret_entry(k)) {
-                let v = tok.expose().to_owned();
-                if !v.is_empty() {
-                    map.insert(k.to_owned(), v);
-                }
-            }
-        }
+        let secrets = load_upload_secrets();
         STATE.with(|s| {
             let mut st = s.borrow_mut();
-            st.secrets.values = map;
+            st.secrets.values = secrets;
             st.secrets_loading = false;
             st.secrets_loaded = true;
         });
@@ -1542,6 +1561,32 @@ impl Root {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sharex_config_credentials_round_trip_and_read_legacy_json() {
+        let multiline = "{\n  \"Name\": \"Photo uploader\"\n}";
+        let encoded = encode_upload_secret("sharexConfig", multiline.to_owned());
+        assert!(encoded.bytes().all(|byte| byte.is_ascii_graphic()));
+        assert_eq!(
+            decode_upload_secret("sharexConfig", &encoded).as_deref(),
+            Some(multiline)
+        );
+
+        let legacy = r#"{"Name":"Uploader"}"#;
+        assert_eq!(
+            decode_upload_secret("sharexConfig", legacy).as_deref(),
+            Some(legacy)
+        );
+        assert_eq!(
+            encode_upload_secret("sharexConfig", legacy.to_owned()),
+            legacy
+        );
+        assert_eq!(
+            decode_upload_secret("ziplineToken", &encoded).as_deref(),
+            Some(encoded.as_str())
+        );
+        assert!(decode_upload_secret("sharexConfig", "sharex:v1:!").is_none());
+    }
 
     #[test]
     fn settings_and_size_interception_work() {

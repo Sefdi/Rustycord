@@ -51,7 +51,7 @@ pub(crate) fn parse_reasons(value: &Value) -> Vec<BanReasonEntry> {
         .collect()
 }
 
-/// Maps `deleteSeconds` to Gravecord's `DELETE_HISTORY` option index.
+/// Maps `deleteSeconds` to Rustycord's `DELETE_HISTORY` option index.
 pub(crate) fn delete_history_index(delete_seconds: i64, options: &[(i64, &str)]) -> Option<usize> {
     options.iter().position(|(secs, _)| *secs == delete_seconds)
 }

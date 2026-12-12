@@ -7,7 +7,7 @@ exclude = ["vendor"]
 edition = "2024"
 publish = false
 license = "GPL-3.0-or-later"
-repository = "https://github.com/LoreanXavier/gravecord"
+repository = "https://github.com/Sefdi/Rustycord"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -153,7 +153,7 @@ opt-level = 3
 [profile.dev.package.rav1d]
 opt-level = 3
 # RSA-2048 key generation for the QR login, in debug builds.
-[profile.dev.package.num-bigint-dig]
+[profile.dev.package.crypto-bigint]
 opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3

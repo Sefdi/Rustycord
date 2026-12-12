@@ -138,7 +138,7 @@ def frame_path(name):
 
 
 def render(name):
-    env = dict(os.environ, GRAVECORD_SETTLE_MS='100', GRAVECORD_NO_SETTINGS_WRITE='1', CARGO_BUILD_JOBS='4')
+    env = dict(os.environ, RUSTYCORD_SETTLE_MS='100', RUSTYCORD_NO_SETTINGS_WRITE='1', CARGO_BUILD_JOBS='4')
     script = f'{step(name)}; wait 2500'
     subprocess.run(['cargo', 'xtask', 'parity', '--screen', 'settings', '--variant', f'ns-{name}-darker-cozy',
                     '--script', script], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, check=False)

@@ -1,10 +1,10 @@
 //! The client's local key-value storage: what the official client keeps in `localStorage` through its `Storage`
-//! wrapper (`y.w` in module 889558, e.g. `MaskedLinkStore`). One JSON object at `%LOCALAPPDATA%\gravecord\storage.json`,
+//! wrapper (`y.w` in module 889558, e.g. `MaskedLinkStore`). One JSON object at `%LOCALAPPDATA%\rustycord\storage.json`,
 //! read once and written through on every change. Never holds tokens.
 //!
 //! Capture runs (`--capture`, or a build with the `capture` feature: the parity harness) keep theirs at
-//! `%LOCALAPPDATA%\gravecord-capture\storage.json`, so tests never read or change the user's settings, and they
-//! do not write it either unless the run sets `GRAVECORD_STORAGE_WRITE=1`.
+//! `%LOCALAPPDATA%\rustycord-capture\storage.json`, so tests never read or change the user's settings, and they
+//! do not write it either unless the run sets `RUSTYCORD_STORAGE_WRITE=1`.
 
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 const WRITE_DEBOUNCE: Duration = Duration::from_millis(150);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The folder under `%LOCALAPPDATA%` that holds the storage file: `gravecord-<profile>` for a profile that
-/// `GRAVECORD_PROFILE` names (`dc_auth::credentials::profile`), which also keeps its own login entry.
+/// The folder under `%LOCALAPPDATA%` that holds the storage file: `rustycord-<profile>` for a profile that
+/// `RUSTYCORD_PROFILE` names (`dc_auth::credentials::profile`), which also keeps its own login entry.
 fn folder(capture: bool, profile: Option<&str>) -> String {
     if capture {
-        "gravecord-capture".to_owned()
+        "rustycord-capture".to_owned()
     } else {
         dc_auth::credentials::service_for(profile)
     }
@@ -30,7 +30,7 @@ fn file_in(local_app_data: &Path, capture: bool) -> PathBuf {
         .join("storage.json")
 }
 
-/// This run keeps a separate profile (`GRAVECORD_PROFILE`): it leaves what belongs to the install alone, such as
+/// This run keeps a separate profile (`RUSTYCORD_PROFILE`): it leaves what belongs to the install alone, such as
 /// the Open on Startup entry.
 pub fn is_profile_run() -> bool {
     dc_auth::credentials::profile().is_some()
@@ -41,10 +41,10 @@ pub fn is_capture_run() -> bool {
     cfg!(feature = "capture") || std::env::args().any(|arg| arg == "--capture")
 }
 
-/// Harness runs set `GRAVECORD_NO_SETTINGS_WRITE` so a scripted click never changes the account's settings. The
+/// Harness runs set `RUSTYCORD_NO_SETTINGS_WRITE` so a scripted click never changes the account's settings. The
 /// switch only exists in a capture build; a shipped build ignores the variable and always writes.
 pub fn settings_writes_blocked() -> bool {
-    cfg!(feature = "capture") && std::env::var_os("GRAVECORD_NO_SETTINGS_WRITE").is_some()
+    cfg!(feature = "capture") && std::env::var_os("RUSTYCORD_NO_SETTINGS_WRITE").is_some()
 }
 
 /// The per-user folder the data folder sits in: `%LOCALAPPDATA%` on Windows; elsewhere `$XDG_CONFIG_HOME`, else
@@ -77,16 +77,16 @@ pub fn home_dir() -> Option<PathBuf> {
     }
 }
 
-/// `%LOCALAPPDATA%\gravecord` (or `gravecord-capture`): where this run keeps its files.
+/// `%LOCALAPPDATA%\rustycord` (or `rustycord-capture`): where this run keeps its files.
 pub fn data_dir() -> Option<PathBuf> {
     local_app_data().map(|dir| dir.join(folder(is_capture_run(), dc_auth::credentials::profile())))
 }
 
 /// Where the start cache and the picture cache live: the data folder, or in a capture build the folder
-/// `GRAVECORD_CACHE_DIR` names, so a harness run that measures warm starts keeps its caches apart from other runs.
+/// `RUSTYCORD_CACHE_DIR` names, so a harness run that measures warm starts keeps its caches apart from other runs.
 pub fn cache_dir() -> Option<PathBuf> {
     if cfg!(feature = "capture")
-        && let Some(dir) = std::env::var_os("GRAVECORD_CACHE_DIR")
+        && let Some(dir) = std::env::var_os("RUSTYCORD_CACHE_DIR")
     {
         return Some(PathBuf::from(dir));
     }
@@ -224,13 +224,13 @@ pub fn remove(key: &str) {
 
 /// A harness run reads its file and keeps its changes in memory only, so every run starts from the same state and
 /// a control clicked in one run (a volume slider, a theme) cannot change the next. A run that tests a restart says
-/// `GRAVECORD_STORAGE_WRITE=1`.
+/// `RUSTYCORD_STORAGE_WRITE=1`.
 fn writes_through(capture: bool, asked: bool) -> bool {
     !capture || asked
 }
 
 fn schedule_write() {
-    let asked = std::env::var("GRAVECORD_STORAGE_WRITE").as_deref() == Ok("1");
+    let asked = std::env::var("RUSTYCORD_STORAGE_WRITE").as_deref() == Ok("1");
     if !writes_through(is_capture_run(), asked) {
         return;
     }
@@ -244,7 +244,7 @@ fn schedule_write() {
 
 /// Flushes any pending debounced `storage.json` write synchronously before exit.
 pub fn flush() {
-    let asked = std::env::var("GRAVECORD_STORAGE_WRITE").as_deref() == Ok("1");
+    let asked = std::env::var("RUSTYCORD_STORAGE_WRITE").as_deref() == Ok("1");
     if !writes_through(is_capture_run(), asked) {
         return;
     }
@@ -289,10 +289,10 @@ mod tests {
         let local = Path::new("C:\\Users\\someone\\AppData\\Local");
         let owner = file_in(local, false);
         let harness = file_in(local, true);
-        assert_eq!(owner, local.join("gravecord").join("storage.json"));
+        assert_eq!(owner, local.join("rustycord").join("storage.json"));
         assert_eq!(
             harness,
-            local.join("gravecord-capture").join("storage.json")
+            local.join("rustycord-capture").join("storage.json")
         );
         assert_ne!(owner, harness);
         assert!(
@@ -307,10 +307,10 @@ mod tests {
         if cfg!(feature = "capture") {
             assert!(is_capture_run());
             let path = path().expect("LOCALAPPDATA is set");
-            assert!(path.to_string_lossy().contains("gravecord-capture"));
+            assert!(path.to_string_lossy().contains("rustycord-capture"));
         } else {
             assert!(
-                path().is_none_or(|path| !path.to_string_lossy().contains("gravecord-capture"))
+                path().is_none_or(|path| !path.to_string_lossy().contains("rustycord-capture"))
                     || std::env::args().any(|arg| arg == "--capture")
             );
         }
@@ -323,7 +323,7 @@ mod tests {
         let same = Value::String("dark".to_owned());
         assert_eq!(map.get("theme"), Some(&same));
 
-        let dir = std::env::temp_dir().join(format!("gravecord-storage-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rustycord-storage-test-{}", std::process::id()));
         let target = dir.join("storage.json");
         write_snapshot(&target, &map);
         let read: Value = serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();

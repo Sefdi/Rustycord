@@ -9,7 +9,7 @@
 //! ids, `~` when only roughly) and the text painted on or next to it. A dead element's crop (with the element outlined)
 //! is saved, and `<mode>-screen.png` shows every dead element outlined on the whole frame. Each element is written to
 //! `progress.txt` in the output directory before and after it is tried, so a crawl that dies shows where.
-//! Runs only with `GRAVECORD_INERT=1`, so a click on Delete or Leave cannot reach the outside world.
+//! Runs only with `RUSTYCORD_INERT=1`, so a click on Delete or Leave cannot reach the outside world.
 
 use super::{dispatch, down, key, moved, right_down, right_up, up};
 use crate::ui::Root;
@@ -357,7 +357,7 @@ pub async fn run(
 ) -> String {
     let mut out = String::new();
     if !crate::inert::on() {
-        return "crawl: refused, GRAVECORD_INERT=1 is not set\n".to_owned();
+        return "crawl: refused, RUSTYCORD_INERT=1 is not set\n".to_owned();
     }
     // `--nav a | b | c` after the other words: steps that bring the app back to where the crawl started.
     // `--neutral x y`: a blank place to click so that focus is the same before and after (0 0: none).

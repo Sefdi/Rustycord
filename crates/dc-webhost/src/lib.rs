@@ -78,7 +78,7 @@ document.addEventListener('DOMContentLoaded',apply);
 })();"#;
 
 /// The origin the captcha page reports its messages under, in place of a framed page's origin.
-pub const CAPTCHA_ORIGIN: &str = "gravecord-captcha";
+pub const CAPTCHA_ORIGIN: &str = "rustycord-captcha";
 
 /// The hostname the browser page tells hCaptcha it stands for (`host=` of its script): the official page's own
 /// hostname, which is what hCaptcha checks the sitekey against. The page in the app needs none: it is served at
@@ -103,7 +103,7 @@ const CAPTCHA_TEMPLATE: &str = r#"<!doctype html>
 <style>html,body{margin:0;width:100%;height:100%;background:transparent;overflow:hidden;color-scheme:dark}#c{display:flex;justify-content:center}body.open{background:rgba(0,0,0,.5)}body.open #c{position:absolute;justify-content:flex-start}</style>
 <div id="c"></div>
 <script>
-const tell=m=>window.chrome.webview.postMessage(JSON.stringify({t:'msg',origin:'gravecord-captcha',data:m}));
+const tell=m=>window.chrome.webview.postMessage(JSON.stringify({t:'msg',origin:'rustycord-captcha',data:m}));
 window.addEventListener('error',e=>tell({error:String(e.message||'error')}));
 tell({loaded:true});
 const centre=()=>{for(const f of document.querySelectorAll('iframe[src*="frame=challenge"]')){let box=f;while(box.parentElement&&box.parentElement!==document.body)box=box.parentElement;for(const [k,v] of [['position','fixed'],['left','50%'],['top','50%'],['transform','translate(-50%,-50%)']])if(box.style.getPropertyValue(k)!==v||box.style.getPropertyPriority(k)!=='important')box.style.setProperty(k,v,'important')}};
@@ -276,7 +276,7 @@ const PROBE_SCRIPT: &str = "JSON.stringify({bridge:typeof (window.chrome&&window
 /// Where the captcha page is served: a path of discord.com that answers nothing there, answered by the view itself
 /// and never sent to the network. The page's origin is the official login page's own, so the token hCaptcha issues is
 /// bound to the host Discord expects.
-pub const CAPTCHA_URL: &str = "https://discord.com/__gravecord/captcha";
+pub const CAPTCHA_URL: &str = "https://discord.com/__rustycord/captcha";
 
 /// Answers [`CAPTCHA_URL`] with `html` in `view` and opens it. Only that exact address (a `GET`) is answered here;
 /// every other request, discord.com's included, goes to the network as usual.
@@ -738,9 +738,12 @@ fn install_youtube_cdp(
     Ok(())
 }
 
-/// The scheme the app's own pages are served under. WebView2 shows them at `https://gravecord-page.localhost/`.
+/// The scheme the app's own pages are served under. WebView2 shows them at `https://rustycord-page.localhost/`.
 #[cfg(windows)]
-const PAGE_SCHEME: &str = "gravecord-page";
+const PAGE_SCHEME: &str = "rustycord-page";
+
+#[cfg(windows)]
+const RELAY_URL: &str = "https://rustycord-page.localhost/";
 
 /// Loads `html` as the top page from a scheme of the app's own, at the one path `/`.
 ///
@@ -1153,7 +1156,7 @@ impl Popup {
         use windows::core::{PCWSTR, w};
 
         static REGISTERED: Once = Once::new();
-        let name = w!("GRAVECORD_WEBHOST");
+        let name = w!("RUSTYCORD_WEBHOST");
         REGISTERED.call_once(|| {
             unsafe extern "system" fn wnd_proc(
                 hwnd: HWND,
@@ -1469,6 +1472,11 @@ fn run(
         Page::Captcha { html, .. } => Some(html.clone()),
         _ => None,
     };
+    let ipc_page = match &page {
+        Page::Html(..) => Some(RELAY_URL),
+        Page::Captcha { .. } => Some(CAPTCHA_URL),
+        Page::Site(_) | Page::Url { .. } => None,
+    };
     let youtube_policy = match &page {
         Page::Html(_, _, yt) | Page::Url { youtube: yt, .. } => *yt,
         Page::Captcha { .. } | Page::Site(_) => YoutubeEmbedPolicy::default(),
@@ -1514,9 +1522,16 @@ fn run(
             }
         }
     };
-    let view: WebView = match builder
-        .with_initialization_script(RELAY_SCRIPT)
-        .with_ipc_handler(move |request| {
+    let builder = if ipc_page == Some(RELAY_URL) {
+        builder.with_initialization_script(RELAY_SCRIPT)
+    } else {
+        builder
+    };
+    let builder = if let Some(ipc_page) = ipc_page {
+        builder.with_ipc_handler(move |request| {
+            if request.uri() != ipc_page || request.body().len() > 1024 * 1024 {
+                return;
+            }
             let Ok(message) = serde_json::from_str::<Value>(request.body()) else {
                 return;
             };
@@ -1529,15 +1544,6 @@ fn run(
                 },
                 _ => return,
             };
-            if let HostEvent::Message { data, .. } = &event
-                && let Some(token) = data["token"].as_str()
-            {
-                tracing::debug!(
-                    "webhost: captcha token from the page: {} (the page counted {})",
-                    token_print(token),
-                    data["length"]
-                );
-            }
             // Names only: a message's data can carry a captcha token.
             tracing::debug!(
                 "webhost: message {}",
@@ -1551,6 +1557,10 @@ fn run(
             );
             let _ = ipc.send(event);
         })
+    } else {
+        builder
+    };
+    let view: WebView = match builder
         // Links the page opens never get a window of their own.
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_on_page_load_handler(|event, url| {

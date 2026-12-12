@@ -79,12 +79,12 @@ fn kept() -> bool {
     !storage::is_capture_run()
 }
 
-/// A harness run keeps no place, so it starts as a first start does. `GRAVECORD_START_PLACE` (capture builds only)
+/// A harness run keeps no place, so it starts as a first start does. `RUSTYCORD_START_PLACE` (capture builds only)
 /// gives it one in memory, `<server id>/<channel id>` or `@me`, as if the last run had been closed there: the start's
 /// own requests for it can be measured that way. Nothing is read from or written to the profile.
 fn harness_place() -> Places {
     #[cfg(feature = "capture")]
-    if let Ok(place) = std::env::var("GRAVECORD_START_PLACE") {
+    if let Ok(place) = std::env::var("RUSTYCORD_START_PLACE") {
         return parse_place(&place);
     }
     Places::default()
