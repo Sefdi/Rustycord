@@ -342,6 +342,23 @@ const SETTLE_BLOCKS: u32 = 300;
 pub(crate) static QUIET_FALLBACK_OFF: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+static REMEMBERED_QUIET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn remembered_quiet() -> Option<bool> {
+    if cfg!(test) {
+        return None;
+    }
+    match REMEMBERED_QUIET.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+fn remember_quiet(quiet: bool) {
+    REMEMBERED_QUIET.store(if quiet { 1 } else { 2 }, Ordering::Relaxed);
+}
+
 fn quiet_fallback() -> bool {
     #[cfg(test)]
     if QUIET_FALLBACK_OFF.load(Ordering::Relaxed) {
@@ -519,12 +536,21 @@ impl DeepTuning {
 #[cfg(test)]
 pub(crate) static DEEP_TUNING: std::sync::Mutex<Option<DeepTuning>> = std::sync::Mutex::new(None);
 
+const LIVE_ATTEN_LIM_DB: f32 = 30.0;
+
 fn deep_tuning() -> DeepTuning {
     #[cfg(test)]
     if let Some(tuning) = *DEEP_TUNING.lock().unwrap_or_else(|e| e.into_inner()) {
         return tuning;
     }
-    DeepTuning::CALL
+    if cfg!(test) {
+        DeepTuning::CALL
+    } else {
+        DeepTuning {
+            atten_lim_db: LIVE_ATTEN_LIM_DB,
+            ..DeepTuning::CALL
+        }
+    }
 }
 
 #[cfg(test)]
@@ -628,7 +654,7 @@ impl Deep {
             delay,
             line: DelayLine::new(DEEP_DEFAULT_DELAY),
             level: ModelLevel::new(DEEP_DEFAULT_DELAY),
-            quiet: None,
+            quiet: remembered_quiet(),
             switched_at: 0,
             standard_frames: 0,
             handovers: 0,
@@ -742,9 +768,13 @@ impl Deep {
             );
             self.quiet = Some(quiet);
             self.switched_at = self.frame;
+            remember_quiet(quiet);
             return;
         };
-        if !self.level.paused() || self.frame < self.switched_at + SWITCH_DWELL_FRAMES {
+        if !self.level.settled()
+            || !self.level.paused()
+            || self.frame < self.switched_at + SWITCH_DWELL_FRAMES
+        {
             return;
         }
         let now = if quiet {
@@ -755,6 +785,7 @@ impl Deep {
         if now != quiet {
             self.quiet = Some(now);
             self.switched_at = self.frame;
+            remember_quiet(now);
             DEEP_LEVEL_HANDOVERS.fetch_add(1, Ordering::Relaxed);
             self.handovers += 1;
             debug!(
