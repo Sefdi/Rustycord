@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 124 24" aria-label="Rustycord"><g transform="translate(-1.5 -1.4) scale(.42)"><path d="M14.7 28.5C14.7 19.5 21.6 14.8 31.8 14.8S48.9 19.5 48.9 28.5" fill="none" stroke="#7069f5" stroke-width="2.7" stroke-linecap="round"/><path d="M14 26.4C17.8 21.5 24 19.6 31.8 19.6S45.8 21.5 49.4 26.4C51.9 26.6 53.3 28.6 53.3 31.5V35.1C53.3 38.1 51.6 40.1 48.2 40.1C46.4 46.2 40.8 48.4 31.8 48.4C30.1 48.4 28.5 48.4 27 48.1L20.2 51.7C19.2 52.2 18 51.4 18.4 50.3L19.8 46.6C17.1 45.3 15.5 43.2 14.7 40.1C11.6 40.1 10.1 38.1 10.1 35.1V31.5C10.1 28.6 11.5 26.6 14 26.4Z" fill="#7069f5"/><path d="M24.5 28.8L29.7 34L24.5 39.2" fill="none" stroke="#f4f5f6" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M34.2 28.8L39.4 34L34.2 39.2" fill="none" stroke="#ff6a2b" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/></g><g fill="white" fill-rule="evenodd" transform="translate(30 2.5) scale(0.921569 1)">
+    <path d="M0 0H4.3Q9 0 9 4.45Q9 7.5 6.4 8.35L9.4 14H6L3.35 8.95H3V14H0Z M3 2.7V6.3H4.3Q6 6.3 6 4.5Q6 2.7 4.3 2.7Z"/>
+    <path transform="translate(11 0)" d="M0 3H3V9Q3 11 5.5 11Q8 11 8 8.5V3H11V14H8V12.5Q7 14 4.5 14Q0 14 0 9.5Z"/>
+    <path transform="translate(23 0)" d="M9.5 4L8 6.3Q6.5 5.5 4.5 5.5Q3 5.5 3 6.5Q3 7.3 5.4 7.6Q10 8.3 10 11Q10 14 5 14Q2 14 0 12.7L1.4 10.5Q3 11.4 5.1 11.4Q7 11.4 7 10.5Q7 9.6 4.5 9.3Q0 8.7 0 6.2Q0 3 4.7 3Q7.4 3 9.5 4Z"/>
+    <path transform="translate(34.5 0)" d="M2 0H5V3H8V6H5V9.5Q5 11 6.5 11H8V14H6Q2 14 2 10V6H0V3H2Z"/>
+    <path transform="translate(44 0)" d="M0 3H3L5.5 10L8 3H11L6.7 15Q5.2 19 2 19H.5V16.4H1.8Q3.1 16.4 3.8 14.4L4 13.7Z"/>
+    <path transform="translate(56 0)" d="M10 4L8.5 6.5Q7 6 5.5 6Q3 6 3 8.5Q3 11 5.5 11Q7 11 8.5 10.5L10 13Q8 14 5.5 14Q0 14 0 8.5Q0 3 5.5 3Q8 3 10 4Z"/>
+    <path transform="translate(68 0)" d="M5.5 3Q11 3 11 8.5Q11 14 5.5 14Q0 14 0 8.5Q0 3 5.5 3Z M5.5 6Q3 6 3 8.5Q3 11 5.5 11Q8 11 8 8.5Q8 6 5.5 6Z"/>
+    <path transform="translate(81.5 0)" d="M0 3H3V5Q5 2 8 3V6Q3 5 3 9V14H0Z"/>
+    <path transform="translate(91 0)" d="M8 0H11V14H8V13Q7 14 5 14Q0 14 0 8.5Q0 3 5 3Q7 3 8 4Z M5.5 6Q3 6 3 8.5Q3 11 5.5 11Q8 11 8 8.5Q8 6 5.5 6Z"/>
+  </g>
+</svg>

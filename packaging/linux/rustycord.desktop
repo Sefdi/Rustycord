@@ -1,13 +1,13 @@
 [Desktop Entry]
 Type=Application
-Name=gravecord
+Name=Rustycord
 GenericName=Discord Client
 Comment=Text and voice chat for gamers.
-Exec=gravecord --url -- %u
-Icon=gravecord
+Exec=rustycord --url -- %u
+Icon=rustycord
 Terminal=false
 Categories=Network;InstantMessaging;Chat;
 Keywords=discord;chat;voice;
 MimeType=x-scheme-handler/discord;
-StartupWMClass=gravecord
+StartupWMClass=rustycord
 StartupNotify=true
