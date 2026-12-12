@@ -536,7 +536,7 @@ impl DeepTuning {
 #[cfg(test)]
 pub(crate) static DEEP_TUNING: std::sync::Mutex<Option<DeepTuning>> = std::sync::Mutex::new(None);
 
-const LIVE_ATTEN_LIM_DB: f32 = 30.0;
+const LIVE_ATTEN_LIM_DB: f32 = 100.0;
 
 fn deep_tuning() -> DeepTuning {
     #[cfg(test)]
