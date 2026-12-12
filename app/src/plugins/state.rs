@@ -394,25 +394,6 @@ mod tests {
         assert_eq!(State::from_value(&Value::Null), State::default());
     }
 
-    #[test]
-    fn show_hidden_channels_is_removed_and_stale_saved_entry_stays_harmless() {
-        assert!(!crate::plugins::registry_has("ShowHiddenChannels"));
-        let loaded = State::from_value(&json!({
-            "master": true,
-            "plugins": {
-                "ShowHiddenChannels": {
-                    "enabled": true,
-                    "settings": {"channelStyle": 1, "showMode": 1}
-                }
-            }
-        }));
-        assert!(!loaded.enabled("ShowHiddenChannels"));
-        assert!(!loaded.is_on("ShowHiddenChannels"));
-        assert_eq!(
-            loaded.value("ShowHiddenChannels", "showMode"),
-            Value::Null
-        );
-    }
 
     #[test]
     fn favorites_round_trip_through_json() {

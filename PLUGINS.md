@@ -1,6 +1,6 @@
 # PLUGINS.md
 
-This inventory is based on the upstream Gravecord plugin documentation. The FakeNitro entries record upstream behaviour. Rustycord removed that plugin.
+This inventory is based on the upstream Gravecord plugin documentation. FakeNitro ships turned off.
 
 Built-in equivalents of Vencord and Equicord plugins.
 Framework: `app/src/plugins.rs` (registry, state, Backup & Restore) and the Rustycord settings
@@ -15,7 +15,7 @@ The list is every plugin of the Equicord checkout of 2026-11-14 (410): first the
 my Equicord backup of 2026-09-21, then the other 254, whose verdicts are in
 `tools/plugin-verdicts.tsv` (`src/plugins` is Vencord's, `src/equicordplugins` Equicord's).
 
-Totals: 328 ported, 17 native, 1 planned, 63 not applicable.
+Totals: 329 ported, 17 native, 1 planned, 63 not applicable.
 
 Status: **ported** works and has its proof; **native** is what Rustycord already does without a plugin;
 **planned** is not built yet (an import keeps its settings for when it is); **not applicable** has nothing to
@@ -139,6 +139,7 @@ port in a native client, or was removed upstream.
 | ServerListIndicators | ported | plugins/serverListIndicators/index.tsx | rini, Panniku | Add online friend count or server count in the server list | plugin_hooks/server_list_indicators.rs: under the Home button an item with the friends online and/or the servers (mode), and the same as its tooltip. Pending join requests of servers not joined are not counted yet (the app keeps no UserGuildJoinRequestStore id list). | `the_item_says_what_its_mode_counts`; frame sli-on; plugins-off chat (rail) |
 | Settings | not applicable | plugins/_core/settings.tsx | V, Megumin | Adds Settings UI and debug info | its settings UI is the Rustycord settings group itself; `settingsLocation` not ported (the group sits before Developer). |  |
 | ShowConnections | ported | plugins/showConnections/index.tsx | TheKodeToad | Show connected accounts in user popouts and the DM sidebar | plugin_hooks/show_connections.rs: the connected accounts as platform icons (size, spacing) with their names as tooltips in the profile popout and the DM sidebar, and with showOnModal in place of the full profile's connection cards; a click opens the page or copies the name. | `spacing_and_settings_read_as_the_original`; frame sc-on; plugins-off profile-popout, voice-profile |
+| ShowHiddenChannels | ported | plugins/showHiddenChannels/index.tsx | BigDuck, AverageReactEnjoyer, D3SOX, Ven, Nuckyz, Nickyux, Rini | Shows hidden channels. Discord heavily limited this functionality. More info in the plugin settings. | plugin_hooks/show_hidden_channels.rs + ui.rs: lists the guild channels the account cannot view, obfuscated ones included, with a padlock or the muted style (`showMode`), filtered by `channelFilter`; such a row neither opens, joins nor preloads anything. | `plugin_hooks::show_hidden_channels::tests` (1) |
 | ShowHiddenThings | ported | plugins/showHiddenThings/index.ts | Dolfies | Displays various hidden & moderator-only things regardless of permissions. | plugin_hooks/show_hidden_things.rs: showTimeouts drops the moderator test of the chat timeout clock (showCommunicationDisabledStyles, 549587), showInvitesPaused the Manage Server test of the rail tooltip's Invites paused line (347951 `Fi`, read only while paused), showModView makes the Mod View gate (985925) answer yes in every server, so the user menu offers Open in Mod View everywhere. The pinned pieces were ported in 1ee62c8d. GAP: the user popout's Mod View button (348434, `PRESS_MOD_VIEW`, which the original also shows on yourself) is not ported, so that part has nothing to act on; the highest-role fix is not needed here (Mod View reads the member's roles itself). | `every_switch_is_on_by_default_and_off_with_the_plugin`; replay by use with the account made a non-moderator by GUILD_UPDATE: the timeout clock, the rail's Invites paused line and the user menu's Open in Mod View, each off and on; showModView and showInvitesPaused stored false and kept after a restart |
 | SilentMessageToggle | ported | plugins/silentMessageToggle/index.tsx | Nuckyz, CatNoir, Z1xus | Adds a button to the chat bar to toggle sending a silent message. | plugin_hooks/silent_message_toggle.rs: the chat bar's bell after PreviewMessage's eye (1.2 times larger, crossed out in the danger colour while off, Enable/Disable Silent Message); while on, a message that goes out gets the @silent prefix (the base's silentPrefix send turns it into SUPPRESS_NOTIFICATIONS) and a voice message the flag itself; autoDisable turns it off after one; persistState none resets it on a channel change, restarts keeps it in storage plugin-silent-message-toggle. | `the_prefix_and_settings_follow_the_original`, `auto_disable_takes_the_toggle_once` |
 | SpotifyCrack | ported | plugins/spotifyCrack/index.ts | Cynosphere, Nuckyz | Free listen along, no auto-pausing in voice chat, and allows activity to continue playing when idling | plugin_hooks/spotify_crack.rs: every Spotify account reads as Premium in SPOTIFY_PROFILE_UPDATE (listen along without Premium); noSpotifyAutoPause keeps speaking in voice from pausing Spotify after 30 seconds. keepSpotifyActivityOnIdle is idle: this client does not send your Spotify activity yet. | `the_defaults_follow_the_original` |
@@ -709,6 +710,8 @@ Every setting of each original (`definePluginSettings`), its type and default th
 | ShowConnections | `iconSpacing` | SELECT | `Spacing.COZY` | ported |
 | ShowConnections | `showGithubOrgs` | BOOLEAN | `true` | nothing to act on yet: the original asks api.github.com for the organisations of a GitHub account; plugin code sends nothing, so only the accounts Discord lists show |
 | ShowConnections | `showOnModal` | BOOLEAN | `true` | ported |
+| ShowHiddenChannels | `channelFilter` | SELECT | `ChannelFilter.All` | ported |
+| ShowHiddenChannels | `showMode` | SELECT | `ShowMode.LockIcon` | ported: the second choice is the muted style without the eye icon |
 | ShowHiddenThings | `showTimeouts` | BOOLEAN | `true` | ported |
 | ShowHiddenThings | `showInvitesPaused` | BOOLEAN | `true` | ported |
 | ShowHiddenThings | `showModView` | BOOLEAN | `true` | ported |

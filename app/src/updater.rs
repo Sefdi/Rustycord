@@ -49,8 +49,7 @@ use tokio::sync::mpsc::UnboundedSender;
 #[cfg(test)]
 pub const DEFAULT_FEED: &str =
     "https://api.github.com/repos/Sefdi/Rustycord/releases/latest";
-/// The renderer checks again every hour on the stable channel (`HOUR` in module 578152).
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// Nightly builds publish more frequently, so check every 10 minutes while idle.
 pub const NIGHTLY_CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Once an update is already staged on disk, re-check every 3 minutes (ETag `If-None-Match` makes

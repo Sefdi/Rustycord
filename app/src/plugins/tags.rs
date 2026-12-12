@@ -331,6 +331,7 @@ pub(crate) fn tags_for(id: &str) -> &'static [PluginTag] {
         "ShowAllMessageButtons" => &[Chat, Utility],
         "ShowBadgesInChat" => &[Appearance, Chat],
         "ShowConnections" => &[Friends, Appearance],
+        "ShowHiddenChannels" => &[Servers, Utility],
         "ShowHiddenThings" => &[Servers, Utility],
         "ShowMeYourName" => &[Appearance, Customisation],
         "ShowMessageEmbeds" => &[Appearance, Chat],

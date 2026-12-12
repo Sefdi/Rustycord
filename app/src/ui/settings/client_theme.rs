@@ -1038,10 +1038,13 @@ impl Root {
         let Some(index) = SWATCHES.iter().position(|swatch| swatch.name == name) else {
             return;
         };
-        if self.premium() == dc_state::premium::PremiumType::None {
+        if self.premium() == dc_state::premium::PremiumType::None
+            && !crate::plugin_on!("FakeNitro")
+        {
             self.enter_theme_preview(index, cx);
             return;
         }
+        PREVIEW.store(false, Ordering::Relaxed);
         self.apply_client_theme(index, cx);
     }
 

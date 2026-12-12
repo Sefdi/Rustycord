@@ -11369,6 +11369,53 @@ pub(crate) const DEFS: &[Def] = &[
         ],
     },
     Def {
+        id: "ShowHiddenChannels",
+        name: "ShowHiddenChannels",
+        description: "Shows hidden channels in the channel list. Discord hides their names and contents, so only their presence and who is connected to private voice channels can be seen.",
+        origin: Origin::Vencord,
+        source: "src/plugins/showHiddenChannels/index.tsx",
+        authors: &[
+            "BigDuck",
+            "AverageReactEnjoyer",
+            "D3SOX",
+            "Ven",
+            "Nuckyz",
+            "Nickyux",
+            "Rini",
+        ],
+        default_on: false,
+        settings: &[
+            Setting {
+                key: "channelFilter",
+                label: "Channel Filter",
+                description: "Which hidden channels to show.",
+                kind: Kind::Select {
+                    options: &[
+                        ("All hidden channels", Lit::Int(0)),
+                        ("Only voice and stage channels", Lit::Int(1)),
+                        (
+                            "Only voice and stage channels with users connected",
+                            Lit::Int(2),
+                        ),
+                    ],
+                    default: 0,
+                },
+            },
+            Setting {
+                key: "showMode",
+                label: "Show Mode",
+                description: "The mode used to display hidden channels.",
+                kind: Kind::Select {
+                    options: &[
+                        ("Plain style with Lock Icon instead", Lit::Int(0)),
+                        ("Muted style", Lit::Int(1)),
+                    ],
+                    default: 0,
+                },
+            },
+        ],
+    },
+    Def {
         id: "ShowHiddenThings",
         name: "ShowHiddenThings",
         description: "Displays various hidden & moderator-only things regardless of permissions.",

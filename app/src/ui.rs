@@ -9936,7 +9936,14 @@ impl Root {
             .and_then(|guild| guild.rules_channel_id)
             == Some(channel.id);
         let facts = self.channel_icon_facts(channel, rules);
-        let name = channel_icon::name(&facts);
+        let hidden_style = self.hidden_channel_muted_style(channel);
+        let hidden = hidden_style.is_some();
+        let name = if hidden_style == Some(false) {
+            "channel_private_lock"
+        } else {
+            channel_icon::name(&facts)
+        };
+        let dim = dim || hidden_style == Some(true);
         let group = SharedString::from(format!("channel-{}", channel.id));
         let voice = channel.kind == ChannelKind::Voice;
         // The status line under the name (`linkBottom_TNyK-N`) makes the row 50 tall.
@@ -10087,12 +10094,21 @@ impl Root {
                 // pointer on it (`open_intent`).
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, _| this.press_channel(Some(target))),
+                    cx.listener(move |this, _, _, _| {
+                        if !hidden {
+                            this.press_channel(Some(target));
+                        }
+                    }),
                 )
                 .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
-                    this.hover_channel(Some(target), *inside, cx);
+                    if !hidden {
+                        this.hover_channel(Some(target), *inside, cx);
+                    }
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    if hidden {
+                        return;
+                    }
                     if voice {
                         // The clicked row keeps its action icons until a press lands elsewhere (`:focus-within`).
                         this.vv.row_focus = true;
@@ -10593,8 +10609,13 @@ impl Root {
                 let mut far_height = 0.;
                 for row in ordered
                     .into_iter()
-                    .filter(|row| self.sidebar_can_view(guild, row))
-                    .filter(|row| self.followed_sidebar_row(guild, row))
+                    .filter(|row| {
+                        self.sidebar_can_view(guild, row) || self.hidden_channel_listed(guild, row)
+                    })
+                    .filter(|row| {
+                        self.followed_sidebar_row(guild, row)
+                            || self.hidden_channel_listed(guild, row)
+                    })
                     .filter(|row| self.view_as_role_shows(guild, row))
                     // Selected channels, mentions and listed threads precede mute/collapse filtering (791513.eA);
                     // pinned channels are listed whatever their mute (`ef`).

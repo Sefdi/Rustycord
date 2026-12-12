@@ -8,7 +8,7 @@
 
 <a href="https://github.com/Sefdi/Rustycord/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-5865F2?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows"></a>
 
-![Version](https://img.shields.io/badge/version-0.6.0-2B2D31?style=for-the-badge&labelColor=5865F2)
+![Version](https://img.shields.io/badge/version-0.6.1-2B2D31?style=for-the-badge&labelColor=5865F2)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2B2D31?style=for-the-badge&labelColor=5865F2)
 ![Built with](https://img.shields.io/badge/Rust%20%2B%20GPUI-2B2D31?style=for-the-badge&logo=rust&logoColor=white)
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2B2D31?style=for-the-badge&labelColor=5865F2)
@@ -31,7 +31,7 @@ Rustycord это клиент Discord для Windows, который не явл
 
 - **Нативный.** Весь интерфейс это код на Rust, отрисованный на GPU. Веб-содержимое работает только там, где ему положено оставаться вебом
   (капча, Activities и встроенные видеоплееры), и запускается в отдельном хосте WebView2.
-- **Плагины встроены.** 327 плагинов из Vencord и Equicord поставляются вместе с клиентом, портированные на Rust. Они не
+- **Плагины встроены.** 329 плагинов из Vencord и Equicord поставляются вместе с клиентом, портированные на Rust. Они не
   внедряются и не патчат код Discord, поэтому обновление Discord не ломает их так, как ломает патчи клиентских модов.
   Они обновляются вместе с приложением.
 - **Усиленная защита.** Загрузки, выгрузки, настройки плагинов, локальный RPC, веб-вью и обновления были проверены и ужесточены.
