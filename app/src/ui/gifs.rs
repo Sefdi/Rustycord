@@ -54,6 +54,7 @@ pub(crate) struct Gifs {
     /// The last search whose answer arrived: its tiles stay while the next query is on its way
     /// (`GIF_PICKER_QUERY_SUCCESS` sets the items; `GIF_PICKER_QUERY` keeps them).
     pub shown_search: Option<String>,
+    external_previews: bool,
 }
 
 /// The filter of module 649529 for the Favorites view: the query lower-cased without `-`, `_` and spaces, found in
@@ -113,15 +114,26 @@ pub(crate) fn gifs_of(body: &Value) -> Vec<Gif> {
             Some(Gif {
                 id: entry["id"].as_str()?.to_owned(),
                 url: entry["url"].as_str()?.to_owned(),
-                picture: entry["gif_src"]
-                    .as_str()
-                    .or_else(|| entry["src"].as_str())?
-                    .to_owned(),
+                picture: preferred_gif_source(
+                    entry,
+                    entry["gif_src"]
+                        .as_str()
+                        .or_else(|| entry["src"].as_str())?,
+                )
+                .to_owned(),
                 width: entry["width"].as_f64().unwrap_or(1.) as f32,
                 height: entry["height"].as_f64().unwrap_or(1.) as f32,
             })
         })
         .collect()
+}
+
+fn preferred_gif_source<'a>(entry: &'a Value, original: &'a str) -> &'a str {
+    ["gif_proxy_url", "proxy_url", "gif_src", "src"]
+        .into_iter()
+        .filter_map(|key| entry[key].as_str())
+        .find(|url| super::embed::discord_media_url(url))
+        .unwrap_or(original)
 }
 
 /// A query string value, percent-encoded byte by byte outside the unreserved set.
@@ -144,39 +156,24 @@ pub(crate) fn preview_gif_url(src: &str) -> String {
         Some(index) => (&src[..index], &src[index..]),
         None => (src, ""),
     };
-    // A favourite saved from a chat GIFV names Discord's media proxy (`images-ext-N.discordapp.net/external/<sig>/
-    // https/media.tenor.com/...mp4`). The proxy's signature covers the address, so the preview is asked of the
-    // provider itself; the proxy's own query (its size) belongs to the proxy and is dropped.
-    if let Some((_, rest)) = base.split_once(".discordapp.net/external/")
-        && let Some((_, target)) = rest.split_once("/https/")
-        && (target.starts_with("media.tenor.com/")
-            || target.starts_with("c.tenor.com/")
-            || target.starts_with("media1.tenor.com/")
-            || target.contains(".giphy.com/media/"))
-    {
-        let direct = format!("https://{target}");
-        let preview = preview_gif_url(&direct);
-        if preview != direct {
-            return preview;
-        }
-    }
-    if (base.contains("//media.tenor.com/")
-        || base.contains("//c.tenor.com/")
-        || base.contains("//media1.tenor.com/"))
+    let Ok(parsed) = reqwest::Url::parse(src) else {
+        return src.to_owned();
+    };
+    let host = parsed.host_str().unwrap_or_default();
+    if matches!(host, "media.tenor.com" | "c.tenor.com" | "media1.tenor.com")
         && let Some((dir, file)) = base.rsplit_once('/')
         && let Some((prefix, id_seg)) = dir.rsplit_once('/')
-        && id_seg.len() > 5
-        && matches!(&id_seg[id_seg.len() - 5..], "AAAAC" | "AAAPo" | "AAAPs")
+        && let Some(id) = ["AAAAC", "AAAPo", "AAAPs"]
+            .into_iter()
+            .find_map(|ending| id_seg.strip_suffix(ending))
+            .filter(|id| !id.is_empty())
     {
         let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
         if !stem.is_empty() {
-            return format!(
-                "{prefix}/{}AAAAM/{stem}.gif{suffix}",
-                &id_seg[..id_seg.len() - 5]
-            );
+            return format!("{prefix}/{id}AAAAM/{stem}.gif{suffix}");
         }
     }
-    if base.contains(".giphy.com/media/") {
+    if host.ends_with(".giphy.com") && parsed.path().starts_with("/media/") {
         for tail in ["/giphy.gif", "/giphy.mp4", "/giphy.webp"] {
             if let Some(prefix) = base.strip_suffix(tail) {
                 return format!("{prefix}/200w.gif{suffix}");
@@ -194,12 +191,23 @@ pub(crate) fn is_mp4_picture(url: &str) -> bool {
         .is_some_and(|path| path.to_ascii_lowercase().ends_with(".mp4"))
 }
 
-fn runtime_gif_url(src: &str) -> String {
-    if super::start_cache::enabled() {
+fn runtime_gif_url(src: &str, allow_external: bool) -> Option<String> {
+    if super::embed::discord_media_url(src) {
+        return Some(src.to_owned());
+    }
+    let url = reqwest::Url::parse(src).ok()?;
+    if !allow_external
+        || url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    Some(if super::start_cache::enabled() {
         preview_gif_url(src)
     } else {
         src.to_owned()
-    }
+    })
 }
 
 /// Two 230px columns: each GIF goes under the shorter one, scaled to the column width, 12px apart.
@@ -302,6 +310,7 @@ impl Root {
                 results_scroll: gpui::ScrollHandle::new(),
                 search_edits: 0,
                 shown_search: None,
+                external_previews: false,
             });
         }
         if !self.fetched.contains_key(TRENDING_KEY) {
@@ -311,16 +320,7 @@ impl Root {
                 crate::plugins::gif_provider::Ask::Categories,
             );
         }
-        self.request_image(
-            "gif:favorites".to_owned(),
-            runtime_gif_url(FAVORITES_PICTURE),
-        );
-        if let Some(favorite) = self.favorite_gif_list().last() {
-            self.request_image(
-                format!("gif:{}", favorite.url),
-                runtime_gif_url(&favorite.src),
-            );
-        }
+        self.request_gif_favorite_cover();
         // Not in the pinned client: BetterGifPicker (Vencord `src/plugins/betterGifPicker`) opens the picker on
         // Favorites (`state={resultType:"Favorites"}`) instead of the front page.
         if crate::plugin_on!("BetterGifPicker")
@@ -333,6 +333,32 @@ impl Root {
         }
         if let Some(gifs) = self.gifs.as_ref() {
             window.focus(&gpui::Focusable::focus_handle(gifs.search.read(cx), cx), cx);
+        }
+    }
+
+    fn gif_picker_visible(&self) -> bool {
+        self.picker
+            .as_ref()
+            .is_some_and(|picker| picker.tab == super::picker::Tab::Gifs)
+    }
+
+    fn external_gif_previews(&self) -> bool {
+        self.gif_picker_visible()
+            && self
+                .gifs
+                .as_ref()
+                .is_some_and(|gifs| gifs.external_previews)
+    }
+
+    fn request_gif_favorite_cover(&mut self) {
+        let allow = self.external_gif_previews();
+        if let Some(src) = runtime_gif_url(FAVORITES_PICTURE, allow) {
+            self.request_image("gif:favorites".to_owned(), src);
+        }
+        if let Some(favorite) = self.favorite_gif_list().last()
+            && let Some(src) = runtime_gif_url(&favorite.src, allow)
+        {
+            self.request_image(format!("gif:{}", favorite.url), src);
         }
     }
 
@@ -381,8 +407,8 @@ impl Root {
             order: list.len() as u32,
         });
         // `request` false: the list changed the way the account's settings arriving would, with nothing asked.
-        if request {
-            self.request_image(format!("gif:{url}"), runtime_gif_url(src));
+        if request && let Some(src) = runtime_gif_url(src, true) {
+            self.request_image(format!("gif:{url}"), src);
         }
         cx.notify();
     }
@@ -392,9 +418,10 @@ impl Root {
     /// asked for. Before, they were asked only when the Favorites view opened, so a list that arrived later stayed
     /// blank until something else requested them.
     pub(super) fn prepare_gif_favorites(&mut self) {
-        if self.gifs.is_none() {
+        if !self.gif_picker_visible() {
             return;
         }
+        let allow = self.external_gif_previews();
         let list = self.favorite_gif_list();
         let stamp: Vec<(String, String)> = list
             .iter()
@@ -404,10 +431,9 @@ impl Root {
             return;
         }
         for favorite in &list {
-            self.request_image(
-                format!("gif:{}", favorite.url),
-                runtime_gif_url(&favorite.src),
-            );
+            if let Some(src) = runtime_gif_url(&favorite.src, allow) {
+                self.request_image(format!("gif:{}", favorite.url), src);
+            }
         }
     }
 
@@ -579,15 +605,20 @@ impl Root {
         let Some(body) = self.fetched.get(key).cloned() else {
             return;
         };
+        let allow = self.external_gif_previews();
         let mut wanted: Vec<(String, String)> = Vec::new();
         if key == TRENDING_KEY {
             for entry in body["categories"].as_array().into_iter().flatten() {
-                if let (Some(name), Some(src)) = (entry["name"].as_str(), entry["src"].as_str()) {
-                    wanted.push((format!("gif-category:{name}"), runtime_gif_url(src)));
+                if let (Some(name), Some(src)) = (entry["name"].as_str(), entry["src"].as_str())
+                    && let Some(src) = runtime_gif_url(preferred_gif_source(entry, src), allow)
+                {
+                    wanted.push((format!("gif-category:{name}"), src));
                 }
             }
             for gif in gifs_of(&json!([body["gifs"][0].clone()])) {
-                wanted.push((format!("gif:{}", gif.id), runtime_gif_url(&gif.picture)));
+                if let Some(src) = runtime_gif_url(&gif.picture, allow) {
+                    wanted.push((format!("gif:{}", gif.id), src));
+                }
             }
         } else if let Some(query) = key.strip_prefix(SEARCH_PREFIX)
             && let Some(gifs) = self.gifs.as_mut()
@@ -1009,24 +1040,28 @@ impl Root {
             .filter_map(|entry| {
                 Some((
                     entry["name"].as_str()?.to_owned(),
-                    entry["src"].as_str()?.to_owned(),
+                    preferred_gif_source(entry, entry["src"].as_str()?).to_owned(),
                 ))
             })
             .collect();
         let preview = gifs_of(&json!([body["gifs"][0].clone()]))
             .into_iter()
             .next();
+        let allow = self.external_gif_previews();
         let mut tiles: Vec<AnyElement> = Vec::new();
         for (idx, (col_name, display_name, cover_url)) in
             self.gif_collections_tiles().into_iter().enumerate()
         {
             let cache_key = format!("gif-col:{col_name}");
-            let picture = self
-                .images
-                .get(&cache_key)
+            let src = runtime_gif_url(&cover_url, allow);
+            let picture = src
+                .as_ref()
+                .and_then(|_| self.images.get(&cache_key))
                 .map(|image| (cache_key.clone(), image.clone()));
-            if picture.is_none() && !cover_url.is_empty() {
-                self.want_image(cache_key, runtime_gif_url(&cover_url), cx);
+            if picture.is_none()
+                && let Some(src) = src
+            {
+                self.want_image(cache_key, src, cx);
             }
             let open_name = col_name.clone();
             let menu_name = col_name;
@@ -1071,10 +1106,14 @@ impl Root {
                     self.favorite_gif_list()
                         .last()
                         .and_then(|favorite| {
+                            runtime_gif_url(&favorite.src, allow)?;
                             let key = format!("gif:{}", favorite.url);
                             Some((key.clone(), self.images.get(&key)?.clone()))
                         })
                         .or_else(|| {
+                            if !allow {
+                                return None;
+                            }
                             Some((
                                 "gif:favorites".to_owned(),
                                 self.images.get("gif:favorites")?.clone(),
@@ -1100,6 +1139,7 @@ impl Root {
                     "gif-trending".to_owned(),
                     "Trending GIFs".to_owned(),
                     preview.as_ref().and_then(|gif| {
+                        runtime_gif_url(&gif.picture, allow)?;
                         let key = format!("gif:{}", gif.id);
                         Some((key.clone(), self.images.get(&key)?.clone()))
                     }),
@@ -1110,15 +1150,17 @@ impl Root {
                 .on_click(cx.listener(|this, _, _, cx| this.show_gif_view(GifView::Trending, cx)))
                 .into_any_element(),
             );
-            for (name, _) in categories {
+            for (name, src) in categories {
                 let query = name.clone();
+                let cache_key = format!("gif-category:{name}");
+                let picture = runtime_gif_url(&src, allow)
+                    .and_then(|_| self.images.get(&cache_key))
+                    .map(|image| (cache_key, image.clone()));
                 tiles.push(
                     self.gif_tile(
                         format!("gif-category-{name}"),
                         name.clone(),
-                        self.images
-                            .get(&format!("gif-category:{name}"))
-                            .map(|image| (format!("gif-category:{name}"), image.clone())),
+                        picture,
                         (false, false),
                         window,
                         cx,
@@ -1256,13 +1298,21 @@ impl Root {
             )
         });
 
+        let allow = self.external_gif_previews();
         let tiles: Vec<AnyElement> = list
             .iter()
             .zip(placed)
             .map(|(gif, (column, top, height))| {
-                let picture = self.images.get(&format!("gif:{}", gif.id)).cloned();
-                if picture.is_none() && tile_near_view(top, height, scroll_top, view_height) {
-                    self.want_image(format!("gif:{}", gif.id), runtime_gif_url(&gif.picture), cx);
+                let shown = runtime_gif_url(&gif.picture, allow);
+                let picture = shown
+                    .as_ref()
+                    .and_then(|_| self.images.get(&format!("gif:{}", gif.id)))
+                    .cloned();
+                if picture.is_none()
+                    && tile_near_view(top, height, scroll_top, view_height)
+                    && let Some(src) = &shown
+                {
+                    self.want_image(format!("gif:{}", gif.id), src.clone(), cx);
                 }
                 let art = picture.map(|image| {
                     self.gif_art(
@@ -1273,15 +1323,17 @@ impl Root {
                         cx,
                     )
                 });
-                let shown = runtime_gif_url(&gif.picture);
-                let video = is_mp4_picture(&shown).then(|| {
-                    self.picker_inline_video(
-                        &gif.id,
-                        &shown,
-                        (tile_width.round() as u32, height.round() as u32),
-                        cx,
-                    )
-                });
+                let video = shown
+                    .as_deref()
+                    .filter(|src| is_mp4_picture(src))
+                    .map(|src| {
+                        self.picker_inline_video(
+                            &gif.id,
+                            src,
+                            (tile_width.round() as u32, height.round() as u32),
+                            cx,
+                        )
+                    });
                 let chosen = gif.clone();
                 let chosen_id = gif.id.clone();
                 let starred = gif.clone();
@@ -1573,6 +1625,29 @@ impl Root {
             .child(header)
             .child(
                 div()
+                    .id("gif-external-previews")
+                    .cursor_pointer()
+                    .px(px(16.))
+                    .pb(px(8.))
+                    .text_size(px(12.))
+                    .text_color(color("--text-link"))
+                    .child(if gifs.external_previews {
+                        "Hide external GIF previews"
+                    } else {
+                        "Allow external GIF previews"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(gifs) = this.gifs.as_mut() {
+                            gifs.external_previews = !gifs.external_previews;
+                        }
+                        this.prepared.gif_favorites = None;
+                        this.request_gif_favorite_cover();
+                        this.request_gif_images(TRENDING_KEY);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
                     .flex_1()
                     .min_h(px(0.))
                     .bg(color("--background-base-lower"))
@@ -1693,21 +1768,34 @@ mod tests {
     }
 
     #[test]
-    fn preview_gif_url_unwraps_discord_proxied_tenor_and_giphy_clips() {
+    fn preview_gif_url_preserves_discord_proxied_tenor_and_giphy_clips() {
         assert_eq!(
             preview_gif_url(
                 "https://images-ext-1.discordapp.net/external/NIrgXb6D/https/media.tenor.com/-Qe8uSRn7lUAAAPo/dance.mp4?width=400&height=300"
             ),
-            "https://media.tenor.com/-Qe8uSRn7lUAAAAM/dance.gif"
+            "https://images-ext-1.discordapp.net/external/NIrgXb6D/https/media.tenor.com/-Qe8uSRn7lUAAAPo/dance.mp4?width=400&height=300"
         );
         assert_eq!(
             preview_gif_url(
                 "https://images-ext-2.discordapp.net/external/abc/https/media1.giphy.com/media/v1.x/XYZ/giphy.mp4"
             ),
-            "https://media1.giphy.com/media/v1.x/XYZ/200w.gif"
+            "https://images-ext-2.discordapp.net/external/abc/https/media1.giphy.com/media/v1.x/XYZ/giphy.mp4"
         );
         let other = "https://images-ext-1.discordapp.net/external/abc/https/example.com/clip.mp4";
         assert_eq!(preview_gif_url(other), other);
+    }
+
+    #[test]
+    fn direct_gif_previews_require_an_opt_in() {
+        let external = "https://static.klipy.com/gifs/life-saturday.webp";
+        let proxy = "https://images-ext-1.discordapp.net/preview.webp";
+        assert_eq!(runtime_gif_url(external, false), None);
+        assert_eq!(runtime_gif_url(external, true).as_deref(), Some(external));
+        assert_eq!(runtime_gif_url(proxy, false).as_deref(), Some(proxy));
+        assert_eq!(
+            preferred_gif_source(&json!({"proxy_url": proxy}), external),
+            proxy
+        );
     }
 
     #[test]

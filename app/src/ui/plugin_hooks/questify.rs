@@ -6,9 +6,9 @@ use super::super::{Root, color, icon};
 use super::plugin_notifications::{Action, Notification};
 use crate::plugins::State;
 use crate::plugins::questify::{
-    AutoCompleteKind, AutoCompleteSettings, AutoCompleteTypes, HideSettings, ID, IncludedTypes,
-    QuestButtonAction, QuestButtonDisplay, QuestButtonIndicator, QuestCompletionState, QuestStatus,
-    QuestSubsort, QuestTileGradient, ResolvedAutoCompleteTask, Rgb, TileTheme, UiSettings,
+    AutoCompleteKind, AutoCompleteSettings, HideSettings, ID, IncludedTypes, QuestButtonAction,
+    QuestButtonDisplay, QuestButtonIndicator, QuestCompletionState, QuestStatus, QuestSubsort,
+    QuestTileGradient, ResolvedAutoCompleteTask, Rgb, TileTheme, UiSettings,
     auto_complete_button_label, completed_quest_notification_text, count_included_unclaimed_quests,
     find_new_excluded_ids, find_new_included_quests, format_claim_deadline, format_hidden_statuses,
     format_orbs_balance, format_quest_order, format_quest_time, get_quest_status,
@@ -32,7 +32,6 @@ const STORAGE_IGNORED_KEY: &str = "plugin-questify-ignored-ids";
 const STORAGE_LAST_SORT_KEY: &str = "plugin-questify-last-sort";
 const STORAGE_LAST_FILTERS_KEY: &str = "plugin-questify-last-filters";
 const STORAGE_RESUME_KEY: &str = "plugin-questify-resume-ids";
-pub(in crate::ui) const ACTIVITY_RESULT_PREFIX: &str = "questify:activity:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EntryStatus {
@@ -43,7 +42,6 @@ enum EntryStatus {
 #[derive(Clone, Debug)]
 struct AutoCompleteEntry {
     quest_id: String,
-    quest_name: String,
     task: ResolvedAutoCompleteTask,
     status: EntryStatus,
     progress: f64,
@@ -66,7 +64,6 @@ struct Runtime {
     auto_complete_paused: bool,
     manually_stopped: HashSet<String>,
     resumed_once: bool,
-    activity_in_flight: HashSet<String>,
 }
 
 thread_local! {
@@ -369,25 +366,7 @@ fn current_ui() -> Option<UiSettings> {
 }
 
 pub(in crate::ui) fn read_auto_in(state: &State) -> Option<AutoCompleteSettings> {
-    let hide = read_hide_in(state)?;
-    if hide.disable_quests_everything {
-        return Some(AutoCompleteSettings::default());
-    }
-    Some(AutoCompleteSettings {
-        allow_changing_dangerous_settings: state.value(ID, "allowChangingDangerousSettings")
-            == Value::Bool(true),
-        types: AutoCompleteTypes::from_value(&state.value(ID, "autoCompleteQuestTypes")),
-        auto_enroll_quests: state.value(ID, "autoEnrollQuests") == Value::Bool(true),
-        auto_complete_quests: state.value(ID, "autoCompleteQuests") == Value::Bool(true),
-        simultaneously: state.value(ID, "autoCompleteQuestsSimultaneously") == Value::Bool(true),
-        resume_interrupted: state.value(ID, "resumeInterruptedQuests") == Value::Bool(true),
-        make_mobile_video_desktop_compatible: state
-            .value(ID, "makeMobileVideoQuestsDesktopCompatible")
-            == Value::Bool(true),
-        complete_video_quicker: state.value(ID, "completeVideoQuestsQuicker") == Value::Bool(true),
-        hide_non_auto_completable: state.value(ID, "hideNonAutoCompletableQuests")
-            == Value::Bool(true),
-    })
+    read_hide_in(state).map(|_| AutoCompleteSettings::default())
 }
 
 fn current_auto() -> AutoCompleteSettings {
@@ -395,7 +374,10 @@ fn current_auto() -> AutoCompleteSettings {
 }
 
 fn auto_complete_blocked_in_run() -> bool {
-    crate::inert::on() || crate::storage::is_capture_run() || dc_proto::replay::endpoint().is_some()
+    !current_auto().allow_changing_dangerous_settings
+        || crate::inert::on()
+        || crate::storage::is_capture_run()
+        || dc_proto::replay::endpoint().is_some()
 }
 
 fn persist_resume_queue(ids: &[String]) {
@@ -433,12 +415,6 @@ fn load_resume_ids(now_ms: i64) -> Vec<String> {
         })
         .unwrap_or_default();
     valid_resume_ids(ts, &ids, now_ms)
-}
-
-pub(in crate::ui) fn clear_saved_resume_queue() {
-    if !crate::storage::is_capture_run() {
-        crate::storage::set(STORAGE_RESUME_KEY, Value::Null);
-    }
 }
 
 pub(in crate::ui) fn mobile_video_desktop_compatible(quest: &Quest) -> bool {
@@ -1717,59 +1693,8 @@ impl Root {
                             .font_weight(FontWeight(600.))
                             .text_color(color("--control-secondary-text-default"))
                             .child("Reset Ignored List"),
-                    )
-                    .child(
-                        div()
-                            .id("questify-settings-clear-resume")
-                            .h(px(32.))
-                            .px(px(12.))
-                            .rounded(px(6.))
-                            .bg(color("--control-secondary-background-default"))
-                            .hover(|s| s.bg(color("--control-secondary-background-hover")))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(color("--control-secondary-text-default"))
-                            .child("Clear Saved Resume Queue")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                clear_saved_resume_queue();
-                                this.questify_clear_queue(cx);
-                            })),
                     ),
             )
-            // Dangerous settings notice when unlocked
-            .when(current_auto().allow_changing_dangerous_settings, |box_el| {
-                let queued = RUNTIME.with(|cell| cell.borrow().queue.len());
-                box_el.child(
-                    div()
-                        .w_full()
-                        .p(px(10.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(color("--status-warning"))
-                        .bg(color("--background-base-lower"))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight(600.))
-                                .text_color(color("--text-strong"))
-                                .child(format!(
-                                    "Auto-Complete Enabled (Active / Queued: {queued})"
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(color("--text-muted"))
-                                .child("Auto-complete sends quest enrollment, video-progress, heartbeat, and (for Activity achievement quests) temporary OAuth2 + discordsays.com progress requests. All automation switches are off by default."),
-                        ),
-                )
-            })
             .into_any_element()
     }
 
@@ -1853,7 +1778,6 @@ impl Root {
             let token = rt.next_token;
             let entry = AutoCompleteEntry {
                 quest_id: quest.id.clone(),
-                quest_name: normalize_quest_name(&quest.config.quest_name),
                 task,
                 status: EntryStatus::Queued,
                 progress: initial_progress,
@@ -1885,11 +1809,6 @@ impl Root {
             }
             let pos = rt.queue.iter().position(|e| e.quest_id == quest_id);
             let entry = pos.map(|idx| rt.queue.remove(idx));
-            if let Some(ref e) = entry
-                && let Some(ref app_id) = e.task.app_id
-            {
-                rt.activity_in_flight.remove(app_id);
-            }
             let ids: Vec<String> = rt.queue.iter().map(|e| e.quest_id.clone()).collect();
             persist_resume_queue(&ids);
             entry
@@ -2007,7 +1926,7 @@ impl Root {
                 AutoCompleteKind::Play | AutoCompleteKind::Stream => {
                     self.questify_spawn_heartbeat_runner(entry, cx)
                 }
-                AutoCompleteKind::Achievement => self.questify_run_activity_complete(entry, cx),
+                AutoCompleteKind::Achievement => {}
             }
         }
     }
@@ -2195,78 +2114,6 @@ impl Root {
             }
         })
         .detach();
-    }
-
-    fn questify_run_activity_complete(&mut self, entry: AutoCompleteEntry, cx: &mut Context<Self>) {
-        if auto_complete_blocked_in_run() {
-            return;
-        }
-        let Some(app_id) = entry.task.app_id.clone() else {
-            self.questify_stop_auto_complete(&entry.quest_id, false, cx);
-            return;
-        };
-        let busy =
-            RUNTIME.with(|cell| !cell.borrow_mut().activity_in_flight.insert(app_id.clone()));
-        if busy {
-            // Re-queue behind the in-flight request for the same application ID.
-            RUNTIME.with(|cell| {
-                if let Some(e) = cell
-                    .borrow_mut()
-                    .queue
-                    .iter_mut()
-                    .find(|e| e.quest_id == entry.quest_id && e.token == entry.token)
-                {
-                    e.status = EntryStatus::Queued;
-                }
-            });
-            return;
-        }
-        let target = entry.task.target_adjusted.ceil().max(1.0) as u64;
-        let _ = self
-            .requests
-            .send(crate::net::Request::QuestActivityComplete {
-                key: format!("{ACTIVITY_RESULT_PREFIX}{}:{}", entry.quest_id, entry.token),
-                quest_id: entry.quest_id,
-                app_id,
-                target,
-            });
-    }
-
-    /// Handles the `Update::Fetched` answer for `Request::QuestActivityComplete`.
-    pub(in crate::ui) fn questify_on_activity_result(
-        &mut self,
-        key: &str,
-        body: &Value,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(rest) = key.strip_prefix(ACTIVITY_RESULT_PREFIX) else {
-            return;
-        };
-        let quest_id = rest.split(':').next().unwrap_or_default().to_owned();
-        let ok = body["ok"].as_bool().unwrap_or(false);
-        let removed = RUNTIME.with(|cell| {
-            let mut rt = cell.borrow_mut();
-            let pos = rt.queue.iter().position(|e| e.quest_id == quest_id);
-            let entry = pos.map(|idx| rt.queue.remove(idx));
-            if let Some(ref e) = entry
-                && let Some(ref app_id) = e.task.app_id
-            {
-                rt.activity_in_flight.remove(app_id);
-            }
-            let ids: Vec<String> = rt.queue.iter().map(|e| e.quest_id.clone()).collect();
-            persist_resume_queue(&ids);
-            entry
-        });
-        if !ok && !body["refused"].as_bool().unwrap_or(false) {
-            let name = removed.as_ref().map_or("Quest", |e| e.quest_name.as_str());
-            self.put_app_toast(
-                format!("Activity auto-complete failed for {name}."),
-                false,
-                cx,
-            );
-        }
-        self.questify_drain_queue(cx);
-        cx.notify();
     }
 
     fn questify_maybe_resume_and_auto_process(
@@ -2516,26 +2363,22 @@ mod tests {
     }
 
     #[test]
-    fn auto_complete_settings_default_all_off_and_import_keyed_map() {
-        let mut st = State::default();
-        st.set_enabled(ID, true);
-        let auto = read_auto_in(&st).expect("enabled");
-        assert_eq!(auto, AutoCompleteSettings::default());
-        assert!(!auto.allow_changing_dangerous_settings);
-        assert!(!auto.auto_enroll_quests);
-        assert!(!auto.auto_complete_quests);
-        assert!(auto.types.tasks.values().all(|enabled| !enabled));
-
-        st.set_value(ID, "allowChangingDangerousSettings", &Value::Bool(true));
-        st.set_value(
-            ID,
-            "autoCompleteQuestTypes",
-            &json!({ "WATCH_VIDEO": true, "ACHIEVEMENT_IN_ACTIVITY": true }),
-        );
-        let updated = read_auto_in(&st).expect("enabled");
-        assert!(updated.allow_changing_dangerous_settings);
-        assert!(updated.types.is_enabled("WATCH_VIDEO"));
-        assert!(updated.types.is_enabled("ACHIEVEMENT_IN_ACTIVITY"));
-        assert!(!updated.types.is_enabled("PLAY_ON_DESKTOP"));
+    fn automation_stays_off_for_legacy_settings() {
+        let state = State::from_value(&json!({
+            "plugins": {
+                "Questify": {
+                    "enabled": true,
+                    "settings": {
+                        "allowChangingDangerousSettings": true,
+                        "autoEnrollQuests": true,
+                        "autoCompleteQuests": true,
+                        "resumeInterruptedQuests": true,
+                        "makeMobileVideoQuestsDesktopCompatible": true
+                    }
+                }
+            }
+        }));
+        assert_eq!(read_auto_in(&state), Some(AutoCompleteSettings::default()));
+        assert!(read_ui_in(&state).is_some());
     }
 }

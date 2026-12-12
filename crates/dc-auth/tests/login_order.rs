@@ -11,9 +11,9 @@ use dc_auth::remote::{self, RemoteEvent};
 use dc_proto::identity::Identity;
 use futures_util::{SinkExt, StreamExt};
 use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
-use rsa::{Oaep, RsaPublicKey};
+use rsa::sha2::{Digest, Sha256};
+use rsa::{Oaep, PublicKey as RsaPublicKey};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -169,7 +169,7 @@ async fn start_rest(
 
 fn encrypt_to(public: &RsaPublicKey, plain: &[u8]) -> String {
     let cipher = public
-        .encrypt(&mut rsa::rand_core::OsRng, Oaep::new::<Sha256>(), plain)
+        .encrypt(&mut getrandom::SysRng, Oaep::<Sha256>::new(), plain)
         .unwrap();
     STANDARD.encode(cipher)
 }

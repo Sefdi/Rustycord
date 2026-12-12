@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{Instant, timeout_at};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use url::Url;
 
@@ -91,7 +92,7 @@ async fn accept_loop(
     let mut conns = JoinSet::new();
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            accepted = listener.accept(), if conns.len() < shared.config.max_connections => {
                 let Ok((stream, _)) = accepted else {
                     break;
                 };
@@ -101,6 +102,7 @@ async fn accept_loop(
                     handle_connection(stream, shared, stop).await;
                 });
             }
+            _ = conns.join_next(), if !conns.is_empty() => {}
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
                     break;
@@ -174,12 +176,15 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     }
 }
 
-async fn read_http_head(mut stream: TcpStream, timeout: Duration) -> io::Result<(HttpHead, TcpStream)> {
+async fn read_http_head(mut stream: TcpStream, deadline: Instant) -> io::Result<(HttpHead, TcpStream)> {
     let mut raw = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
-    let header_end = tokio::time::timeout(timeout, async {
+    let header_end = timeout_at(deadline, async {
         loop {
             if let Some(end) = find_header_end(&raw) {
+                if end > MAX_HTTP_HEAD {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "http head too large"));
+                }
                 return Ok(end);
             }
             if raw.len() >= MAX_HTTP_HEAD {
@@ -265,7 +270,8 @@ async fn write_http(
 }
 
 async fn handle_connection(stream: TcpStream, shared: Arc<Shared>, stop: watch::Receiver<bool>) {
-    let Ok((head, mut stream)) = read_http_head(stream, shared.config.handshake_timeout).await else {
+    let deadline = Instant::now() + shared.config.handshake_timeout;
+    let Ok((head, mut stream)) = read_http_head(stream, deadline).await else {
         return;
     };
     let origin = head.headers.get("origin").map(String::as_str).unwrap_or("");
@@ -298,7 +304,8 @@ async fn handle_connection(stream: TcpStream, shared: Arc<Shared>, stop: watch::
             Scope::PrivateWeb
         } else {
             // Valid client_id requires an existing application in Directory; origin stays private only for Discord origins.
-            if shared.cache.application(shared.dir.as_ref(), client_id).await.is_none() {
+            let application = shared.cache.application(shared.dir.as_ref(), client_id);
+            if !matches!(timeout_at(deadline, application).await, Ok(Some(_))) {
                 write_http(&mut stream, "401 Unauthorized", None, None).await;
                 return;
             }
@@ -312,7 +319,7 @@ async fn handle_connection(stream: TcpStream, shared: Arc<Shared>, stop: watch::
             prefix: Cursor::new(head.raw),
             stream,
         };
-        serve_ws(prefixed, shared, scope, stop).await;
+        serve_ws(prefixed, shared, scope, stop, deadline).await;
         return;
     }
 
@@ -350,7 +357,7 @@ async fn handle_connection(stream: TcpStream, shared: Arc<Shared>, stop: watch::
     if body.len() < content_len {
         let old_len = body.len();
         body.resize(content_len, 0);
-        if stream.read_exact(&mut body[old_len..]).await.is_err() {
+        if !matches!(timeout_at(deadline, stream.read_exact(&mut body[old_len..])).await, Ok(Ok(_))) {
             write_http(&mut stream, "400 Bad Request", Some(origin), None).await;
             return;
         }
@@ -375,13 +382,14 @@ async fn serve_ws(
     shared: Arc<Shared>,
     scope: Scope,
     mut stop: watch::Receiver<bool>,
+    deadline: Instant,
 ) {
     let active = shared.active.fetch_add(1, Ordering::SeqCst) + 1;
     if active > shared.config.max_connections {
         shared.active.fetch_sub(1, Ordering::SeqCst);
         return;
     }
-    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+    let Ok(Ok(mut ws)) = timeout_at(deadline, tokio_tungstenite::accept_async(stream)).await else {
         shared.active.fetch_sub(1, Ordering::SeqCst);
         return;
     };

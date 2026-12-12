@@ -997,29 +997,6 @@ impl Default for AutoCompleteTypes {
 }
 
 impl AutoCompleteTypes {
-    pub(crate) fn from_value(value: &Value) -> Self {
-        let mut out = Self::default();
-        if let Some(arr) = value.as_array() {
-            for item in arr {
-                let Some(key) = item["type"].as_str() else {
-                    continue;
-                };
-                if out.tasks.contains_key(key) {
-                    out.tasks
-                        .insert(key.to_owned(), item["enabled"].as_bool().unwrap_or(false));
-                }
-            }
-        } else if let Some(map) = value.as_object() {
-            for (key, val) in map {
-                if out.tasks.contains_key(key.as_str()) {
-                    out.tasks
-                        .insert(key.clone(), val.as_bool().unwrap_or(false));
-                }
-            }
-        }
-        out
-    }
-
     pub(crate) fn is_enabled(&self, task_type: &str) -> bool {
         self.tasks.get(task_type).copied().unwrap_or(false)
     }

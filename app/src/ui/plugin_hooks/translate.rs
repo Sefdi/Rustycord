@@ -38,7 +38,7 @@ struct Cfg {
 #[derive(Default)]
 struct TransState {
     next_tx: u64,
-    pending_tx: HashMap<u64, String>,
+    pending_tx: HashMap<u64, (Id, String)>,
     shown_rx: HashMap<Id, (String, String)>,
     channel: Option<Id>,
     modal_open: bool,
@@ -174,11 +174,17 @@ impl Root {
         if !cfg.auto_translate || content.trim().is_empty() {
             return false;
         }
+        let Some(channel) = self
+            .channel
+            .filter(|id| self.stores.guild_of_channel(*id).is_some())
+        else {
+            return false;
+        };
         let seq = STATE.with(|c| {
             let mut st = c.borrow_mut();
             st.next_tx += 1;
             let seq = st.next_tx;
-            st.pending_tx.insert(seq, content.to_owned());
+            st.pending_tx.insert(seq, (channel, content.to_owned()));
             seq
         });
         let _ = self.requests.send(Request::PluginTranslateExt {
@@ -221,20 +227,34 @@ impl Root {
             return true;
         }
         if let Some(seq_str) = key.strip_prefix(TX_PREFIX) {
-            let seq = seq_str.parse::<u64>().unwrap_or(0);
-            let fallback = STATE.with(|c| c.borrow_mut().pending_tx.remove(&seq));
-            STATE.with(|c| c.borrow_mut().auto_notice = None);
-            let out = if body["ok"].as_bool() == Some(true) {
-                body["text"].as_str().map(str::to_owned).or(fallback)
-            } else {
-                if let Some(err) = body["error"].as_str() {
-                    self.put_app_toast(err.to_owned(), true, cx);
-                }
-                fallback
+            let Ok(seq) = seq_str.parse::<u64>() else {
+                return true;
             };
-            if let Some(text) = out {
-                self.send_bypass_warning(text);
+            let Some((channel, original)) = STATE.with(|c| {
+                let mut state = c.borrow_mut();
+                let pending = state.pending_tx.remove(&seq);
+                if state.pending_tx.is_empty() {
+                    state.auto_notice = None;
+                }
+                pending
+            }) else {
+                return true;
+            };
+            if self.channel != Some(channel) || self.stores.guild_of_channel(channel).is_none() {
+                self.put_app_toast(
+                    "Channel changed before translation finished. Message was not sent.".to_owned(),
+                    true,
+                    cx,
+                );
+                return true;
             }
+            let translated = (body["ok"].as_bool() == Some(true))
+                .then(|| body["text"].as_str())
+                .flatten();
+            if let Some(error) = body["error"].as_str() {
+                self.put_app_toast(error.to_owned(), true, cx);
+            }
+            self.send(translated.map(str::to_owned).unwrap_or(original));
             cx.notify();
             return true;
         }

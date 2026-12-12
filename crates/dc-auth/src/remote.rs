@@ -19,10 +19,11 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use dc_proto::secrets::Token;
 use futures_util::{SinkExt, StreamExt};
+use getrandom::SysRng;
 use rsa::pkcs8::EncodePublicKey;
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::sha2::{Digest, Sha256};
+use rsa::{Oaep, PrivateKey, PublicKey};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -52,19 +53,19 @@ pub enum RemoteError {
 
 /// One session's RSA-2048 key pair. Dropped with the session, and zeroed when dropped.
 pub struct KeyPair {
-    private: RsaPrivateKey,
+    private: PrivateKey,
     spki: Vec<u8>,
 }
 
 impl KeyPair {
     pub fn generate() -> Result<Self, RemoteError> {
         let private =
-            RsaPrivateKey::new(&mut rsa_rand::OsRng, 2048).map_err(|_| RemoteError::Key)?;
+            PrivateKey::new(&mut SysRng, 2048).map_err(|_| RemoteError::Key)?;
         Ok(Self::from_private(private))
     }
 
-    pub fn from_private(private: RsaPrivateKey) -> Self {
-        let spki = RsaPublicKey::from(&private)
+    pub fn from_private(private: PrivateKey) -> Self {
+        let spki = PublicKey::from(&private)
             .to_public_key_der()
             .map(|der| der.as_bytes().to_vec())
             .unwrap_or_default();
@@ -84,7 +85,7 @@ impl KeyPair {
     fn decrypt(&self, encoded: &str) -> Result<Vec<u8>, RemoteError> {
         let cipher = STANDARD.decode(encoded).map_err(|_| RemoteError::Base64)?;
         self.private
-            .decrypt(Oaep::new::<Sha256>(), &cipher)
+            .decrypt(Oaep::<Sha256>::new(), &cipher)
             .map_err(|_| RemoteError::Decrypt)
     }
 
@@ -572,9 +573,9 @@ mod tests {
     }
 
     fn encrypt(keys: &KeyPair, plain: &[u8]) -> String {
-        let public = RsaPublicKey::from(&keys.private);
+        let public = PublicKey::from(&keys.private);
         let cipher = public
-            .encrypt(&mut rsa_rand::OsRng, Oaep::new::<Sha256>(), plain)
+            .encrypt(&mut SysRng, Oaep::<Sha256>::new(), plain)
             .unwrap();
         STANDARD.encode(cipher)
     }

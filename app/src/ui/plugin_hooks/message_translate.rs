@@ -113,12 +113,9 @@ impl Root {
         if cfg.ignored_channels.contains(&msg.channel_id.to_string()) {
             return false;
         }
-        if let Some(guild) = self.guild
-            && cfg.ignored_guilds.contains(&guild.to_string())
-        {
-            return false;
-        }
-        true
+        self.stores
+            .guild_of_channel(msg.channel_id)
+            .is_some_and(|guild| !cfg.ignored_guilds.contains(&guild.id.to_string()))
     }
 
     pub(in crate::ui) fn message_translate_fetched(
@@ -271,7 +268,7 @@ mod tests {
         assert_eq!(cfg.target, "en");
         assert!(cfg.excluded.contains("en"));
         assert!((cfg.confidence - 0.8).abs() < 1e-6);
-        assert!(cfg.auto_translate);
+        assert!(!cfg.auto_translate);
         assert!(cfg.skip_own);
         assert!(!cfg.skip_bots);
         assert!(cfg.ignored_guilds.is_empty());

@@ -329,7 +329,9 @@ pub fn resolve_sharex_template(
 }
 
 pub fn is_configured(cfg: &FileUploadConfig) -> bool {
-    let service = ServiceType::from_str(&cfg.service_type).unwrap_or(ServiceType::Zipline);
+    let Some(service) = ServiceType::from_str(&cfg.service_type) else {
+        return false;
+    };
     match service {
         ServiceType::Zipline => {
             !cfg.service_url.trim().is_empty() && !cfg.secrets.get("ziplineToken").trim().is_empty()
@@ -367,6 +369,9 @@ pub fn parse_fallback_order(raw: &str) -> Vec<ServiceType> {
     let unique: HashSet<ServiceType> = services.iter().copied().collect();
     if services.len() == FALLBACK_SERVICE_ORDER.len()
         && unique.len() == FALLBACK_SERVICE_ORDER.len()
+        && services
+            .iter()
+            .all(|service| FALLBACK_SERVICE_ORDER.contains(service))
     {
         services
     } else {
@@ -383,23 +388,29 @@ pub fn can_service_handle_file(service: ServiceType, file_name: &str) -> bool {
         ))
 }
 
-pub fn build_upload_order(cfg: &FileUploadConfig, file_name: &str) -> Vec<ServiceType> {
-    let primary = ServiceType::from_str(&cfg.service_type).unwrap_or(ServiceType::Zipline);
-    let effective_primary = if can_service_handle_file(primary, file_name) {
-        primary
-    } else {
-        ServiceType::GoFile
-    };
-    let mut order = vec![effective_primary];
+pub fn build_upload_order(
+    cfg: &FileUploadConfig,
+    file_name: &str,
+) -> Result<Vec<ServiceType>, String> {
+    let primary = ServiceType::from_str(&cfg.service_type)
+        .ok_or_else(|| "Choose a valid upload service in FileUpload settings.".to_owned())?;
+    if !can_service_handle_file(primary, file_name) {
+        return Err(format!(
+            "{} does not support this file type. Choose another upload service in FileUpload settings.",
+            primary.label()
+        ));
+    }
+
+    let mut order = vec![primary];
     if cfg.disable_fallbacks {
-        return order;
+        return Ok(order);
     }
     for fb in parse_fallback_order(&cfg.fallback_order) {
-        if fb != effective_primary && can_service_handle_file(fb, file_name) {
+        if fb != primary && can_service_handle_file(fb, file_name) {
             order.push(fb);
         }
     }
-    order
+    Ok(order)
 }
 
 pub fn is_file_type_allowed(cfg: &FileUploadConfig, filename: &str) -> bool {
@@ -815,7 +826,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sharex_and_fallback_order_work() {
+    fn sharex_and_uploaded_url_work() {
         let raw = r#"{
             "Version": "15.0.0",
             "DestinationType": "ImageUploader, FileUploader",
@@ -830,22 +841,48 @@ mod tests {
             Some("https://cdn.example.com/a.png".to_owned())
         );
 
-        let mut cfg = FileUploadConfig {
-            service_type: "catbox".to_owned(),
+        let cfg = FileUploadConfig {
+            strip_query_params: true,
+            embed_proxy_enabled: true,
             ..FileUploadConfig::default()
         };
-        let order = build_upload_order(&cfg, "installer.exe");
-        assert_eq!(order[0], ServiceType::GoFile);
-        assert!(!order.contains(&ServiceType::Catbox));
-        assert!(!order.contains(&ServiceType::Litterbox));
-        assert!(!order.contains(&ServiceType::ZeroX0));
-
-        cfg.strip_query_params = true;
-        cfg.embed_proxy_enabled = true;
         assert_eq!(
             finalize_uploaded_url(&cfg, "https://host.example.com/clip.mp4?dl=1"),
             "https://discord.nfp.is/?v=https%3A%2F%2Fhost.example.com%2Fclip.mp4"
         );
+    }
+
+    #[test]
+    fn an_incompatible_primary_is_never_replaced_before_an_upload() {
+        for disable_fallbacks in [true, false] {
+            let cfg = FileUploadConfig {
+                service_type: "catbox".to_owned(),
+                disable_fallbacks,
+                ..FileUploadConfig::default()
+            };
+            let error = build_upload_order(&cfg, "program.exe").unwrap_err();
+            assert!(error.contains(ServiceType::Catbox.label()));
+        }
+    }
+
+    #[test]
+    fn a_compatible_primary_uses_only_explicitly_enabled_fallbacks() {
+        let mut cfg = FileUploadConfig {
+            service_type: "gofile".to_owned(),
+            disable_fallbacks: true,
+            ..FileUploadConfig::default()
+        };
+        assert_eq!(
+            build_upload_order(&cfg, "program.exe").unwrap(),
+            [ServiceType::GoFile]
+        );
+        cfg.disable_fallbacks = false;
+        let order = build_upload_order(&cfg, "program.exe").unwrap();
+        assert_eq!(order[0], ServiceType::GoFile);
+        assert_eq!(order[1], ServiceType::PixelDrain);
+        assert!(!order.contains(&ServiceType::Catbox));
+        assert!(!order.contains(&ServiceType::Litterbox));
+        assert!(!order.contains(&ServiceType::ZeroX0));
     }
 
     #[test]

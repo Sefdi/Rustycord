@@ -18,6 +18,8 @@ rand.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json = "1"
 sha2 = "0.10"
+tempfile = "3"
+zeroize.workspace = true
 # The portable zip (`zip.rs`).
 flate2 = "1"
 crc32fast = "1"
@@ -29,6 +31,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
 ] }

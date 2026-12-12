@@ -6,9 +6,11 @@ use dc_proto::secrets::Token;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 use thiserror::Error;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 pub mod chromium;
@@ -96,6 +98,7 @@ pub enum ConditionalGet {
 }
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 5;
+const MAX_INLINE_RATE_WAIT: Duration = Duration::from_secs(60);
 
 /// Every network test runs under this bound, so a mock server that stops answering fails the test instead of
 /// holding the test binary forever.
@@ -196,8 +199,6 @@ pub enum Error {
         status: StatusCode,
         body: Value,
     },
-    /// Every attempt was answered 429. `retry_after` is what the last answer asked to wait, in seconds as the body
-    /// carries it (`retry_after`), so a caller can hold off as the official client does.
     #[error("{} stayed rate limited", redact::url(route))]
     RateLimited {
         route: String,
@@ -205,6 +206,214 @@ pub enum Error {
     },
     #[error("invalid header value")]
     Header,
+    #[error("authenticated request refused an insecure endpoint")]
+    InsecureEndpoint,
+}
+
+struct RateRoute {
+    template: String,
+    major: String,
+}
+
+impl RateRoute {
+    fn new(method: &Method, route: &str) -> Self {
+        let path = route.split('?').next().unwrap_or(route);
+        let mut parts = path.trim_start_matches('/').split('/');
+        let resource = parts.next().unwrap_or_default();
+        let major = if matches!(resource, "channels" | "guilds" | "webhooks")
+            && let Some(id) = parts.clone().next()
+            && id.parse::<u64>().is_ok()
+        {
+            format!("{resource}/{id}")
+        } else {
+            String::new()
+        };
+        let mut template = format!("{method} /{resource}");
+        for (index, part) in parts.enumerate() {
+            template.push('/');
+            template.push_str(
+                if part.parse::<u64>().is_ok() || (resource == "webhooks" && index == 1) {
+                    ":id"
+                } else {
+                    part
+                },
+            );
+        }
+        Self { template, major }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RateWindow {
+    observed: Instant,
+    wait: Duration,
+}
+
+impl RateWindow {
+    fn remaining(self, now: Instant) -> Duration {
+        self.wait
+            .saturating_sub(now.saturating_duration_since(self.observed))
+    }
+
+    fn extend(slot: &mut Option<Self>, window: Self) {
+        if slot.is_none_or(|previous| previous.remaining(window.observed) < window.wait) {
+            *slot = Some(window);
+        }
+    }
+}
+
+#[derive(Default)]
+struct RateLimits {
+    global: Option<RateWindow>,
+    routes: HashMap<String, HashMap<String, RateWindow>>,
+    buckets_by_route: HashMap<String, String>,
+    buckets: HashMap<String, HashMap<String, RateWindow>>,
+}
+
+impl RateLimits {
+    fn remaining(&self, route: &RateRoute, now: Instant) -> Duration {
+        let own = self
+            .routes
+            .get(&route.template)
+            .and_then(|routes| routes.get(&route.major));
+        let bucket = self
+            .buckets_by_route
+            .get(&route.template)
+            .and_then(|bucket| self.buckets.get(bucket))
+            .and_then(|buckets| buckets.get(&route.major));
+        self.global
+            .into_iter()
+            .chain(own.copied())
+            .chain(bucket.copied())
+            .map(|window| window.remaining(now))
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn observe(
+        &mut self,
+        route: &RateRoute,
+        headers: &HeaderMap,
+        wait: Option<Duration>,
+        global: bool,
+    ) {
+        let bucket = header_text(headers, "x-ratelimit-bucket")
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if let Some(bucket) = &bucket {
+            self.buckets_by_route
+                .insert(route.template.clone(), bucket.clone());
+        }
+        let Some(wait) = wait.filter(|wait| !wait.is_zero()) else {
+            return;
+        };
+        let observed = Instant::now();
+        let window = RateWindow { observed, wait };
+        if global {
+            RateWindow::extend(&mut self.global, window);
+            return;
+        }
+        Self::prune_expired(&mut self.routes, observed);
+        Self::prune_expired(&mut self.buckets, observed);
+        let at = self
+            .routes
+            .entry(route.template.clone())
+            .or_default()
+            .entry(route.major.clone())
+            .or_insert(window);
+        if at.remaining(observed) < wait {
+            *at = window;
+        }
+        if let Some(bucket) = bucket.or_else(|| self.buckets_by_route.get(&route.template).cloned())
+        {
+            let at = self
+                .buckets
+                .entry(bucket)
+                .or_default()
+                .entry(route.major.clone())
+                .or_insert(window);
+            if at.remaining(observed) < wait {
+                *at = window;
+            }
+        }
+    }
+
+    fn prune_expired(windows: &mut HashMap<String, HashMap<String, RateWindow>>, now: Instant) {
+        windows.retain(|_, resource| {
+            resource.retain(|_, window| !window.remaining(now).is_zero());
+            !resource.is_empty()
+        });
+    }
+}
+
+struct RateLimitReply {
+    wait: Duration,
+    body: Value,
+}
+
+fn credential_endpoint(url: &reqwest::Url, trusted_host: bool) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    (trusted_host && url.scheme() == "https" && url.port_or_known_default() == Some(443))
+        || (matches!(url.scheme(), "http" | "https") && chromium::is_loopback_url(url))
+}
+
+fn replay_credential_url(url: &str) -> Result<std::borrow::Cow<'_, str>, Error> {
+    let target = dc_proto::replay::rewrite(url);
+    if target.as_ref() != url
+        && !reqwest::Url::parse(&target).is_ok_and(|target| credential_endpoint(&target, false))
+    {
+        return Err(Error::InsecureEndpoint);
+    }
+    Ok(target)
+}
+
+fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok().map(str::trim)
+}
+
+fn seconds_delay(seconds: f64) -> Option<Duration> {
+    (seconds.is_finite() && seconds >= 0.0)
+        .then(|| Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX))
+}
+
+fn response_time(headers: &HeaderMap) -> SystemTime {
+    header_text(headers, "date")
+        .and_then(|value| httpdate::parse_http_date(value).ok())
+        .unwrap_or_else(SystemTime::now)
+}
+
+fn reset_after(headers: &HeaderMap) -> Option<Duration> {
+    if let Some(wait) = header_text(headers, "x-ratelimit-reset-after")
+        .and_then(|raw| raw.parse().ok())
+        .and_then(seconds_delay)
+    {
+        return Some(wait);
+    }
+    let reset = seconds_delay(header_text(headers, "x-ratelimit-reset")?.parse().ok()?)?;
+    let now = response_time(headers)
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?;
+    Some(reset.saturating_sub(now))
+}
+
+fn is_global_rate_limit(headers: &HeaderMap) -> bool {
+    header_text(headers, "x-ratelimit-global") == Some("true")
+        || header_text(headers, "x-ratelimit-scope") == Some("global")
+}
+
+fn retry_after_header(headers: &HeaderMap) -> Option<Duration> {
+    let retry = header_text(headers, "retry-after").and_then(|raw| {
+        raw.parse().ok().and_then(seconds_delay).or_else(|| {
+            let time = httpdate::parse_http_date(raw).ok()?;
+            Some(
+                time.duration_since(response_time(headers))
+                    .unwrap_or_default(),
+            )
+        })
+    });
+    retry.into_iter().chain(reset_after(headers)).max()
 }
 
 pub struct Client {
@@ -213,7 +422,8 @@ pub struct Client {
     api_pool: Arc<std::sync::Mutex<PoolSlot>>,
     /// Per-host CDN/media connection pools (`cdn.discordapp.com`, `media.discordapp.net`, etc.), each with its own
     /// independent HTTP/2 connection and generation counter for coalesced hedging.
-    cdn_pools: std::sync::RwLock<std::collections::HashMap<String, Arc<std::sync::Mutex<PoolSlot>>>>,
+    cdn_pools:
+        std::sync::RwLock<std::collections::HashMap<String, Arc<std::sync::Mutex<PoolSlot>>>>,
     /// Replaced when the account's token is renewed (`UPDATE_TOKEN`, module 631670 `KD`).
     token: std::sync::RwLock<Token>,
     identity: Identity,
@@ -223,6 +433,7 @@ pub struct Client {
     limited_access: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Where routes are sent; a test points it at a local server.
     api_base: String,
+    rate_limits: Mutex<RateLimits>,
 }
 
 #[derive(Clone, Copy)]
@@ -230,15 +441,18 @@ struct PoolProfile {
     keep_alive_interval: Duration,
     keep_alive_timeout: Duration,
     max_idle_per_host: usize,
+    authenticated: bool,
 }
 
 const API_POOL: PoolProfile = PoolProfile {
     keep_alive_interval: Duration::from_secs(20),
     keep_alive_timeout: Duration::from_secs(10),
     max_idle_per_host: 32,
+    authenticated: true,
 };
 
 const CDN_POOL: PoolProfile = PoolProfile {
+    authenticated: false,
     keep_alive_interval: Duration::from_secs(30),
     keep_alive_timeout: Duration::from_secs(15),
     max_idle_per_host: 16,
@@ -612,6 +826,9 @@ fn pool_builder_with(
     if compact {
         builder = builder.dns_resolver(chromium::compact_dns_resolver());
     }
+    if profile.authenticated {
+        builder = builder.redirect(chromium::authenticated_redirects(10));
+    }
     Ok(builder)
 }
 
@@ -634,8 +851,12 @@ fn is_retryable_transport(error: &Error) -> bool {
     matches!(error, Error::Transport(_))
 }
 
-fn is_http_reply_error(error: &Error) -> bool {
-    !matches!(error, Error::Transport(_))
+fn can_retry_api_transport(method: &Method, error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Transport(Transport::Chromium(inner))
+            if inner.is_connect() || (matches!(*method, Method::GET | Method::HEAD) && inner.is_timeout())
+    )
 }
 
 fn should_hedge_compact_https(is_https: bool, primary_used_compact: bool) -> bool {
@@ -753,6 +974,7 @@ impl Client {
             unauthorized: None,
             limited_access: None,
             api_base: pin::API_BASE.to_owned(),
+            rate_limits: Mutex::default(),
         })
     }
 
@@ -1023,24 +1245,8 @@ impl Client {
     /// transport error), the request is raced on a coalesced fresh connection (using compact TLS if needed) and the
     /// winning pool is adopted for later requests.
     pub async fn get_hedged(&self, route: &str, after: Duration) -> Result<Value, Error> {
-        let url = format!("{}{route}", self.api_base);
-        let is_https = dc_proto::replay::rewrite(&url).starts_with("https://");
-        let _leader = acquire_cold_gate(&self.api_pool, is_https).await;
-        let label = format!("GET {}", log_path(route));
-        self.race_slot_hedged(
-            &self.api_pool,
-            API_POOL,
-            is_https,
-            after,
-            &label,
-            |http| async move {
-                self.request_on(&http, Method::GET, route, None, None, None)
-                    .await
-            },
-            is_retryable_transport,
-            is_http_reply_error,
-        )
-        .await
+        self.request_with_retry(Method::GET, route, None, None, None, Some(after))
+            .await
     }
 
     /// Replaces every pool after disconnects or gateway reconnects, debounced to at most once every 5s per slot.
@@ -1128,6 +1334,87 @@ impl Client {
         }
     }
 
+    fn api_url(&self, route: &str) -> Result<String, Error> {
+        let url = format!("{}{route}", self.api_base);
+        let url = reqwest::Url::parse(&url).map_err(|_| Error::InsecureEndpoint)?;
+        if !credential_endpoint(
+            &url,
+            matches!(url.host_str(), Some("discord.com" | "discordapp.com")),
+        ) {
+            return Err(Error::InsecureEndpoint);
+        }
+        Ok(replay_credential_url(url.as_str())?.into_owned())
+    }
+
+    async fn wait_for_rate_limit(&self, route: &RateRoute, diagnostic: &str) -> Result<(), Error> {
+        loop {
+            let wait = self
+                .rate_limits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remaining(route, Instant::now());
+            if wait.is_zero() {
+                return Ok(());
+            }
+            if wait > MAX_INLINE_RATE_WAIT {
+                return Err(Error::RateLimited {
+                    route: diagnostic.to_owned(),
+                    retry_after: Some(wait.as_secs_f64()),
+                });
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    fn note_rate_limit(
+        &self,
+        route: &RateRoute,
+        headers: &HeaderMap,
+        wait: Option<Duration>,
+        global: bool,
+    ) {
+        self.rate_limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(route, headers, wait, global);
+    }
+
+    fn note_rate_headers(&self, route: &RateRoute, headers: &HeaderMap) {
+        let wait = if header_text(headers, "x-ratelimit-remaining") == Some("0") {
+            reset_after(headers)
+        } else {
+            None
+        };
+        self.note_rate_limit(route, headers, wait, false);
+    }
+
+    async fn read_rate_limit(
+        &self,
+        route: &RateRoute,
+        response: wreq::Response,
+        attempt: u32,
+    ) -> RateLimitReply {
+        let headers = response.headers().clone();
+        let header_wait = retry_after_header(&headers);
+        let global_header = is_global_rate_limit(&headers);
+        if global_header {
+            self.note_rate_limit(route, &headers, header_wait, true);
+        }
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        let wait = body["retry_after"]
+            .as_f64()
+            .and_then(seconds_delay)
+            .into_iter()
+            .chain(header_wait)
+            .max()
+            .unwrap_or(Duration::from_secs(1 << attempt));
+        if !slowmode_rejection(&body) || global_header {
+            let global = global_header || body["global"].as_bool() == Some(true);
+            self.note_rate_limit(route, &headers, Some(wait), global);
+        }
+        RateLimitReply { wait, body }
+    }
+
     /// An API request of the account with what `prepareRequest` (module 596339) adds to it: `Authorization` (unless
     /// the caller set its own), `X-Super-Properties`, `X-Installation-ID` once known, and the page's `Origin` and
     /// `Referer`.
@@ -1180,8 +1467,9 @@ impl Client {
         captcha: Option<&CaptchaHeaders>,
     ) -> Result<wreq::Response, Error> {
         let (route, reason) = split_audit_reason(route);
-        let url = format!("{}{route}", self.api_base);
-        let url = dc_proto::replay::rewrite(&url).into_owned();
+        let url = self.api_url(&route)?;
+        self.wait_for_rate_limit(&RateRoute::new(method, &route), &route)
+            .await?;
         let mut request = if let Some(client) = client {
             self.api_request_on(client, method.clone(), &url, None)
         } else if spends_money(method, &route) {
@@ -1224,8 +1512,18 @@ impl Client {
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
     ) -> Result<wreq::Response, Error> {
-        self.send_with_connect_recovery(method, route, body, context, captcha)
-            .await
+        let response = self
+            .send_with_connect_recovery(method, route, body, context, captcha, None)
+            .await?;
+        let rate_route = RateRoute::new(method, route);
+        let headers = response.headers();
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            let wait = retry_after_header(headers).or(Some(Duration::from_secs(1)));
+            self.note_rate_limit(&rate_route, headers, wait, is_global_rate_limit(headers));
+        } else {
+            self.note_rate_headers(&rate_route, headers);
+        }
+        Ok(response)
     }
 
     async fn send_with_connect_recovery(
@@ -1235,35 +1533,41 @@ impl Client {
         body: Option<&Value>,
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
+        hedge_after: Option<Duration>,
     ) -> Result<wreq::Response, Error> {
         if spends_money(method, route) {
             return self
                 .send_on(None, method, route, body, context, captcha)
                 .await;
         }
-        let url = format!("{}{route}", self.api_base);
-        let is_https = dc_proto::replay::rewrite(&url).starts_with("https://");
+        let url = self.api_url(&split_audit_reason(route).0)?;
+        let is_https = url.starts_with("https://");
         let _leader = acquire_cold_gate(&self.api_pool, is_https).await;
         let (primary, generation, primary_compact, was_warm) =
             self.snapshot_slot(&self.api_pool, API_POOL);
         let hedge_on_cold_get = matches!(*method, Method::GET | Method::HEAD)
             && is_https
             && (!was_warm || should_hedge_compact_https(is_https, primary_compact));
-        if hedge_on_cold_get {
+        if let Some(after) = hedge_after.or(hedge_on_cold_get.then_some(COLD_API_HEDGE_AFTER)) {
             let label = format!("{method} {}", log_path(route));
             let never_http_reply = |_: &Error| false;
+            let retryable: fn(&Error) -> bool = if hedge_after.is_some() {
+                is_retryable_transport
+            } else {
+                is_connect_or_timeout_transport
+            };
             return self
                 .race_slot_hedged(
                     &self.api_pool,
                     API_POOL,
                     is_https,
-                    COLD_API_HEDGE_AFTER,
+                    after,
                     &label,
                     |http| async move {
                         self.send_on(Some(&http), method, route, body, context, captcha)
                             .await
                     },
-                    is_connect_or_timeout_transport,
+                    retryable,
                     never_http_reply,
                 )
                 .await;
@@ -1276,7 +1580,7 @@ impl Client {
                 self.mark_slot_ok(&self.api_pool, generation);
                 Ok(response)
             }
-            Err(error) if is_connect_or_timeout_transport(&error) => {
+            Err(error) if can_retry_api_transport(method, &error) => {
                 debug!(
                     "{method} {} connect failed ({}), retrying on fresh connection",
                     log_path(route),
@@ -1310,7 +1614,12 @@ impl Client {
                     }
                 }
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                if is_connect_or_timeout_transport(&error) {
+                    self.reset_slot_if_gen(&self.api_pool, API_POOL, generation);
+                }
+                Err(error)
+            }
         }
     }
 
@@ -1371,58 +1680,34 @@ impl Client {
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
     ) -> Result<Value, Error> {
-        self.request_with_client(None, method, route, body, context, captcha)
+        self.request_with_retry(method, route, body, context, captcha, None)
             .await
     }
 
-    async fn request_on(
+    async fn request_with_retry(
         &self,
-        client: &wreq::Client,
         method: Method,
         route: &str,
         body: Option<&Value>,
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
-    ) -> Result<Value, Error> {
-        self.request_with_client(Some(client), method, route, body, context, captcha)
-            .await
-    }
-
-    async fn request_with_client(
-        &self,
-        client: Option<&wreq::Client>,
-        method: Method,
-        route: &str,
-        body: Option<&Value>,
-        context: Option<&str>,
-        captcha: Option<&CaptchaHeaders>,
+        hedge_after: Option<Duration>,
     ) -> Result<Value, Error> {
         let diagnostic = diagnostic_route(route);
+        let rate_route = RateRoute::new(&method, route);
         let mut last_retry_after = None;
         for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
+            self.wait_for_rate_limit(&rate_route, diagnostic).await?;
             let asked = std::time::Instant::now();
-            let response = match client {
-                Some(client) => {
-                    self.send_on(Some(client), &method, route, body, context, captcha)
-                        .await?
-                }
-                None => {
-                    self.send_with_connect_recovery(&method, route, body, context, captcha)
-                        .await?
-                }
-            };
+            let response = self
+                .send_with_connect_recovery(&method, route, body, context, captcha, hedge_after)
+                .await?;
             let status = response.status();
             let content_type = content_type(response.headers());
             debug!("{method} {}: {status}", log_path(route));
             if status == StatusCode::TOO_MANY_REQUESTS {
-                let body: Value = response.json().await.unwrap_or(Value::Null);
-                if spends_money(&method, route) {
-                    // A purchase is never sent a second time; the caller gets the wait.
-                    return Err(Error::RateLimited {
-                        route: diagnostic.to_owned(),
-                        retry_after: body["retry_after"].as_f64(),
-                    });
-                }
+                let RateLimitReply { wait, body } =
+                    self.read_rate_limit(&rate_route, response, attempt).await;
                 if slowmode_rejection(&body) {
                     return Err(Error::Status {
                         route: diagnostic.to_owned(),
@@ -1430,19 +1715,20 @@ impl Client {
                         body,
                     });
                 }
-                last_retry_after = body["retry_after"].as_f64();
-                let wait = retry_after(&body);
+                last_retry_after = Some(wait.as_secs_f64());
                 warn!(
                     "{} rate limited for {wait:?}, attempt {attempt}",
                     log_path(route)
                 );
-                if attempt == MAX_RATE_LIMIT_RETRIES {
-                    // No attempt follows; the caller gets the wait instead.
+                if spends_money(&method, route)
+                    || attempt == MAX_RATE_LIMIT_RETRIES
+                    || wait > MAX_INLINE_RATE_WAIT
+                {
                     break;
                 }
-                tokio::time::sleep(wait).await;
                 continue;
             }
+            self.note_rate_headers(&rate_route, response.headers());
             let text = response
                 .text()
                 .await
@@ -1479,14 +1765,23 @@ impl Client {
     /// `GET` with an application's own OAuth2 access token as the bearer, for the Embedded App SDK's `AUTHENTICATE`
     /// (`GET /oauth2/@me`). The account's token is never sent: this is the activity's token, which the page handed over.
     pub async fn get_as_bearer(&self, route: &str, bearer: &str) -> Result<Value, Error> {
-        let url = format!("{}{route}", self.api_base);
-        let url = dc_proto::replay::rewrite(&url).into_owned();
+        let url = self.api_url(route)?;
+        let rate_route = RateRoute::new(&Method::GET, route);
+        self.wait_for_rate_limit(&rate_route, route).await?;
         let response = self
             .api_request(Method::GET, &url, Some(format!("Bearer {bearer}")))
             .send()
             .await?;
         let status = response.status();
         debug!("GET {} as bearer: {status}", log_path(route));
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let limited = self.read_rate_limit(&rate_route, response, 0).await;
+            return Err(Error::RateLimited {
+                route: route.to_owned(),
+                retry_after: Some(limited.wait.as_secs_f64()),
+            });
+        }
+        self.note_rate_headers(&rate_route, response.headers());
         let text = response.text().await?;
         let value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status.is_success() {
@@ -1503,10 +1798,11 @@ impl Client {
     /// `POST` with a form: its text fields, then one file. A rate limited attempt is sent again, so the form is rebuilt
     /// each time.
     pub async fn post_form(&self, route: &str, form: &Form) -> Result<Value, Error> {
-        let url = format!("{}{route}", self.api_base);
-        let url = dc_proto::replay::rewrite(&url).into_owned();
+        let url = self.api_url(route)?;
+        let rate_route = RateRoute::new(&Method::POST, route);
         let mut last_retry_after = None;
         for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
+            self.wait_for_rate_limit(&rate_route, route).await?;
             let file = wreq::multipart::Part::bytes(form.file.clone())
                 .file_name(form.file_name.clone())
                 .mime_str(&form.file_type)?;
@@ -1524,19 +1820,29 @@ impl Client {
             let status = response.status();
             debug!("POST {}: {status}", log_path(route));
             if status == StatusCode::TOO_MANY_REQUESTS {
-                let body: Value = response.json().await.unwrap_or(Value::Null);
-                last_retry_after = body["retry_after"].as_f64();
-                let wait = retry_after(&body);
+                let RateLimitReply { wait, body } =
+                    self.read_rate_limit(&rate_route, response, attempt).await;
+                if slowmode_rejection(&body) {
+                    return Err(Error::Status {
+                        route: route.to_owned(),
+                        status,
+                        body,
+                    });
+                }
+                last_retry_after = Some(wait.as_secs_f64());
                 warn!(
                     "{} rate limited for {wait:?}, attempt {attempt}",
                     log_path(route)
                 );
-                if attempt == MAX_RATE_LIMIT_RETRIES {
+                if spends_money(&Method::POST, route)
+                    || attempt == MAX_RATE_LIMIT_RETRIES
+                    || wait > MAX_INLINE_RATE_WAIT
+                {
                     break;
                 }
-                tokio::time::sleep(wait).await;
                 continue;
             }
+            self.note_rate_headers(&rate_route, response.headers());
             let text = response.text().await?;
             let value = if text.is_empty() {
                 Value::Null
@@ -1565,8 +1871,9 @@ impl Client {
         route: &str,
         files: &[(String, Vec<u8>)],
     ) -> Result<Value, Error> {
-        let url = format!("{}{route}", self.api_base);
-        let url = dc_proto::replay::rewrite(&url).into_owned();
+        let url = self.api_url(route)?;
+        let rate_route = RateRoute::new(&Method::POST, route);
+        self.wait_for_rate_limit(&rate_route, route).await?;
         let mut body = wreq::multipart::Form::new();
         for (name, bytes) in files {
             let part = wreq::multipart::Part::bytes(bytes.clone())
@@ -1581,6 +1888,14 @@ impl Client {
             .await?;
         let status = response.status();
         debug!("POST {}: {status}", log_path(route));
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let limited = self.read_rate_limit(&rate_route, response, 0).await;
+            return Err(Error::RateLimited {
+                route: route.to_owned(),
+                retry_after: Some(limited.wait.as_secs_f64()),
+            });
+        }
+        self.note_rate_headers(&rate_route, response.headers());
         let text = response.text().await?;
         let value = if text.is_empty() {
             Value::Null
@@ -1870,200 +2185,6 @@ impl Client {
     pub async fn post(&self, route: &str, body: &Value) -> Result<Value, Error> {
         self.request(Method::POST, route, Some(body)).await
     }
-
-    /// Questify: completes an `ACHIEVEMENT_IN_ACTIVITY` quest on `https://{app_id}.discordsays.com` through the
-    /// pinned Chromium client (official TLS/HTTP2 profile and headers, no Discord `Authorization` header, no
-    /// redirects): exchanges `auth_code` at `/.proxy/acf/authorize` for a short-lived activity JWT and posts
-    /// `{"progress": target, "quest_id": quest_id}` to `/.proxy/acf/quest/progress`.
-    pub async fn quest_activity_complete(
-        &self,
-        app_id: &str,
-        quest_id: &str,
-        auth_code: &str,
-        target: u64,
-        proxy_ticket: Option<&str>,
-    ) -> Result<Value, String> {
-        if !is_quest_snowflake(app_id) {
-            return Err("Invalid application ID.".to_owned());
-        }
-        let origin = format!("https://{app_id}.discordsays.com");
-        self.quest_activity_complete_at(&origin, app_id, quest_id, auth_code, target, proxy_ticket)
-            .await
-    }
-
-    /// Same as [`Client::quest_activity_complete`] against an explicit origin (used by mock tests).
-    pub async fn quest_activity_complete_at(
-        &self,
-        base_origin: &str,
-        app_id: &str,
-        quest_id: &str,
-        auth_code: &str,
-        target: u64,
-        proxy_ticket: Option<&str>,
-    ) -> Result<Value, String> {
-        if !is_quest_snowflake(app_id) {
-            return Err("Invalid application ID.".to_owned());
-        }
-        if !is_quest_snowflake(quest_id) {
-            return Err("Invalid quest ID.".to_owned());
-        }
-        if !is_quest_auth_code(auth_code) {
-            return Err("Invalid authorization code.".to_owned());
-        }
-        if target == 0 {
-            return Err("Invalid progress target.".to_owned());
-        }
-        let proxy_ticket = match proxy_ticket {
-            Some(ticket) if !ticket.is_empty() => {
-                if !is_quest_proxy_ticket(ticket) {
-                    return Err("Invalid proxy ticket.".to_owned());
-                }
-                Some(ticket)
-            }
-            _ => None,
-        };
-
-        let mut headers = fixed_headers(&self.identity).map_err(|e| e.to_string())?;
-        headers.insert(
-            reqwest::header::ACCEPT_ENCODING,
-            HeaderValue::from_static(chromium::ACCEPT_ENCODING),
-        );
-        let http = chromium::builder()
-            .default_headers(headers)
-            .redirect(wreq::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| redact_activity_error(&e.to_string(), auth_code, None, proxy_ticket))?;
-
-        let origin = base_origin.trim_end_matches('/');
-        let referer = proxy_ticket.map(|ticket| {
-            format!(
-                "{origin}/?instance_id=example-cl-instance&platform=desktop&discord_proxy_ticket={ticket}"
-            )
-        });
-
-        let auth_url = dc_proto::replay::rewrite(&format!("{origin}/.proxy/acf/authorize"))
-            .into_owned();
-        let mut auth_req = http
-            .post(&auth_url)
-            .header("origin", origin)
-            .header("x-auth-token", "")
-            .header("x-discord-quest-id", quest_id);
-        if let Some(ref referer) = referer {
-            auth_req = auth_req.header("referer", referer.as_str());
-        }
-        let auth_resp = auth_req
-            .json(&serde_json::json!({ "code": auth_code }))
-            .send()
-            .await
-            .map_err(|e| redact_activity_error(&e.to_string(), auth_code, None, proxy_ticket))?;
-        let auth_status = auth_resp.status();
-        if auth_status.is_redirection() {
-            return Err(format!(
-                "Activity authorization redirect refused ({auth_status})."
-            ));
-        }
-        let auth_text = auth_resp
-            .text()
-            .await
-            .map_err(|e| redact_activity_error(&e.to_string(), auth_code, None, proxy_ticket))?;
-        if !auth_status.is_success() {
-            return Err(redact_activity_error(
-                &format!("Activity authorization failed ({auth_status}): {auth_text}"),
-                auth_code,
-                None,
-                proxy_ticket,
-            ));
-        }
-        let auth_json: Value = serde_json::from_str(&auth_text)
-            .map_err(|_| "Activity authorization returned invalid JSON.".to_owned())?;
-        let token = auth_json["token"]
-            .as_str()
-            .filter(|t| is_quest_jwt_token(t))
-            .ok_or_else(|| "Activity authorization did not return a valid token.".to_owned())?;
-
-        let progress_url =
-            dc_proto::replay::rewrite(&format!("{origin}/.proxy/acf/quest/progress")).into_owned();
-        let mut progress_req = http
-            .post(&progress_url)
-            .header("origin", origin)
-            .header("x-auth-token", token)
-            .header("x-discord-quest-id", quest_id);
-        if let Some(ref referer) = referer {
-            progress_req = progress_req.header("referer", referer.as_str());
-        }
-        let progress_resp = progress_req
-            .json(&serde_json::json!({ "progress": target, "quest_id": quest_id }))
-            .send()
-            .await
-            .map_err(|e| {
-                redact_activity_error(&e.to_string(), auth_code, Some(token), proxy_ticket)
-            })?;
-        let progress_status = progress_resp.status();
-        if progress_status.is_redirection() {
-            return Err(format!(
-                "Activity progress redirect refused ({progress_status})."
-            ));
-        }
-        let progress_text = progress_resp.text().await.map_err(|e| {
-            redact_activity_error(&e.to_string(), auth_code, Some(token), proxy_ticket)
-        })?;
-        if !progress_status.is_success() {
-            return Err(redact_activity_error(
-                &format!("Activity progress failed ({progress_status}): {progress_text}"),
-                auth_code,
-                Some(token),
-                proxy_ticket,
-            ));
-        }
-        let progress_json: Value = serde_json::from_str(&progress_text)
-            .map_err(|_| "Activity progress returned invalid JSON.".to_owned())?;
-        if progress_json["status"].as_str() != Some("ok") {
-            return Err("Activity progress did not return status ok.".to_owned());
-        }
-        Ok(progress_json)
-    }
-}
-
-fn is_quest_snowflake(value: &str) -> bool {
-    (17..=22).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_quest_auth_code(value: &str) -> bool {
-    (1..=256).contains(&value.len())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
-}
-
-fn is_quest_jwt_token(value: &str) -> bool {
-    (1..=4096).contains(&value.len())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-fn is_quest_proxy_ticket(value: &str) -> bool {
-    (1..=4096).contains(&value.len())
-        && value.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
-        })
-}
-
-fn redact_activity_error(
-    text: &str,
-    auth_code: &str,
-    token: Option<&str>,
-    proxy_ticket: Option<&str>,
-) -> String {
-    let mut out = text.replace(auth_code, "[redacted]");
-    if let Some(token) = token {
-        out = out.replace(token, "[redacted]");
-    }
-    if let Some(ticket) = proxy_ticket {
-        out = out.replace(ticket, "[redacted]");
-    }
-    out
 }
 
 /// `X-Context-Properties`: the request's context as base64 of its JSON (module 620632).
@@ -2078,10 +2199,6 @@ fn content_type(headers: &HeaderMap) -> Option<String> {
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned)
-}
-
-fn retry_after(body: &Value) -> Duration {
-    Duration::from_secs_f64(body["retry_after"].as_f64().unwrap_or(1.0).clamp(0.0, 60.0))
 }
 
 // Module 138399 handles this in the composer; retrying it here would send a held message later.
@@ -2564,16 +2681,111 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_is_bounded() {
+    fn retry_after_honors_server_delays_without_shortening_them() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("9000"));
+        headers.insert("x-ratelimit-reset-after", HeaderValue::from_static("2.5"));
         assert_eq!(
-            retry_after(&json!({"retry_after": 2.5})),
-            Duration::from_millis(2500)
+            retry_after_header(&headers),
+            Some(Duration::from_secs(9000))
         );
+        headers.insert(
+            "retry-after",
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:10 GMT"),
+        );
+        headers.insert(
+            "date",
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(retry_after_header(&headers), Some(Duration::from_secs(10)));
+        headers.remove("retry-after");
         assert_eq!(
-            retry_after(&json!({"retry_after": 9000})),
-            Duration::from_secs(60)
+            retry_after_header(&headers),
+            Some(Duration::from_millis(2500))
         );
-        assert_eq!(retry_after(&json!({})), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn route_and_global_limits_keep_the_latest_deadline() {
+        let mut limits = RateLimits::default();
+        let first = RateRoute::new(&Method::GET, "/channels/1/messages/2?limit=50");
+        let same_bucket = RateRoute::new(&Method::POST, "/channels/1/messages");
+        let another_channel = RateRoute::new(&Method::GET, "/channels/3/messages/2");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-bucket", HeaderValue::from_static("messages"));
+        limits.observe(&same_bucket, &headers, None, false);
+        limits.observe(&first, &headers, Some(Duration::from_secs(9000)), false);
+        limits.observe(&first, &headers, Some(Duration::from_secs(5)), false);
+        let now = Instant::now();
+        assert!(limits.remaining(&first, now) > Duration::from_secs(8990));
+        assert!(limits.remaining(&same_bucket, now) > Duration::from_secs(8990));
+        assert!(limits.remaining(&another_channel, now).is_zero());
+        limits.observe(&first, &headers, Some(Duration::from_secs(5)), true);
+        assert!(limits.remaining(&another_channel, Instant::now()) > Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn a_write_with_an_ambiguous_timeout_is_sent_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = count.clone();
+        let server = tokio::spawn(async move {
+            let mut first = None;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 1024];
+                if stream.read(&mut buf).await.unwrap() == 0 {
+                    continue;
+                }
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if first.is_none() {
+                    first = Some(stream);
+                } else {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK
+content-length: 2
+
+{}",
+                        )
+                        .await;
+                }
+            }
+        });
+        let client = Client::new(Token::new("fixture"), identity())
+            .unwrap()
+            .with_api_base(format!("http://{addr}"));
+        let fast_timeout = pool_builder_with(&client.identity, API_POOL, false)
+            .unwrap()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        client.api_pool.lock().unwrap().client = fast_timeout;
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.post("/channels/1/messages", &json!({"content": "fixture"})),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(response, Err(Error::Transport(_))));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[test]
+    fn authenticated_endpoint_requires_https_except_for_loopback() {
+        let client = Client::new(Token::new("fixture"), identity())
+            .unwrap()
+            .with_api_base("http://discordapp.com/api/v9");
+        assert!(matches!(
+            client.api_url("/users/@me"),
+            Err(Error::InsecureEndpoint)
+        ));
+        let client = client.with_api_base("https://discord.com/api/v9");
+        assert!(client.api_url("/users/@me").is_ok());
+        let client = client.with_api_base("http://127.0.0.1:4100");
+        assert!(client.api_url("/users/@me").is_ok());
     }
 
     #[test]
@@ -2831,168 +3043,6 @@ mod tests {
             assert_eq!(server.await.unwrap(), MAX_RATE_LIMIT_RETRIES + 1);
         })
         .await
-    }
-
-    #[tokio::test]
-    async fn quest_activity_complete_sends_official_headers_and_never_sends_authorization() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let seen_requests = captured.clone();
-
-        let server = tokio::spawn(async move {
-            let mut handled = 0;
-            while handled < 2 {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                loop {
-                    let mut raw = Vec::new();
-                    let mut buf = [0_u8; 4096];
-                    let header_end = loop {
-                        let Ok(n) = stream.read(&mut buf).await else {
-                            break None;
-                        };
-                        if n == 0 {
-                            break None;
-                        }
-                        raw.extend_from_slice(&buf[..n]);
-                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break Some(pos + 4);
-                        }
-                    };
-                    let Some(header_end) = header_end else {
-                        break;
-                    };
-                    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
-                    let content_length: usize = head
-                        .lines()
-                        .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse().ok())?
-                        })
-                        .unwrap_or(0);
-                    while raw.len() < header_end + content_length {
-                        let n = stream.read(&mut buf).await.unwrap();
-                        if n == 0 {
-                            break;
-                        }
-                        raw.extend_from_slice(&buf[..n]);
-                    }
-                    let req_text = String::from_utf8_lossy(&raw).to_string();
-                    seen_requests.lock().unwrap().push(req_text.clone());
-                    let body = if head.starts_with("POST /.proxy/acf/authorize ") {
-                        r#"{"token":"eyJ.activity.jwt"}"#
-                    } else if head.starts_with("POST /.proxy/acf/quest/progress ") {
-                        r#"{"status":"ok"}"#
-                    } else {
-                        r#"{"error":"unexpected"}"#
-                    };
-                    let reply = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
-                        body.len()
-                    );
-                    stream.write_all(reply.as_bytes()).await.unwrap();
-                    handled += 1;
-                    if handled >= 2 {
-                        break;
-                    }
-                }
-            }
-        });
-
-        let client = Client::new(Token::new("SECRET_DISCORD_TOKEN"), Identity::new()).unwrap();
-        let result = client
-            .quest_activity_complete_at(
-                &format!("http://{address}"),
-                "123456789012345678",
-                "987654321098765432",
-                "oauth_code_123",
-                15,
-                Some("proxy-ticket-xyz"),
-            )
-            .await
-            .expect("activity complete succeeds against mock server");
-        assert_eq!(result["status"], "ok");
-        server.await.unwrap();
-
-        let requests = captured.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        for req in requests.iter() {
-            let lower = req.to_ascii_lowercase();
-            assert!(
-                !lower.contains("\r\nauthorization:"),
-                "must never leak Discord Authorization header: {req}"
-            );
-            assert!(
-                !req.contains("SECRET_DISCORD_TOKEN"),
-                "must never leak Discord token: {req}"
-            );
-            assert!(lower.contains("sec-ch-ua:"));
-            assert!(lower.contains("x-discord-locale:"));
-            assert!(lower.contains("x-discord-timezone:"));
-            assert!(lower.contains("x-discord-quest-id: 987654321098765432"));
-            assert!(lower.contains("discord_proxy_ticket=proxy-ticket-xyz"));
-        }
-        assert!(requests[0].contains(r#""code":"oauth_code_123""#));
-        assert!(
-            requests[1]
-                .to_ascii_lowercase()
-                .contains("x-auth-token: eyj.activity.jwt")
-        );
-        assert!(requests[1].contains(r#""progress":15"#));
-        assert!(requests[1].contains(r#""quest_id":"987654321098765432""#));
-    }
-
-    #[tokio::test]
-    async fn quest_activity_complete_rejects_redirects_and_invalid_inputs() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let client = Client::new(Token::new("fixture"), Identity::new()).unwrap();
-        assert!(
-            client
-                .quest_activity_complete_at("http://127.0.0.1:1", "not-a-snowflake", "987654321098765432", "code", 1, None)
-                .await
-                .is_err()
-        );
-        assert!(
-            client
-                .quest_activity_complete_at("http://127.0.0.1:1", "123456789012345678", "987654321098765432", "bad code!", 1, None)
-                .await
-                .is_err()
-        );
-        assert!(
-            client
-                .quest_activity_complete_at("http://127.0.0.1:1", "123456789012345678", "987654321098765432", "code", 0, None)
-                .await
-                .is_err()
-        );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0_u8; 4096];
-            let _ = stream.read(&mut buf).await;
-            let reply = "HTTP/1.1 302 Found\r\nlocation: https://evil.example/steal\r\ncontent-length: 0\r\n\r\n";
-            let _ = stream.write_all(reply.as_bytes()).await;
-        });
-
-        let err = client
-            .quest_activity_complete_at(
-                &format!("http://{address}"),
-                "123456789012345678",
-                "987654321098765432",
-                "secret_auth_code",
-                5,
-                None,
-            )
-            .await
-            .unwrap_err();
-        assert!(err.contains("redirect refused"), "{err}");
-        assert!(!err.contains("secret_auth_code"));
-        server.await.unwrap();
     }
 
     #[test]

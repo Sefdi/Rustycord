@@ -157,7 +157,18 @@ async fn read_wreq_file(response: wreq::Response, fetch: Fetch) -> Result<File, 
 /// chosen on the address the app asked for.
 pub async fn get(url: &str, fetch: Fetch) -> Result<File, Failure> {
     const COMPACT_HEDGE_AFTER: Duration = Duration::from_millis(1000);
-    let target = dc_proto::replay::rewrite(url).into_owned();
+    let target = if crate::plain::is_discord_url(url) {
+        if !reqwest::Url::parse(url).is_ok_and(|url| {
+            url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+        }) {
+            return Err(transport("Discord downloads require HTTPS"));
+        }
+        crate::replay_credential_url(url)
+            .map_err(transport)?
+            .into_owned()
+    } else {
+        dc_proto::replay::rewrite(url).into_owned()
+    };
     let primary_compact = crate::chromium::compact_tls_active();
     match client_for(url, fetch, primary_compact)? {
         Http::Chromium(client) => {

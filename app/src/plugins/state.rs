@@ -1,8 +1,43 @@
 //! Which plugins are on and what their settings hold.
 
 use super::registry::{DEFS, def};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use dc_auth::credentials::{CredentialError, Store};
+use dc_proto::secrets::Token;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+const LOCAL_SECRETS: &[(&str, &str)] = &[
+    ("InvisibleChat", "savedPasswords"),
+    ("MusicRichPresence", "apiKey"),
+    ("RichPresence", "abs_password"),
+    ("RichPresence", "jf_apiKey"),
+    ("RichPresence", "nd_password"),
+    ("RichPresence", "px_token"),
+    ("Translate", "deeplApiKey"),
+    ("Translate", "kagiSession"),
+];
+
+fn credential_entry(id: &str, key: &str) -> String {
+    format!("plugin-setting:{id}:{key}")
+}
+
+fn save_credential(store: &Store, entry: &str, secret: &str) -> Result<(), CredentialError> {
+    store.save(entry, &Token::new(URL_SAFE_NO_PAD.encode(secret)))
+}
+
+fn load_credential(store: &Store, entry: &str) -> Result<Option<String>, CredentialError> {
+    store
+        .load(entry)?
+        .map(|token| {
+            let bytes = URL_SAFE_NO_PAD
+                .decode(token.expose())
+                .map_err(|_| CredentialError::Invalid)?;
+            String::from_utf8(bytes).map_err(|_| CredentialError::Invalid)
+        })
+        .transpose()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct State {
@@ -11,6 +46,7 @@ pub(crate) struct State {
     /// By plugin id. Plugins that are not ported yet keep what an import gave them, so a later port starts from
     /// the imported settings.
     pub plugins: BTreeMap<String, Entry>,
+    vault_fields: BTreeSet<(&'static str, &'static str)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -30,6 +66,7 @@ impl Default for State {
             // is off until its own switch is used.
             master: true,
             plugins: BTreeMap::new(),
+            vault_fields: BTreeSet::new(),
         }
     }
 }
@@ -131,10 +168,120 @@ impl State {
                     .collect()
             })
             .unwrap_or_default();
-        Self { master, plugins }
+        Self {
+            master,
+            plugins,
+            vault_fields: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn restore_credentials(&mut self) -> bool {
+        let store = Store::app();
+        let mut rewrite = false;
+        for &(id, key) in LOCAL_SECRETS {
+            let Some(value) = self
+                .plugins
+                .get_mut(id)
+                .and_then(|entry| entry.settings.get_mut(key))
+            else {
+                continue;
+            };
+            let entry = credential_entry(id, key);
+            if value.as_bool() == Some(true) {
+                self.vault_fields.insert((id, key));
+                match load_credential(&store, &entry) {
+                    Ok(Some(secret)) => *value = Value::String(secret),
+                    Ok(None) => {
+                        tracing::warn!(plugin = id, setting = key, "Plugin credential is missing")
+                    }
+                    Err(error) => tracing::warn!(
+                        plugin = id,
+                        setting = key,
+                        ?error,
+                        "Plugin credential could not be read"
+                    ),
+                }
+            } else if let Some(secret) = value.as_str().filter(|secret| !secret.is_empty()) {
+                match save_credential(&store, &entry, secret) {
+                    Ok(()) => {
+                        self.vault_fields.insert((id, key));
+                        rewrite = true;
+                    }
+                    Err(error) => tracing::warn!(
+                        plugin = id,
+                        setting = key,
+                        ?error,
+                        "Plugin credential migration could not be completed"
+                    ),
+                }
+            }
+        }
+        if let Some(entry) = self.plugins.get_mut("RichPresence")
+            && entry.settings.remove("nd_lastfmApiKey").is_some()
+        {
+            rewrite = true;
+        }
+        rewrite
+    }
+
+    pub(super) fn persist_credential_changes(&mut self, previous: &Self) {
+        let store = Store::app();
+        for &(id, key) in LOCAL_SECRETS {
+            let before = previous
+                .plugins
+                .get(id)
+                .and_then(|entry| entry.settings.get(key));
+            let after = self
+                .plugins
+                .get(id)
+                .and_then(|entry| entry.settings.get(key));
+            if before == after {
+                continue;
+            }
+            let entry_name = credential_entry(id, key);
+            let secret = after
+                .and_then(Value::as_str)
+                .filter(|secret| !secret.is_empty());
+            let previously_stored = self.vault_fields.contains(&(id, key));
+            let result = match secret {
+                Some(secret) => save_credential(&store, &entry_name, secret),
+                None if previously_stored => store.forget(&entry_name),
+                None => Ok(()),
+            };
+            match result {
+                Ok(()) if secret.is_some() => {
+                    self.vault_fields.insert((id, key));
+                }
+                Ok(()) => {
+                    self.vault_fields.remove(&(id, key));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        plugin = id,
+                        setting = key,
+                        ?error,
+                        "Plugin credential change could not be saved"
+                    );
+                    let settings = &mut self.plugins.entry(id.to_owned()).or_default().settings;
+                    if let Some(previous) = before {
+                        settings.insert(key.to_owned(), previous.clone());
+                    } else {
+                        settings.remove(key);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn to_value(&self) -> Value {
+        self.serialized(false)
+    }
+
+    pub(super) fn persisted_value(&self) -> Value {
+        self.serialized(true)
+    }
+
+    fn serialized(&self, use_vault_markers: bool) -> Value {
         let plugins: Map<String, Value> = self
             .plugins
             .iter()
@@ -147,7 +294,24 @@ impl State {
                     object.insert("favorite".to_owned(), Value::Bool(true));
                 }
                 if !entry.settings.is_empty() {
-                    object.insert("settings".to_owned(), Value::Object(entry.settings.clone()));
+                    let settings = entry
+                        .settings
+                        .iter()
+                        .map(|(key, value)| {
+                            let marked = use_vault_markers
+                                && self
+                                    .vault_fields
+                                    .iter()
+                                    .any(|&(plugin, setting)| plugin == id && setting == key);
+                            let stored = if marked {
+                                Value::Bool(true)
+                            } else {
+                                value.clone()
+                            };
+                            (key.clone(), stored)
+                        })
+                        .collect();
+                    object.insert("settings".to_owned(), Value::Object(settings));
                 }
                 (id.clone(), Value::Object(object))
             })
@@ -193,6 +357,20 @@ mod tests {
             .insert("disableInDms".to_owned(), json!("yes"));
         assert_eq!(state.value(id, "disableInDms"), json!(false));
         assert_eq!(state.value(id, "noSuchSetting"), Value::Null);
+    }
+
+    #[test]
+    fn persisted_settings_use_markers_for_vault_credentials() {
+        let mut state = State::default();
+        state.set_value("Translate", "kagiSession", &json!("stored-session"));
+        state.set_value("Translate", "autoTranslate", &json!(false));
+        state.vault_fields.insert(("Translate", "kagiSession"));
+
+        assert_eq!(state.value("Translate", "kagiSession"), "stored-session");
+        assert_eq!(
+            state.persisted_value()["plugins"]["Translate"]["settings"],
+            json!({ "kagiSession": true, "autoTranslate": false })
+        );
     }
 
     #[test]

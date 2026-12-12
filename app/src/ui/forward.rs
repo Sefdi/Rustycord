@@ -921,7 +921,7 @@ impl Root {
                 silent,
             );
             // Not in the pinned client: BetterForwards' `forward_only` and the note for a resend.
-            self.better_forwards_sending(&nonce, &note);
+            self.better_forwards_sending(&nonce);
             pending.insert(nonce, *destination);
             if !note.is_empty() {
                 self.start_local_text(destination.channel(), note.clone());
@@ -959,19 +959,9 @@ impl Root {
             self.show_app_toast("Message forwarded!", cx);
             return;
         }
-        // The rows keep the order the destinations were chosen in.
-        let failed: Vec<Destination> = batch.failed;
-        // Not in the pinned client: BetterForwards' `resendOnFail` sends the message again as text instead.
-        let channels: Vec<Id> = failed
-            .iter()
-            .map(|destination| destination.channel())
-            .collect();
-        if self.better_forwards_failed(&batch.message, &channels, cx) {
-            return;
-        }
         self.chat_extra.alert = Some(super::chat_notices::forward_failed_alert(
             batch.message,
-            failed,
+            batch.failed,
         ));
         cx.notify();
     }

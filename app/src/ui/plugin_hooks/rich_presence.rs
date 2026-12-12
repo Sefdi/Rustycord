@@ -50,7 +50,7 @@ fn num_of(state: &State, key: &str) -> f64 {
 }
 
 fn snapshot_options(state: &State) -> Value {
-    let pairs: [(&str, Value); 59] = [
+    let pairs = [
         ("enabled", Value::from(bool_of(state, "enabled"))),
         ("abs_enabled", Value::from(bool_of(state, "abs_enabled"))),
         ("tosu_enabled", Value::from(bool_of(state, "tosu_enabled"))),
@@ -172,14 +172,6 @@ fn snapshot_options(state: &State) -> Value {
             Value::from(bool_of(state, "nd_showSmallImage")),
         ),
         ("nd_showAlbum", Value::from(bool_of(state, "nd_showAlbum"))),
-        (
-            "nd_albumArtMode",
-            Value::from(text_of(state, "nd_albumArtMode")),
-        ),
-        (
-            "nd_lastfmApiKey",
-            Value::from(text_of(state, "nd_lastfmApiKey")),
-        ),
         (
             "nd_refreshInterval",
             Value::from(num_of(state, "nd_refreshInterval")),
@@ -362,7 +354,8 @@ impl Root {
             let url = opts["nd_serverUrl"].as_str().unwrap_or("");
             let user = opts["nd_username"].as_str().unwrap_or("");
             let pass = opts["nd_password"].as_str().unwrap_or("");
-            if let Some(full) = subsonic_now_playing_url(url, user, pass, "gvc7f2") {
+            let salt = format!("{:016x}", rand::random::<u64>());
+            if let Some(full) = subsonic_now_playing_url(url, user, pass, &salt) {
                 let _ = self.requests.send(Request::PluginRichPresenceHttp {
                     key: KEY_ND.to_owned(),
                     url: full,
@@ -459,9 +452,6 @@ impl Root {
             KEY_ND => parse_navidrome_activity(
                 data,
                 opts["nd_username"].as_str().unwrap_or(""),
-                opts["nd_password"].as_str().unwrap_or(""),
-                opts["nd_serverUrl"].as_str().unwrap_or(""),
-                "gvc7f2",
                 &opts,
                 now,
             ),

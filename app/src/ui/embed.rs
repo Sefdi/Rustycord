@@ -281,14 +281,40 @@ pub(super) fn image_key(message: Id, index: usize, part: &str) -> String {
     format!("embed:{message}:{index}:{part}")
 }
 
+pub(super) fn discord_media_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.port_or_known_default() == Some(443)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some_and(|host| {
+                matches!(host, "cdn.discordapp.com" | "media.discordapp.net")
+                    || host
+                        .strip_prefix("images-ext-")
+                        .and_then(|host| host.strip_suffix(".discordapp.net"))
+                        .is_some_and(|index| {
+                            !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+            })
+    })
+}
+
+pub(super) fn automatic_media_src(media: &EmbedMedia) -> Option<&str> {
+    media
+        .proxy_url
+        .as_deref()
+        .filter(|url| discord_media_url(url))
+        .or_else(|| discord_media_url(&media.url).then_some(media.url.as_str()))
+}
+
 /// The media proxy URL for a picture drawn at `width` by `height`, with the query the image component adds.
-pub(super) fn media_url(media: &EmbedMedia, width: f64, height: f64) -> String {
-    super::media_image::scaled_image_url(
-        media.src(),
+fn media_url(media: &EmbedMedia, width: f64, height: f64) -> Option<String> {
+    Some(super::media_image::scaled_image_url(
+        automatic_media_src(media)?,
         media.is_animated(),
         width.round().max(1.) as u32,
         height.round().max(1.) as u32,
-    )
+    ))
 }
 
 /// `eu` in module 265705: a still icon asks the proxy for PNG; an animating one is drawn as it is.
@@ -331,47 +357,61 @@ pub(super) fn wanted(message: &Message, animate: bool) -> Vec<(String, String)> 
         }
         if let Some(image) = embed.images.first().or(embed.image.as_ref()) {
             let (width, height) = embed.fit(image);
-            out.push((
-                image_key(message.id, index, "image"),
-                media_url(image, width, height),
-            ));
+            if let Some(url) = media_url(image, width, height) {
+                out.push((image_key(message.id, index, "image"), url));
+            }
         }
         for (number, image) in embed.images.iter().enumerate().skip(1) {
             let (width, height) = embed.fit(image);
-            out.push((
-                image_key(message.id, index, &format!("gallery:{number}")),
-                media_url(image, width, height),
-            ));
+            if let Some(url) = media_url(image, width, height) {
+                out.push((
+                    image_key(message.id, index, &format!("gallery:{number}")),
+                    url,
+                ));
+            }
         }
-        if let Some(thumbnail) = &embed.thumbnail
-            && let Some((width, height)) = thumbnail_request(embed)
-        {
-            out.push((
-                image_key(message.id, index, "thumbnail"),
-                media_url(thumbnail, width, height),
-            ));
-        } else if embed_layout::media(embed, false) == Media::Video
-            && let Some(video) = &embed.video
-            && let Some(proxy) = &video.proxy_url
-            && let Some((width, height)) = thumbnail_request(embed)
-        {
-            out.push((
-                image_key(message.id, index, "thumbnail"),
-                super::media_image::scaled_image_url(
+        if let Some((width, height)) = thumbnail_request(embed) {
+            let thumbnail = embed
+                .thumbnail
+                .as_ref()
+                .and_then(|media| media_url(media, width, height));
+            let video_poster = || {
+                let proxy = embed
+                    .video
+                    .as_ref()?
+                    .proxy_url
+                    .as_deref()
+                    .filter(|url| discord_media_url(url))?;
+                Some(super::media_image::scaled_image_url(
                     proxy,
                     false,
                     width.round().max(1.) as u32,
                     height.round().max(1.) as u32,
-                ),
-            ));
+                ))
+            };
+            if let Some(url) = thumbnail.or_else(|| {
+                (embed_layout::media(embed, false) == Media::Video)
+                    .then(video_poster)
+                    .flatten()
+            }) {
+                out.push((image_key(message.id, index, "thumbnail"), url));
+            }
         }
-        if let Some(author) = &embed.author_icon {
+        if let Some(author) = embed
+            .author_icon
+            .as_deref()
+            .filter(|url| discord_media_url(url))
+        {
             out.push((
                 image_key(message.id, index, "author"),
                 icon_url(author, animate),
             ));
         }
-        if let Some(footer) = embed.footer_icon.as_deref().filter(|icon| !icon.is_empty()) {
+        if let Some(footer) = embed
+            .footer_icon
+            .as_deref()
+            .filter(|url| discord_media_url(url))
+        {
             out.push((
                 image_key(message.id, index, "footer"),
                 icon_url(footer, animate),
@@ -708,10 +748,11 @@ impl Root {
                     .into_iter()
                     .enumerate()
             {
-                cards.push(self.web_frame_box(
+                cards.push(self.external_player(
                     format!("{}:spotify:{index}", message.id),
                     url,
                     height,
+                    cx,
                 ));
             }
         }
@@ -959,12 +1000,14 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let picture = self.images.get(&key).cloned();
+        let preview = wanted_url_for(
+            message,
+            &key,
+            self.pref_on("animate_gifs", true) && !super::motion::reduced(),
+        );
+        let no_preview = preview.is_none() && picture.is_none();
         if picture.is_none()
-            && let Some(url) = wanted_url_for(
-                message,
-                &key,
-                self.pref_on("animate_gifs", true) && !super::motion::reduced(),
-            )
+            && let Some(url) = preview
         {
             self.images.want(key.clone(), url);
         }
@@ -972,6 +1015,7 @@ impl Root {
         let item = super::lightbox::items_of(message)
             .into_iter()
             .find(|item| item.key == key);
+        let offer_external = playable && no_preview && item.is_some();
         let filename_tip = item
             .as_ref()
             .filter(|item| !item.is_video && playable)
@@ -1045,6 +1089,12 @@ impl Root {
                         .into_any_element()
                 }
             }))
+            .when(offer_external, |this| {
+                this.flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().text_size(px(12.)).child("Load external media"))
+            })
             // The same Image component draws an embed's picture: one that did not load shows its error state
             // instead of an empty box.
             .when(
@@ -1081,9 +1131,12 @@ impl Root {
         let video = embed.video.as_ref()?;
         let key = image_key(message.id, index, "thumbnail");
         let force_external = video.width > 6016 || video.height > 3384;
-        if playable && let Some(proxy_url) = video.proxy_url.as_ref().filter(|_| !force_external) {
+        if playable
+            && !force_external
+            && let Some(proxy_url) = automatic_media_src(video)
+        {
             let menu_url = video.url.clone();
-            let menu_src = proxy_url.clone();
+            let menu_src = proxy_url.to_owned();
             return Some(
                 div()
                     .on_mouse_up(
@@ -1101,7 +1154,7 @@ impl Root {
                     .child(self.render_media_player(
                         super::video_player::PlayerSpec {
                             key: format!("embed:{}:{index}", message.id),
-                            src: proxy_url.clone(),
+                            src: proxy_url.to_owned(),
                             width: size.0.max(150.0),
                             height: size.1.max(144.0),
                             aspect_size: (video.width.max(1), video.height.max(1)),
@@ -1597,6 +1650,41 @@ impl Root {
         }
     }
 
+    fn external_player(
+        &self,
+        key: String,
+        url: String,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let width = self.content_width.clamp(300., 400.);
+        if self.provider_playing(&key) {
+            let anchor = super::provider_player::ANCHOR;
+            return div()
+                .relative()
+                .w(px(width))
+                .h(px(height))
+                .children(self.web_frame_still(anchor))
+                .child(self.web_frames.probe(anchor.to_owned(), None))
+                .into_any_element();
+        }
+        div()
+            .id(SharedString::from(format!("external-player:{key}")))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .px(px(12.))
+            .h(px(40.))
+            .w(px(width))
+            .rounded(px(4.))
+            .bg(color("--background-base-low"))
+            .child("Load external player")
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.provider_play(key.clone(), url.clone(), cx)),
+            )
+            .into_any_element()
+    }
+
     fn embed(
         &self,
         message: &Message,
@@ -1606,11 +1694,10 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let message_id = message.id;
-        // 265705: a Spotify link is Spotify's own player, not a card.
         if let Some((url, height)) = super::web_frames::spotify_frame(embed)
             .or_else(|| super::plugin_hooks::tidal_embeds::tidal_frame(embed))
         {
-            return Some(self.web_frame_box(format!("{message_id}:{index}"), url, height));
+            return Some(self.external_player(format!("{message_id}:{index}"), url, height, cx));
         }
         let hide_media = self.embed_media_hidden();
         let reason = self.embed_obscure_reason(message, embed);
@@ -1678,19 +1765,23 @@ impl Root {
         if let Some(author) = &embed.author {
             has_content = true;
             let icon_key = image_key(message_id, index, "author");
-            let picture = embed.author_icon.as_ref().map(|author| {
-                let pic = self.images.get(&icon_key).cloned();
-                if pic.is_none() {
-                    self.images.want(
-                        icon_key.clone(),
-                        icon_url(
-                            author,
-                            self.pref_on("animate_gifs", true) && !super::motion::reduced(),
-                        ),
-                    );
-                }
-                pic
-            });
+            let picture = embed
+                .author_icon
+                .as_deref()
+                .filter(|url| discord_media_url(url))
+                .map(|author| {
+                    let pic = self.images.get(&icon_key).cloned();
+                    if pic.is_none() {
+                        self.images.want(
+                            icon_key.clone(),
+                            icon_url(
+                                author,
+                                self.pref_on("animate_gifs", true) && !super::motion::reduced(),
+                            ),
+                        );
+                    }
+                    pic
+                });
             column = column.child(
                 div()
                     .mt(px(8.))
@@ -2036,7 +2127,7 @@ impl Root {
         let icon = embed
             .footer_icon
             .as_deref()
-            .filter(|icon| !icon.is_empty())
+            .filter(|url| discord_media_url(url))
             .map(|footer| {
                 let pic = self.images.get(&icon_key).cloned();
                 if pic.is_none() {
@@ -2137,7 +2228,7 @@ mod tests {
                 "url": "https://example.com/loop.GIF?key=value",
                 "thumbnail": {
                     "url": "https://example.com/loop.GIF?key=value",
-                    "proxy_url": "https://media.example/preview.webp?format=webp",
+                    "proxy_url": "https://images-ext-1.discordapp.net/preview.webp?format=webp",
                     "width": 360,
                     "height": 300
                 }
@@ -2148,8 +2239,29 @@ mod tests {
             wanted(&message, true),
             vec![(
                 image_key(message.id, 0, "image"),
-                "https://media.example/preview.webp?width=360&height=300".to_owned()
+                "https://images-ext-1.discordapp.net/preview.webp?width=360&height=300".to_owned()
             )]
+        );
+    }
+
+    #[test]
+    fn external_thumbnails_and_icons_do_not_autoload() {
+        let message = Message::from_value(&json!({
+            "id": "1438000000000000000", "channel_id": "5", "content": "https://example.com",
+            "timestamp": "2026-11-11T08:28:00+00:00",
+            "author": {"id": "1", "username": "u"},
+            "embeds": [{
+                "type": "rich", "title": "Video",
+                "image": {"url": "https://example.com/image.png", "width": 100, "height": 100},
+                "author": {"name": "Author", "proxy_icon_url": "https://example.com/icon.png"},
+                "footer": {"text": "Footer", "proxy_icon_url": "https://example.com/footer.png"}
+            }]
+        }))
+        .unwrap();
+        assert!(wanted(&message, false).is_empty());
+        assert_eq!(
+            viewer_pictures(message.id, 0, &message.embeds[0])[0].1.url,
+            "https://example.com/image.png"
         );
     }
 

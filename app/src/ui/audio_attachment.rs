@@ -559,6 +559,7 @@ impl Root {
         let visualiser = self.better_audio_player(&key);
         let over_hub = self.voice_hub.clone();
         let over_url = proxy_url.to_owned();
+        let preload = playable && super::embed::discord_media_url(proxy_url);
         div()
             .id(("embed-audio-card", salt))
             .parity("embed-audio")
@@ -572,7 +573,7 @@ impl Root {
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(color("--background-base-lower"))
-            .when(playable, move |this| {
+            .when(preload, move |this| {
                 this.on_hover(move |hovered, window, _| {
                     let mut hub = over_hub.borrow_mut();
                     if *hovered {

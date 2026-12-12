@@ -25,7 +25,7 @@ use super::Root;
 use dc_webhost::{Area, Placement, Placer, WebHost};
 use gpui::{
     AnyElement, Bounds, Context, EntityId, Hitbox, HitboxBehavior, IntoElement, Pixels, Point,
-    Window, WindowId, canvas, div, point, prelude::*, px,
+    Window, WindowId, canvas, point, prelude::*, px,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -790,19 +790,6 @@ impl Root {
     #[cfg(feature = "capture")]
     pub(crate) fn script_chat_viewport(&self) -> gpui::Bounds<gpui::Pixels> {
         self.list.viewport_bounds()
-    }
-
-    /// The box a frame is drawn over: `maxWidth 400, minWidth 300, width 100%` and the frame's height.
-    pub(super) fn web_frame_box(&self, key: String, url: String, height: f32) -> AnyElement {
-        let width = self.content_width.clamp(300., 400.);
-        let anchor = format!("webframe:{key}");
-        div()
-            .relative()
-            .w(px(width))
-            .h(px(height))
-            .children(self.web_frame_still(&anchor))
-            .child(self.web_frames.probe(anchor, Some(url)))
-            .into_any_element()
     }
 
     /// What a box draws while its view is away for a layer over it: the page as the view last showed it, when it gave

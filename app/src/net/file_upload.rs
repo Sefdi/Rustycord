@@ -111,6 +111,7 @@ pub async fn run_upload_batch(
     let plain = dc_http::plain::client();
     let total_files = sources.len();
     let mut urls = Vec::new();
+    let mut used_services = Vec::new();
     let mut error_msg: Option<String> = None;
     let mut cancelled = false;
 
@@ -165,10 +166,16 @@ pub async fn run_upload_batch(
             }
         };
 
-        let order = build_upload_order(&cfg, &filename);
+        let order = match build_upload_order(&cfg, &filename) {
+            Ok(order) => order,
+            Err(error) => {
+                error_msg = Some(error);
+                break;
+            }
+        };
         let total_attempts = order.len();
         let mut attempted = Vec::new();
-        let mut uploaded_url: Option<String> = None;
+        let mut uploaded = None;
         let mut last_err = "Unknown error".to_owned();
 
         for (a_idx, service) in order.into_iter().enumerate() {
@@ -182,7 +189,7 @@ pub async fn run_upload_batch(
                 format!("Uploading via {}...", service.label())
             } else {
                 format!(
-                    "Retrying with {} ({attempt}/{total_attempts})...",
+                    "Retrying with fallback service {} ({attempt}/{total_attempts})...",
                     service.label()
                 )
             };
@@ -217,7 +224,7 @@ pub async fn run_upload_batch(
 
             match res {
                 Ok(u) => {
-                    uploaded_url = Some(u);
+                    uploaded = Some((u, service.label()));
                     break;
                 }
                 Err(e) => {
@@ -246,16 +253,16 @@ pub async fn run_upload_batch(
         if cancelled {
             break;
         }
-        match uploaded_url {
-            Some(raw_url) => {
+        match uploaded {
+            Some((raw_url, service_label)) => {
                 let final_url = finalize_uploaded_url(&cfg, &raw_url);
                 urls.push(final_url);
+                if !used_services.contains(&service_label) {
+                    used_services.push(service_label);
+                }
             }
             None => {
-                error_msg = Some(format!(
-                    "All upload services failed. Last error: {last_err}. Tried: {}",
-                    attempted.join(", ")
-                ));
+                error_msg = Some(format!("{}: {last_err}", attempted.join(", ")));
                 break;
             }
         }
@@ -300,6 +307,11 @@ pub async fn run_upload_batch(
         return;
     }
 
+    let status = if used_services.is_empty() {
+        "Upload successful.".to_owned()
+    } else {
+        format!("Uploaded via {}.", used_services.join(", "))
+    };
     emit_progress(
         &updates,
         batch_id,
@@ -308,7 +320,7 @@ pub async fn run_upload_batch(
             attempt: 1,
             total_attempts: 1,
             percent: 100,
-            status: "Upload successful.",
+            status: &status,
             ..ProgressPayload::default()
         },
     );

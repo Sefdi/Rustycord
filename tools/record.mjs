@@ -9,13 +9,22 @@ import { PRELUDE } from './webpack.mjs';
 const args = process.argv.slice(2);
 const [name, seconds] = args;
 if (!name || !seconds) throw new Error('usage: record.mjs <name> <seconds> [--reidentify] [--script <file>]');
+if (!/^[\w-]{1,80}$/.test(name)) throw new Error('invalid recording name');
 const reidentify = args.includes('--reidentify');
 const scriptIndex = args.indexOf('--script');
 const script = scriptIndex >= 0 ? readFileSync(args[scriptIndex + 1], 'utf8') : null;
 
-const SECRET_HEADERS = /^(authorization|cookie|set-cookie|x-fingerprint)$/i;
+const SECRET_HEADERS = /authorization|cookie|token|api[-_]?key|fingerprint|secret|session|location|referer/i;
 // Request bodies can carry tokens too (the analytics token in /science): redact every token-like key.
-const SECRET_KEYS = /^(token|auth_token|analytics_token|session_token|password|mfa_ticket|ticket)$/i;
+const SECRET_KEYS = /token|password|passphrase|credential|captcha|ticket|secret|authorization|cookie|api[-_]?key/i;
+const TOKEN_SHAPE = /mfa\.[\w-]{20,}|[\w-]{24,}\.[\w-]{6}\.[\w-]{25,}/;
+const cleanUrl = (value) => {
+  const url = new URL(value);
+  return url.origin + url.pathname.replace(
+    /(\/(?:webhooks|interactions)\/\d+\/)([^/]+)/gi,
+    '$1<redacted>',
+  );
+};
 const cleanBody = (body) => {
   if (body == null) return null;
   try {
@@ -45,7 +54,7 @@ page.on('Network.requestWillBeSent', ({ requestId, request, type }) => {
   if (!/\/api\/v\d+\//.test(request.url)) return;
   requests.set(requestId, {
     method: request.method,
-    url: request.url,
+    url: cleanUrl(request.url),
     type,
     requestHeaders: cleanHeaders(request.headers),
     postData: cleanBody(request.postData ?? null),
@@ -68,14 +77,14 @@ page.on('Network.loadingFinished', ({ requestId }) => {
     page
       .send('Network.getResponseBody', { requestId })
       .then(({ body, base64Encoded }) => {
-        if (!base64Encoded) entry.responseBody = body ? (cleanBody(body) === '<non-json body omitted>' ? body : cleanBody(body)) : body;
+        if (!base64Encoded) entry.responseBody = cleanBody(body);
       })
       .catch(() => {}),
   );
 });
 
 await page.evaluate(`(() => { ${PRELUDE}
-  const SECRET = /^(token|auth_token|analytics_token|session_token|password|mfa_ticket|ticket)$/i;
+  const SECRET = ${SECRET_KEYS};
   const redact = v => {
     if (Array.isArray(v)) return v.map(redact);
     if (v && typeof v === 'object') {
@@ -107,14 +116,9 @@ await page.evaluate(`window.__gc.frames = []`);
 page.close();
 
 const file = join(out, `${name}.json`);
-writeFileSync(file, JSON.stringify({ rest: [...requests.values()], frames }, null, 1));
-
-const text = readFileSync(file, 'utf8');
-const leak = /(mfa\.[\w-]{20,}|[\w-]{24,}\.[\w-]{6}\.[\w-]{25,})/.exec(text);
-if (leak) {
-  writeFileSync(file, '');
-  throw new Error('token-shaped string found, recording discarded');
-}
+const text = JSON.stringify({ rest: [...requests.values()], frames }, null, 1);
+if (TOKEN_SHAPE.test(text)) throw new Error('token-shaped string found, recording discarded');
+writeFileSync(file, text, { mode: 0o600 });
 const events = {};
 for (const frame of frames) {
   const key = frame.dir === 'in' ? frame.event : `op${frame.op}`;

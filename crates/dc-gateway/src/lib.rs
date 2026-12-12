@@ -26,6 +26,7 @@ pub fn set_json_encoding(enabled: bool) {
 }
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -43,8 +44,19 @@ const AUTHENTICATION_FAILED: u16 = 4004;
 const CLOSE_RECONNECT: u16 = 4000;
 const MAX_FAILS_BEFORE_RESET: u32 = 4;
 const MAX_PENDING_SENDS: usize = 64;
+const MAX_FRAME_BYTES: usize = 16 << 20;
+const MAX_MESSAGE_BYTES: usize = 32 << 20;
+const REPLAY_GATEWAY: &str = "wss://replay-gateway.invalid";
 
 type Socket = WebSocketStream<dc_http::Upgraded>;
+
+#[derive(Debug, thiserror::Error)]
+enum ConnectError {
+    #[error("invalid local gateway replay endpoint")]
+    InvalidReplayEndpoint,
+    #[error(transparent)]
+    Socket(#[from] dc_http::chromium::SocketError),
+}
 
 #[derive(Debug)]
 pub enum Event {
@@ -160,6 +172,42 @@ struct Session {
     /// reads "lasted 2 minutes" for a call that ended at once).
     voice: Option<serde_json::Value>,
     socket_json: bool,
+}
+
+fn valid_resume_gateway(url: &str) -> bool {
+    let Ok(uri) = url.parse::<Uri>() else {
+        return false;
+    };
+    if uri.scheme_str() != Some("wss")
+        || uri.query().is_some()
+        || url.contains(['@', '#'])
+        || uri.path() != "/"
+        || (uri.port().is_some() && uri.port_u16() != Some(443))
+    {
+        return false;
+    }
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "gateway.discord.gg"
+        || host
+            .strip_prefix("gateway-")
+            .and_then(|region| region.strip_suffix(".discord.gg"))
+            .is_some_and(|region| {
+                !region.is_empty()
+                    && region
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+}
+
+fn local_gateway_replay(url: &str) -> bool {
+    url.parse::<Uri>().is_ok_and(|uri| {
+        matches!(uri.scheme_str(), Some("ws" | "wss"))
+            && !url.contains('@')
+            && uri.host().is_some_and(dc_http::chromium::is_loopback_host)
+    })
 }
 
 fn gateway_url_for(base: &str, json: bool) -> String {
@@ -291,24 +339,27 @@ impl Session {
 
     /// The socket the web app's page opens: Chromium's handshake and upgrade headers (`dc_http::chromium`), from
     /// the page's origin, with its user agent and language.
-    async fn connect(&mut self) -> Result<Socket, dc_http::chromium::SocketError> {
+    async fn connect(&mut self) -> Result<Socket, ConnectError> {
         let base = self.resume_url.as_deref().unwrap_or(pin::GATEWAY_ENDPOINT);
         let json = JSON_ENCODING.load(Ordering::Relaxed);
         self.socket_json = json;
         let url = gateway_url_for(base, json);
         info!("gateway connecting to {base}");
         dc_proto::replay::record_gateway_send("connect", None, &Value::Null);
-        let url = dc_proto::replay::rewrite(&url);
+        let target = dc_proto::replay::rewrite(&url);
+        if (target.as_ref() != url || base == REPLAY_GATEWAY) && !local_gateway_replay(&target) {
+            return Err(ConnectError::InvalidReplayEndpoint);
+        }
         let config = WebSocketConfig::default()
-            .max_message_size(None)
-            .max_frame_size(None);
-        dc_http::chromium::websocket(
-            url.as_ref(),
+            .max_message_size(Some(MAX_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_FRAME_BYTES));
+        Ok(dc_http::chromium::websocket(
+            target.as_ref(),
             pin::WEBAPP_ORIGIN,
             &self.config.identity.system.locale,
             config,
         )
-        .await
+        .await?)
     }
 
     async fn send(
@@ -391,7 +442,12 @@ impl Session {
                 self.session_id = data["session_id"].as_str().map(str::to_owned);
                 self.resume_url = data["resume_gateway_url"]
                     .as_str()
-                    .map(|url| url.trim_end_matches('/').to_owned());
+                    .filter(|url| {
+                        valid_resume_gateway(url)
+                            || (*url == REPLAY_GATEWAY
+                                && local_gateway_replay(&dc_proto::replay::rewrite(url)))
+                    })
+                    .map(str::to_owned);
                 self.config.state.qos_derived = data["qos_token"].as_str().map(str::to_owned);
                 self.backoff.succeed();
             }
@@ -799,6 +855,23 @@ mod tests {
             gateway_url_for("wss://gateway-us-east1-d.discord.gg/", true),
             "wss://gateway-us-east1-d.discord.gg/?encoding=json&v=9&compress=zstd-stream"
         );
+    }
+
+    #[test]
+    fn resume_gateway_requires_an_official_websocket_endpoint() {
+        assert!(valid_resume_gateway("wss://gateway.discord.gg"));
+        assert!(valid_resume_gateway("wss://gateway-us-east1-d.discord.gg/"));
+        assert!(valid_resume_gateway(
+            "wss://gateway-us-east1-d.discord.gg:443/"
+        ));
+        assert!(!valid_resume_gateway("ws://gateway.discord.gg/"));
+        assert!(!valid_resume_gateway("wss://media.discordapp.net/"));
+        assert!(!valid_resume_gateway("wss://gateway.discord.gg:80/"));
+        assert!(!valid_resume_gateway("wss://gateway.discord.gg/?v=8"));
+        assert!(!valid_resume_gateway(REPLAY_GATEWAY));
+        assert!(local_gateway_replay(
+            "ws://127.0.0.1:4100/gateway.discord.gg/"
+        ));
     }
 
     #[test]

@@ -584,7 +584,7 @@ impl Root {
         if !supported_dimensions(video.width, video.height) {
             return None;
         }
-        let url = video.src();
+        let url = super::embed::automatic_media_src(video)?;
         // The clip is drawn at its poster's size (`eh` in module 265705 passes the thumbnail's).
         let (width, height) = super::embed_layout::gifv_size(embed)?;
         let key = key(message, index, url);

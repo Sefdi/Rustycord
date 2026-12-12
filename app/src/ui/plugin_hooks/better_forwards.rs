@@ -1,16 +1,6 @@
-//! BetterForwards (Equicord `src/equicordplugins/betterForwards`, GPL-3.0-or-later). In the forward dialog, a message
-//! with attachments or embeds gets "Forward everything" (on by default, with the tooltip that the text is not forwarded
-//! without it) and, in place of the preview's file line, pickers of its attachments (a tag each, with its kind's icon)
-//! and of its embeds (each embed's title over a tag per embed and per extra picture): with "Forward everything" off the
-//! forward keeps only what is chosen (`forward_only`). `resendOnFail` sends a forward that failed again as text
-//! (`forwardPreface` before each line, the links of the files five to a message, the note last) instead of the Forward
-//! Failed dialog; `dontFollowForwards` stays in the channel after forwarding to one place unless Shift is held on Send;
 //! `selfForward` lists the current channel too. A forwarded message's footer becomes the original's: its server's
 //! picture and name when it is another server (a press opens the server's profile card), its channel's picture and
 //! name (a press goes to the message), and its time. Not part of the pinned client.
-//!
-//! The NSFW bypass of `resendOnFail` (`MESSAGE_FORWARDING_NSFW_NOT_ALLOWED`) has nothing to bypass: the base forward
-//! dialog does not refuse an age-restricted source yet.
 //!
 //! GAP: the server name's fallback picture from the public widget banner (`widget.png`): the name is shown without it.
 //! The profile card opens beside the name, where the original's popout opens above it.
@@ -41,8 +31,6 @@ thread_local! {
     static CHOICE: RefCell<Choice> = RefCell::new(Choice::default());
     /// `setShift`: Shift was held on the last press of Send.
     static SHIFT: Cell<bool> = const { Cell::new(false) };
-    /// The note of the batch in flight, for the text a failed forward is sent again as.
-    static NOTE: RefCell<String> = const { RefCell::new(String::new()) };
     /// The tag under the pointer.
     static HOVERED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -193,11 +181,10 @@ impl Root {
 
     /// The forward with this nonce keeps only what is chosen (`forward_only`, the empty choice sent as attachment
     /// `0`, the embed indices in order).
-    pub(in crate::ui) fn better_forwards_sending(&self, nonce: &str, note: &str) {
+    pub(in crate::ui) fn better_forwards_sending(&self, nonce: &str) {
         if !on() {
             return;
         }
-        NOTE.with(|kept| *kept.borrow_mut() = note.to_owned());
         let choice = CHOICE.with(|choice| choice.borrow().clone());
         if !choice.picked {
             return;
@@ -209,50 +196,6 @@ impl Root {
         }
         embeds.sort_unstable();
         crate::plugins::better_forwards::set(nonce, attachments, embeds);
-    }
-
-    /// `resendOnFail`: the failed places get the message again as text, and no Forward Failed dialog. True when it
-    /// took the failure.
-    pub(in crate::ui) fn better_forwards_failed(
-        &mut self,
-        message: &Message,
-        failed: &[Id],
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !on() || !flag("resendOnFail") {
-            return false;
-        }
-        let preface =
-            crate::plugins::with(|state| match state.value(ID, "forwardPreface").as_str() {
-                Some("-#") => "-#",
-                _ => ">",
-            });
-        let source = content_of(message);
-        let choice = CHOICE.with(|choice| choice.borrow().clone());
-        let urls: Vec<String> = source
-            .attachments
-            .iter()
-            .filter(|attachment| {
-                !(choice.picked && choice.message == message.id)
-                    || choice.attachments.contains(&attachment.id)
-            })
-            .map(|attachment| attachment.url.clone())
-            .collect();
-        let note = NOTE.with(|note| note.borrow().clone());
-        let texts = crate::plugins::better_forwards::resend_texts(
-            preface,
-            message.channel_id,
-            &source.content,
-            &urls,
-            &note,
-        );
-        for channel in failed {
-            for text in &texts {
-                self.start_local_text(*channel, text.clone());
-            }
-        }
-        cx.notify();
-        true
     }
 
     /// A tag of a `TagGroup` (size sm): selectable, greyed while "Forward everything" is on.

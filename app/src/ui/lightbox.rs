@@ -124,14 +124,20 @@ pub(super) fn items_of(message: &Message) -> Vec<Item> {
         .collect();
     for (index, embed) in message.embeds.iter().enumerate() {
         for (key, image) in super::embed::viewer_pictures(message.id, index, embed) {
-            let base = image.proxy_url.clone().unwrap_or_else(|| image.url.clone());
+            let base = super::embed::automatic_media_src(&image)
+                .unwrap_or_else(|| image.src())
+                .to_owned();
             let is_gifv = embed.kind == "gifv";
             let gifv_video = is_gifv.then_some(embed.video.as_ref()).flatten();
             let gifv_src = gifv_video
                 .filter(|video| {
                     super::inline_video::supported_dimensions(video.width, video.height)
                 })
-                .map(|video| video.src().to_owned());
+                .map(|video| {
+                    super::embed::automatic_media_src(video)
+                        .unwrap_or_else(|| video.src())
+                        .to_owned()
+                });
             let animated = is_gifv || image.is_animated();
             let favorite = if is_gifv {
                 gifv_video.or(Some(&image)).map(|media| {
@@ -679,7 +685,8 @@ impl Root {
             false,
             self.viewport,
             super::media_image::pixel_ratio(),
-        ) {
+        ) && super::embed::discord_media_url(&url)
+        {
             self.request_image(fetch_key, url);
         }
     }
@@ -721,6 +728,7 @@ impl Root {
                     self.viewport,
                     dpr,
                 )
+                .filter(|(_, url)| *delta == 0 || super::embed::discord_media_url(url))
             })
             .collect();
         for (key, url) in wanted {

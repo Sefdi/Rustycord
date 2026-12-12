@@ -28,64 +28,12 @@ pub(crate) fn take(nonce: &str) -> Option<(Vec<String>, Vec<usize>)> {
         .remove(nonce)
 }
 
-/// The text a failed forward is sent again as (`sendForward`): the source channel and the text, each line after the
-/// preface, then the attachments' links five to a message, the note after the last.
-pub(crate) fn resend_texts(
-    preface: &str,
-    source_channel: u64,
-    content: &str,
-    attachment_urls: &[String],
-    note: &str,
-) -> Vec<String> {
-    let line = format!("\n{preface} ");
-    let prefix = format!(
-        "{line}*Forwarded from <#{source_channel}>*{line}{}",
-        content.trim().replace('\n', &line)
-    );
-    let suffix = if note.trim().is_empty() {
-        String::new()
-    } else {
-        format!("\n{}", note.trim())
-    };
-    if attachment_urls.is_empty() {
-        return vec![prefix + &suffix];
-    }
-    attachment_urls
-        .chunks(5)
-        .enumerate()
-        .map(|(index, group)| {
-            let mut text = if index == 0 {
-                format!("{prefix}{line}Attachments:{line}")
-            } else {
-                line.clone()
-            };
-            text.push_str(&group.join(&line));
-            if (index + 1) * 5 >= attachment_urls.len() {
-                text.push_str(&suffix);
-            }
-            text
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn resends_read_as_the_original_writes_them() {
-        assert_eq!(
-            resend_texts(">", 7, "hi\nthere", &[], "note"),
-            ["\n> *Forwarded from <#7>*\n> hi\n> there\nnote"]
-        );
-        let urls: Vec<String> = (1..=6).map(|n| format!("u{n}")).collect();
-        let texts = resend_texts("-#", 7, "x", &urls, "");
-        assert_eq!(texts.len(), 2);
-        assert_eq!(
-            texts[0],
-            "\n-# *Forwarded from <#7>*\n-# x\n-# Attachments:\n-# u1\n-# u2\n-# u3\n-# u4\n-# u5"
-        );
-        assert_eq!(texts[1], "\n-# u6");
+    fn attachment_choices_can_be_taken_once_by_nonce() {
         set("n1", vec!["0".into()], vec![]);
         assert_eq!(take("n1"), Some((vec!["0".to_owned()], vec![])));
         assert_eq!(take("n1"), None);
