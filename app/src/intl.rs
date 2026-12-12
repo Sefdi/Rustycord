@@ -122,6 +122,17 @@ fn primary_stack(code: &str) -> &'static [&'static str] {
     }
 }
 
+const SYMBOL_FALLBACK: &str = "Lucida Sans Unicode";
+
+fn fallback_families(code: &str) -> Vec<String> {
+    primary_stack(code)
+        .iter()
+        .copied()
+        .chain([SYMBOL_FALLBACK])
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The fallback families of the interface font in the current locale, for the root text style.
 pub fn font_fallbacks() -> gpui::FontFallbacks {
     static MADE: Mutex<Option<(&'static str, gpui::FontFallbacks)>> = Mutex::new(None);
@@ -132,12 +143,7 @@ pub fn font_fallbacks() -> gpui::FontFallbacks {
     match &*made {
         Some((known, fallbacks)) if *known == code => fallbacks.clone(),
         _ => {
-            let fallbacks = gpui::FontFallbacks::from_fonts(
-                primary_stack(code)
-                    .iter()
-                    .map(|family| (*family).to_owned())
-                    .collect(),
-            );
+            let fallbacks = gpui::FontFallbacks::from_fonts(fallback_families(code));
             *made = Some((code, fallbacks.clone()));
             fallbacks
         }
@@ -1022,6 +1028,13 @@ mod guard {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn box_drawing_falls_back_to_lucida_sans_unicode_after_the_locale_stack() {
+        let families = super::fallback_families("ru");
+        assert_eq!(families.first().map(String::as_str), Some("Noto Sans"));
+        assert_eq!(families.last().map(String::as_str), Some("Lucida Sans Unicode"));
+    }
+
     /// Every literal of the adopted files that an en-US message reads goes through `tr` / `t!`: a new one added
     /// without fails here, so the adoption does not rot.
     #[test]
