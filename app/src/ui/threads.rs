@@ -10,7 +10,7 @@ use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
 use crate::ui::motion::Posed as _;
-use dc_state::{Id, Thread};
+use dc_state::{Guild, Id, Thread};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, Window,
     deferred, div, img, prelude::*, px,
@@ -126,6 +126,22 @@ pub(super) fn short_ago(milliseconds: i64) -> String {
     }
 }
 
+/// Which threads a channel row lists: `o || d || (!category.isCollapsed && !isMuted) ? relevant : unread` (module
+/// 791513 `eA.computeState`), where `selected` is the channel, its call or one of its threads being open; a pinned
+/// channel always lists the relevant ones (`ef.computeState`).
+pub(super) fn sidebar_thread_source(
+    pinned: bool,
+    selected: bool,
+    category_collapsed: bool,
+    muted: bool,
+) -> dc_state::thread_list::Source {
+    if pinned || selected || (!category_collapsed && !muted) {
+        dc_state::thread_list::Source::Relevant
+    } else {
+        dc_state::thread_list::Source::Unread
+    }
+}
+
 impl Root {
     /// `Update::Fetched`: the `members` of a message search (`SEARCH_MESSAGES_SUCCESS`, the body itself) and of a
     /// forum's thread search (`LOAD_ARCHIVED_THREADS_SUCCESS` / `LOAD_THREADS_SUCCESS`, in the report's `body`) are
@@ -170,7 +186,14 @@ impl Root {
         let Some(guild) = self.current_guild() else {
             return Vec::new();
         };
+        self.sidebar_threads_in(guild, parent)
+    }
+
+    /// [`Self::sidebar_threads`] for a channel of `guild`. A pinned channel lists every relevant thread, muted or not,
+    /// whatever its category (`ef.computeState` of module 791513).
+    pub(super) fn sidebar_threads_in(&self, guild: &Guild, parent: Id) -> Vec<Thread> {
         let now = chrono::Utc::now();
+        let pinned = self.sidebar_pinned(guild.id, parent);
         let open = self.channel.and_then(|channel| {
             guild
                 .threads
@@ -196,20 +219,19 @@ impl Root {
             .as_ref()
             .is_some_and(|call| call.channel == parent);
         let parent_selected = self.channel == Some(parent) || voice_here;
-        // `o || d || (!category.isCollapsed && !isMuted) ? relevant : unread` (module 791513 `eA.computeState`).
-        let source = if parent_selected || open.is_some() || (!category_collapsed && !parent_muted)
-        {
-            dc_state::thread_list::Source::Relevant
-        } else {
-            dc_state::thread_list::Source::Unread
-        };
+        let source = sidebar_thread_source(
+            pinned,
+            parent_selected || open.is_some(),
+            category_collapsed,
+            parent_muted,
+        );
         let ids = dc_state::thread_list::sidebar_threads(&dc_state::thread_list::Query {
             threads: &guild.threads,
             parent,
             source,
             selected_thread: open,
             parent_selected,
-            hide_muted: self.hide_muted(guild.id),
+            hide_muted: !pinned && self.hide_muted(guild.id),
             standing: |thread: &Thread| dc_state::thread_list::Standing {
                 has_unread: self.stores.is_unread(thread.id),
                 mentions: self.stores.read_states.mentions(thread.id),
@@ -404,10 +426,12 @@ impl Root {
             .collect()
     }
 
-    /// `container_reDhww`: a joined, active thread under its channel: the 10x19 spine 24px in, the link 36px in, the row the sidebar's full 294px.
+    /// `container_reDhww`: a joined, active thread under its channel: the 10x19 spine 24px in, the link 36px in,
+    /// right edge aligned with sibling channel rows (`sidebar_row_width() + 8.0`, 294px at default 303px sidebar).
     pub(super) fn thread_rows(&self, parent: Id, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let threads = self.sidebar_threads(parent);
         let count = threads.len();
+        let row_width = self.sidebar_row_width() + 8.;
         let now = chrono::Utc::now();
         let parent_nsfw = self
             .current_guild()
@@ -419,6 +443,7 @@ impl Root {
             .map(|(index, thread)| {
                 let selected = self.channel == Some(thread.id);
                 let id = thread.id;
+                let parent = thread.parent_id;
                 let guild = self.guild;
                 let mentions = self.stores.read_states.mentions(id);
                 let unread = !thread.is_muted(now) && self.stores.is_unread(id);
@@ -436,7 +461,7 @@ impl Root {
                         }),
                     )
                     .relative()
-                    .w(px(294.))
+                    .w(px(row_width))
                     .h(px(34.))
                     .when(unread && !selected, |this| {
                         this.child(
@@ -496,7 +521,13 @@ impl Root {
                                 } else {
                                     color("--channels-default")
                                 })
-                                .child(div().flex_1().truncate().child(thread.name.clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .child(thread.name.clone()),
+                                )
                                 .children(self.channel_badges_for_thread(&thread, parent_nsfw, cx))
                                 .children(
                                     super::unread_badges::animated_number(
@@ -517,11 +548,15 @@ impl Root {
                                 ),
                         ),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(guild) = guild {
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        if event.modifiers().shift {
+                            this.open_thread_full_view(id, cx);
+                        } else if this.channel == Some(parent) && this.threads_split_view() {
+                            this.open_thread_in_split_view(id, cx);
+                        } else if let Some(guild) = guild {
                             this.select(guild, Some(id));
+                            cx.notify();
                         }
-                        cx.notify();
                     }))
                     .into_any_element()
             })
@@ -555,9 +590,9 @@ impl Root {
             style.size = 14.;
             style.line_height = 18.;
             style.font.weight = FontWeight(400.);
-            style.text = super::hsla("--input-text-default");
-            style.caret = super::hsla("--input-text-default");
-            style.placeholder = super::hsla("--input-placeholder-text-default");
+            style.text = "--input-text-default".into();
+            style.caret = "--input-text-default".into();
+            style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_placeholder(dc_intl::tr("Search for Thread Name").to_owned());
             editor
@@ -861,6 +896,17 @@ impl Root {
         cx.notify();
     }
 
+    /// Capture only: the New Thread panel beside the open channel, as the threads popout's Create button opens it.
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) -> String {
+        self.open_new_thread(window, cx);
+        if self.new_thread.is_some() {
+            "new-thread: open".to_owned()
+        } else {
+            "new-thread: no channel".to_owned()
+        }
+    }
+
     pub(super) fn open_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(parent) = self.channel else {
             return;
@@ -1017,7 +1063,6 @@ impl Root {
     ) -> AnyElement {
         let id = thread.id;
         let parent = thread.parent_id;
-        let guild = self.guild;
         let has_faces = self
             .stores
             .thread_previews
@@ -1214,20 +1259,21 @@ impl Root {
             .bg(color("--background-surface-higher"))
             .cursor_pointer()
             .flex()
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 this.thread_browser = None;
                 this.thread_modal = false;
                 // From the Threads popout a thread of the channel in view opens beside it (`openThreadAsSidebar`);
-                // from All Active Threads it opens as the channel.
+                // from All Active Threads (or Shift+Click) it opens as the channel.
                 // With Open threads in split view off it opens as the channel too.
-                if !show_channel_name && this.channel == Some(parent) && this.threads_split_view() {
+                if !event.modifiers().shift
+                    && !show_channel_name
+                    && this.channel == Some(parent)
+                    && this.threads_split_view()
+                {
                     this.open_thread_side(id, cx);
                     return;
                 }
-                if let Some(guild) = guild {
-                    this.select(guild, Some(id));
-                }
-                cx.notify();
+                this.open_thread_full_view(id, cx);
             }))
             .on_mouse_up(
                 gpui::MouseButton::Right,
@@ -1514,14 +1560,10 @@ impl Root {
             .occlude()
             .w(px(width))
             .rounded(px(8.))
-            .bg(color("--background-surface-high"))
-            .shadow(vec![gpui::BoxShadow {
-                color: gpui::hsla(0., 0., 0., 0.24),
-                offset: gpui::point(px(0.), px(12.)),
-                blur_radius: px(24.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .bg(super::settings::client_theme::solid(
+                "--background-surface-high",
+            ))
+            .shadow(vec![super::shadow_high()])
             .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
                 if this.press_outside(super::keyboard::Layer::ThreadBrowser, cx)
                     && event.button != gpui::MouseButton::Right
@@ -1711,13 +1753,23 @@ impl Root {
             )
             .child(
                 div()
-                    .id("active-threads-list")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .px(px(24.))
-                    .pt(px(12.))
-                    .children(rows),
+                    .child(
+                        div()
+                            .id("active-threads-list")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.thread_modal_scroll)
+                            .px(px(24.))
+                            .pt(px(12.))
+                            .children(rows),
+                    )
+                    // Module 400954 via `404938.a` `listProps: { fade: true }` (`auto_tqapBM fade_tqapBM`).
+                    .child(super::scrollbar::auto_vertical_fade(
+                        self.thread_modal_scroll.clone(),
+                    )),
             )
             .child(
                 div()
@@ -1756,7 +1808,7 @@ impl Root {
                     .occlude()
                     .absolute()
                     .inset_0()
-                    .bg(pose.dim(gpui::rgba(0x000000b8)))
+                    .bg(pose.dim(color("--background-scrim")))
                     .flex()
                     .items_start()
                     .justify_center()
@@ -1776,6 +1828,7 @@ impl Root {
     /// bottom the thread icon, Thread Name, Private Thread and the first message's composer.
     pub(super) fn new_thread_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let form = self.new_thread.as_ref()?;
+        let themed = super::settings::client_theme::active().is_some();
         let private = form.private;
         let from_message = form.starter.is_some();
         let starter = form.starter.as_ref().map(|message| {
@@ -1824,24 +1877,47 @@ impl Root {
                 .flex_none()
                 .w(px(480.))
                 .h_full()
-                .rounded_tl(px(12.))
-                .border_t_1()
-                .border_l_1()
                 // `container_FrbQJp`: the same border colour as the chat column's and the channel list's, over the
                 // page behind it (the capture's border pixels are the colour over the page, not over the panel).
+                .when(!themed, |panel| {
+                    panel.rounded_tl(px(12.)).border_t_1().border_l_1()
+                })
                 .border_color(color("--background-mod-subtle"))
                 .relative()
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .rounded_tl(px(11.))
-                        .bg(color("--background-base-lower")),
-                )
+                // Under a colour theme nothing covers the window's gradient behind the panel: the panel is
+                // `--background-gradient-app-frame` (189908), and so is the window around its rounded corner
+                // (`.bg_Fd0FEH`), so the fill is square and the border with its corner is laid over it.
+                .when(themed, |panel| {
+                    panel
+                        .pt(px(1.))
+                        .pl(px(1.))
+                        .when_some(
+                            super::settings::client_theme::app_frame_layer(),
+                            |panel, frame| panel.bg(frame),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded_tl(px(12.))
+                                .border_t_1()
+                                .border_l_1()
+                                .border_color(color("--background-mod-subtle")),
+                        )
+                })
+                .when(!themed, |panel| {
+                    panel.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .rounded_tl(px(11.))
+                            .bg(color("--background-base-lower")),
+                    )
+                })
                 .child(
                     div()
                         .h(px(49.))

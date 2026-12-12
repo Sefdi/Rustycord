@@ -22,6 +22,7 @@
 //! answers. `RUSTYCORD_ALLOW_AUTHORIZE` lifts that for a deliberate run.
 
 use super::Root;
+use super::client_theme::solid;
 use super::connection_dialogs::{Dlg, Slide};
 use crate::net::Request;
 use crate::ui::oauth;
@@ -106,6 +107,7 @@ pub(super) fn consent_args(kind: &str) -> Option<oauth::Args> {
         channel_id: None,
         prompt: None,
         integration_type: None,
+        disable_guild_select: false,
     })
 }
 
@@ -439,7 +441,7 @@ impl Root {
                             .rounded(px(12.))
                             .border_1()
                             .border_color(color("--border-subtle"))
-                            .bg(color("--background-surface-high"))
+                            .bg(solid("--background-surface-high"))
                             .shadow_xl()
                             .flex()
                             .flex_col()

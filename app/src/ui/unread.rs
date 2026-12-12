@@ -40,7 +40,7 @@ impl Root {
             .unwrap_or_else(|| dc_state::read_state::snowflake_at(now_ms()))
     }
 
-    fn send_channel_ack(&mut self, channel: Id, message: Id) {
+    pub(super) fn send_channel_ack(&mut self, channel: Id, message: Id) {
         self.stores.read_states.ack_local(channel, message, false);
         super::plugin_hooks::unread_count_badge::on_local_ack(channel, message);
         self.data_revision += 1;
@@ -51,6 +51,71 @@ impl Root {
             mention_count: 0,
             last_viewed: days_since_epoch(now_ms()),
         });
+        // Module 218461 `ack`: a forum post read with every other post opened or older than the forum's ack
+        // (`ACK_FORUM_CHANNEL_NO_UNREAD_POSTS`) reads the forum at its newest post too.
+        if let Some(forum) = self.stores.forum_to_ack_after(channel)
+            && self.has_unread_or_mentions(forum)
+        {
+            let latest = self.ack_target_id(forum);
+            self.send_channel_ack(forum, latest);
+        }
+    }
+
+    /// Module 435470 `V3`: the forum's list on screen acks the forum at the current moment (334738 `hS`) once after
+    /// each channel selection, and again when one of its posts becomes unread past the forum's ack.
+    pub(super) fn ack_shown_forum(&mut self, forum: Id) {
+        let Some(guild) = self.guild else {
+            return;
+        };
+        let wanted = self.forum_can_ack(forum)
+            || self
+                .stores
+                .forum_unread_post_count(guild, forum, chrono::Utc::now())
+                > 0;
+        if !self.forum_ack_turned_on(forum, wanted) {
+            return;
+        }
+        self.forum_acked(forum);
+        self.send_channel_ack(forum, dc_state::read_state::snowflake_at(now_ms()));
+    }
+
+    /// The count module 616740 `sg` shows beside a forum's row, with its colour: "N New" (`GkAbqY`, `text-brand`)
+    /// for posts by others not seen yet when the row is not muted and its unreads count every message, else the
+    /// forum's unread posts (`text-muted`). `None` for any other channel, or when both are zero.
+    pub(super) fn forum_row_count(
+        &self,
+        channel: &dc_state::Channel,
+        muted: bool,
+    ) -> Option<(String, &'static str)> {
+        let guild = self.guild?;
+        if muted || !channel.is_forum() {
+            return None;
+        }
+        let text =
+            |count: u64| super::channel_browser::customize::number_badge_text(count as usize);
+        if self.stores.channel_counts_all_unreads(guild, channel.id) {
+            let new = self
+                .stores
+                .new_thread_count(guild, channel.id, self.channel, now_ms());
+            if new > 0 {
+                let label =
+                    dc_intl::format("GkAbqY", &[("count", dc_intl::Arg::Str(text(new).into()))]);
+                return Some((dc_intl::uppercase(&label), "--text-brand"));
+            }
+        }
+        let unread = self
+            .stores
+            .forum_unread_post_count(guild, channel.id, chrono::Utc::now());
+        (unread > 0).then(|| (text(unread), "--text-muted"))
+    }
+
+    /// `CHANNEL_SELECT` keeps the selected channel's ack (`ackMessageIdAtChannelSelect`, module 218461).
+    pub(super) fn note_channel_selected(&mut self, guild: Id, channel: Id) {
+        let joined = self
+            .stores
+            .guild(guild)
+            .map_or(0, dc_state::Guild::joined_snowflake);
+        self.stores.read_states.channel_selected(channel, joined);
     }
 
     /// Acks the newest message of the open channel, unless Mark Unread holds it, and keeps where the unread
@@ -64,8 +129,12 @@ impl Root {
         };
         self.notification_runtime.clear(channel);
         self.view_new_channel(channel);
+        // `shouldAutomaticallyAck` (module 218461 `eM`): a forum post this account never opened is acked when shown,
+        // read or not, so it stops counting as new.
+        let unopened_post = self.stores.is_forum_post(channel)
+            && !self.stores.read_states.has_opened(channel);
         // A window that stops short of the newest message is not the end of the channel: nothing is read there.
-        if self.window_detached() || !self.has_unread_or_mentions(channel) {
+        if self.window_detached() || !(self.has_unread_or_mentions(channel) || unopened_post) {
             return;
         }
         let state = self.stores.read_states.states.get(&channel).copied();
@@ -225,7 +294,10 @@ impl Root {
                 .top(px(0.))
                 .left(px(8.))
                 .right(px(16.))
-                .h(px(super::motion::new_messages::BAR_HEIGHT))
+                // The clip reaches past the bar by the shadow's 2px, which falls on the messages.
+                .h(px(
+                    super::motion::new_messages::BAR_HEIGHT + ELEVATION_LOW_REACH
+                ))
                 .overflow_hidden()
                 .child(
                     div()
@@ -239,6 +311,7 @@ impl Root {
                         .border_1()
                         .border_color(color("--border-subtle"))
                         .bg(color("--brand-500"))
+                        .shadow(elevation_low())
                         .flex()
                         .items_center()
                         .child(
@@ -260,7 +333,10 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--white"))
-                                .child(label),
+                                // `.barButtonMain_j9Vvzj, .span_j9Vvzj`: one line, cut with an ellipsis.
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .child(div().min_w(px(0.)).truncate().child(label)),
                         )
                         .child(
                             div()
@@ -450,11 +526,34 @@ impl Root {
     /// `jumpToPresent(channelId, lX.h("renderStream.jumpToPresent"))`: drops the window and loads the newest page,
     /// then the view scrolls to its end.
     pub(super) fn jump_to_present(&mut self, cx: &mut Context<Self>) {
-        let page = message_window::page_size(self.viewport.1, false, 16.);
+        let page = message_window::page_size(self.viewport.1, false, 16.)
+            .max(message_window::INITIAL_PAGE);
         self.jump_to_present_with(page);
         self.list.scroll_to_end();
         cx.notify();
     }
+}
+
+/// How far `--elevation-low` reaches under its box.
+const ELEVATION_LOW_REACH: f32 = 2.;
+
+/// `.newMessagesBar_j9Vvzj { box-shadow: var(--elevation-low) }` (stylesheet 996969), computed in the capture
+/// channel/unread as `rgba(0,0,0,.2) 0 1px 0 0, rgba(0,0,0,.04) 0 1.5px 0 0, rgba(0,0,0,.04) 0 2px 0 0`.
+fn elevation_low() -> Vec<gpui::BoxShadow> {
+    [(0.2, 1.), (0.04, 1.5), (0.04, ELEVATION_LOW_REACH)]
+        .into_iter()
+        .map(|(alpha, y)| gpui::BoxShadow {
+            color: gpui::Rgba {
+                a: alpha,
+                ..color("--black")
+            }
+            .into(),
+            offset: gpui::point(px(0.), px(y)),
+            blur_radius: px(0.),
+            spread_radius: px(0.),
+            inset: false,
+        })
+        .collect()
 }
 
 /// What the open channel's unread messages look like to the bar.
@@ -511,6 +610,22 @@ pub(super) fn bar_text(count: usize, estimated: bool, time: &str, date: Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bar_has_the_low_elevation_shadow() {
+        let shadow = elevation_low();
+        let layers: Vec<(f32, f32)> = shadow
+            .iter()
+            .map(|layer| (layer.color.a, f32::from(layer.offset.y)))
+            .collect();
+        assert_eq!(layers, vec![(0.2, 1.), (0.04, 1.5), (0.04, 2.)]);
+        assert!(shadow.iter().all(|layer| layer.blur_radius == px(0.)));
+        let reach = shadow
+            .iter()
+            .map(|layer| f32::from(layer.offset.y))
+            .fold(0., f32::max);
+        assert_eq!(reach, ELEVATION_LOW_REACH);
+    }
 
     #[test]
     fn the_jump_bar_needs_a_window_detached_from_the_newest_message() {

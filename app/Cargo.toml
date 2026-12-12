@@ -1,6 +1,6 @@
 [package]
 name = "rustycord"
-version = "0.5.0"
+version = "0.6.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -37,6 +37,7 @@ dc-rpc.workspace = true
 dc-detect.workspace = true
 dc-state.workspace = true
 dc-tokens.workspace = true
+dc-themes.workspace = true
 dc-voice.workspace = true
 # BetterAudioPlayer's analyser (plugins/better_audio_player.rs); already in the tree through dc-voice.
 realfft.workspace = true
@@ -67,6 +68,9 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# gpui and its platform crates log through `log`: their warnings and errors are passed into the log file
+# (logging.rs::PlatformLog). Already in the lock through gpui.
+log = "0.4"
 tts = "0.26"
 url.workspace = true
 # Styled display names (Nitro name effects) are drawn from glyph outlines: ttf-parser (MIT OR Apache-2.0, already pulled in by
@@ -79,6 +83,9 @@ flate2 = "1"
 # MoreCommands' /transform normal forms (already in the lock through other crates).
 unicode-normalization = "0.1"
 unicode-bidi = "0.3"
+# Line-break opportunities and grapheme clusters for composer rows that mix fonts (`editor_rich.rs`); the same
+# segmenter gpui wraps text with, already in the lock through it.
+icu_segmenter = { version = "2.3", default-features = false, features = ["compiled_data"] }
 wuff = "0.2"
 zstd.workspace = true
 

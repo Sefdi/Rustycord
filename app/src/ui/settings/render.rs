@@ -429,7 +429,7 @@ pub(super) fn plain_switch(
 }
 
 /// `plain_switch` that can be disabled (`disabled_9AraPt`: half opacity, no clicks) and hands the context on.
-pub(super) fn plain_switch_with(
+pub(in crate::ui) fn plain_switch_with(
     id: SharedString,
     on: bool,
     disabled: bool,
@@ -735,6 +735,46 @@ pub(super) static ROOM_ECHO: Node = Node::Switch {
 };
 
 /// `slider_OnqacX hasMarks_OnqacX`: marks above a 4px bar at 34px, the 16px grabber centred on the bar.
+/// A slider mark in the current locale: seconds through `pyvjRp` (the toast duration's `onMarkerRender`), words
+/// through their message ("Slower", "Faster"); sizes and percentages are written as numbers in every locale.
+pub(super) fn mark_text(text: &str) -> String {
+    if let Some(seconds) = text.strip_suffix('s').and_then(|n| n.parse::<f64>().ok()) {
+        return dc_intl::format("pyvjRp", &[("seconds", dc_intl::Arg::Num(seconds))]);
+    }
+    if !text.is_empty() && text.chars().all(char::is_alphabetic) {
+        return dc_intl::tr(text).to_owned();
+    }
+    text.to_owned()
+}
+
+/// The Zoom level note (`x9PK/3` with `modKey`, "ctrl" on Windows as captured): a message with a value, which the
+/// literal lookup of the generated page cannot translate. Made once per locale.
+pub(super) fn zoom_description() -> Runs {
+    static MADE: std::sync::Mutex<Option<(u64, Runs)>> = std::sync::Mutex::new(None);
+    let generation = dc_intl::generation();
+    let Ok(mut made) = MADE.lock() else {
+        return &[];
+    };
+    if let Some((at, runs)) = *made
+        && at == generation
+    {
+        return runs;
+    }
+    let text: &'static str = Box::leak(
+        dc_intl::format(
+            "x9PK/3",
+            &[(
+                "modKey",
+                dc_intl::Arg::Str(std::borrow::Cow::Borrowed("ctrl")),
+            )],
+        )
+        .into_boxed_str(),
+    );
+    let runs: Runs = Box::leak(Box::new([(text, false)]));
+    *made = Some((generation, runs));
+    runs
+}
+
 pub(super) fn slider(
     marks: &'static [(&'static str, f32)],
     default_mark: Option<usize>,
@@ -784,7 +824,7 @@ pub(super) fn slider(
                         .font_weight(FontWeight(500.))
                         .text_color(color(label_color))
                         .whitespace_nowrap()
-                        .child(*text),
+                        .child(mark_text(text)),
                 )
                 .child(
                     div()
@@ -1052,12 +1092,20 @@ impl Root {
                 .child(self.anchor_probe(&format!("{key}-field")))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.setting_choices.insert(open_key, Choice::On(!open));
+                    let next = !open;
+                    this.setting_choices.insert(open_key, Choice::On(next));
+                    if next && let Some(settings) = this.settings.as_ref() {
+                        settings
+                            .select_scroll
+                            .set_offset(gpui::point(px(0.), px(0.)));
+                    }
                     cx.notify();
                 })),
             )
             .when(open, |this| {
                 let anchor_key = format!("{key}-field");
+                let scrollable = (rows.len() as f32) * 40. > SELECT_LIST_MAX;
+                let scroll = self.settings.as_ref().map(|s| s.select_scroll.clone());
                 let est_h = ((rows.len() as f32) * 40. + 10.).min(SELECT_LIST_MAX + 10.);
                 let flip_up = self
                     .tip_anchors
@@ -1093,14 +1141,30 @@ impl Root {
                             spread_radius: px(0.),
                             inset: false,
                         }])
+                        // `listBox_b5PEJH` (`475825.Ei`, `auto_tqapBM`).
                         .child(
                             div()
-                                .id(SharedString::from(format!("{key}-rows")))
-                                .flex()
-                                .flex_col()
-                                .max_h(px(SELECT_LIST_MAX))
-                                .overflow_y_scroll()
-                                .children(rows),
+                                .relative()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{key}-rows")))
+                                        .w_full()
+                                        .when(scrollable, |list| {
+                                            list.pr(px(crate::ui::scrollbar::AUTO.gutter))
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .max_h(px(SELECT_LIST_MAX))
+                                        .overflow_y_scroll()
+                                        .when_some(scroll.as_ref(), |list, handle| {
+                                            list.track_scroll(handle)
+                                        })
+                                        .children(rows),
+                                )
+                                .when_some(scroll.filter(|_| scrollable), |box_, handle| {
+                                    box_.child(super::auto_scrollbar(handle))
+                                }),
                         ),
                     )
                     .with_priority(2),
@@ -1344,10 +1408,13 @@ impl Root {
                     || self.appearance_switch_disabled(key)
                     || (*key == crate::sounds::SELECTED_CHANNEL
                         && crate::sounds::switch_value(crate::sounds::DISABLE_ALL) == Some(true));
+                // "Enable High Contrast Mode" carries a NEW badge until its dismissible content is dismissed
+                // (`getDismissibleBadges`, module 158935).
+                let badge = *badge || (*key == "high_contrast_mode" && self.high_contrast_badge());
                 let row = self.switch_row(
                     key,
                     label,
-                    *badge,
+                    badge,
                     self.messaging_description(key).unwrap_or(description),
                     on,
                     disabled,
@@ -1381,6 +1448,7 @@ impl Root {
             } if *key == voice::INPUT_VOLUME
                 || *key == voice::OUTPUT_VOLUME
                 || *key == voice::SOUNDBOARD_VOLUME
+                || *key == voice::SOUNDMOJI_VOLUME
                 || *key == voice::extra::ATTENUATION
                 || *key == voice::extra::STREAM_ATTEN_STRENGTH =>
             {
@@ -1757,6 +1825,15 @@ impl Root {
                 "appearance_custom_themes_upsell" => self.custom_theme_card(window, cx),
                 "appearance_client_themes" => self.color_themes(cx),
                 "appearance_in_app_icon" => self.app_icon_grid(cx),
+                // The Accessibility preview's place: its box follows the window height (`max-height: 25vh`).
+                "decoration"
+                    if self
+                        .settings
+                        .as_ref()
+                        .is_some_and(|open| open.page == super::Page::Accessibility) =>
+                {
+                    self.accessibility_spacer(window)
+                }
                 _ => self
                     .billing_custom(key, cx)
                     .or_else(|| self.voice_custom(key, width, window, cx))

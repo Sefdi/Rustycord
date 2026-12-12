@@ -30,6 +30,7 @@ pub(super) struct Games {
     pub(super) spotify_running: bool,
     runtime: games::Runtime,
     pub(super) store: RunningGames,
+    pub(super) non_games: Vec<Game>,
     /// The activities the last presence update carried.
     /// The status and activities of the last presence update. The status is empty until one pass has seen it: the
     /// connection's own handshake already carried it.
@@ -46,9 +47,9 @@ pub(super) struct Games {
     /// When an update the limiter refused is due again, and the due time a (detached) timer is set for.
     retry_at: Option<u64>,
     retry_timer: Option<u64>,
-    /// The times the `W` and `Y` timers of module 655116 (the Spotify track's end, a stopped listen-along) are set
-    /// for; a timer whose time is no longer the store's does nothing.
-    pub(super) spotify_timers: [Option<i64>; 2],
+    /// The times the Spotify track-end (`W`), listen-along divergence/next-track (`Y`), and delayed host-pause
+    /// timers are set for; a timer whose time is no longer the store's does nothing.
+    pub(super) spotify_timers: [Option<i64>; 3],
     /// `LocalActivityStore`: the activities games set over the local RPC pipe.
     pub(super) local: dc_state::local_activity::LocalActivityStore,
     connected: bool,
@@ -80,6 +81,7 @@ impl Games {
             runtime,
             saved: store.to_json(),
             store,
+            non_games: Vec::new(),
             sent: (String::new(), Vec::new()),
             sent_idle: (0, false),
             idle: crate::idle::Idle::default(),
@@ -88,7 +90,7 @@ impl Games {
             limiter: SendLimiter::default(),
             retry_at: None,
             retry_timer: None,
-            spotify_timers: [None, None],
+            spotify_timers: [None, None, None],
             local: dc_state::local_activity::LocalActivityStore::default(),
             connected: false,
             menu: RefCell::new(None),
@@ -203,6 +205,19 @@ impl Root {
                 ..Game::default()
             })
             .collect();
+        self.detect.non_games = scan
+            .non_games
+            .iter()
+            .map(|found| Game {
+                id: found.id.clone(),
+                name: Some(found.name.clone()),
+                exe_path: found.exe_path.clone(),
+                pid: Some(found.pid),
+                is_launcher: found.is_launcher,
+                elevated: found.elevated,
+                ..Game::default()
+            })
+            .collect();
         self.detect.store.set_candidates(candidates);
         let change = self.detect.store.set_running(games, now);
         // Not in the pinned client: AutoDNDWhilePlaying listens to `RUNNING_GAMES_CHANGE`
@@ -210,6 +225,7 @@ impl Root {
         if !change.added.is_empty() || !change.removed.is_empty() {
             let playing = !self.detect.store.running_games().is_empty();
             self.auto_dnd_games_changed(playing, cx);
+            self.on_game_mode_changed(playing, cx);
         }
         self.sync_quest_heartbeats(cx);
         self.detect_changed(cx);
@@ -357,7 +373,7 @@ impl Root {
                 .flat_map(|guild| guild.emojis.iter())
                 .find(|emoji| emoji.id == custom.emoji_id && emoji.available)
                 .filter(|emoji| {
-                    let tier = self.premium();
+                    let tier = self.account_premium();
                     tier.has(dc_state::premium::Feature::EmojisEverywhere)
                         && (!emoji.animated || tier.has(dc_state::premium::Feature::AnimatedEmojis))
                 })
@@ -465,10 +481,13 @@ impl Root {
             show,
             &status,
         );
+        // Not in the pinned client: SpotifyCrack's `keepSpotifyActivityOnIdle` (`plugin_hooks/spotify_crack.rs`).
+        let spotify_idle = self.detect.idle.since_ms.is_some()
+            && !super::plugin_hooks::spotify_keep_activity_on_idle();
         let spotify = self
             .stores
             .spotify
-            .should_show_activity(self.detect.idle.since_ms.is_some())
+            .should_show_activity(spotify_idle)
             .then(|| {
                 let me = self.stores.current_user.as_ref()?.id;
                 self.stores.spotify.activity(me)

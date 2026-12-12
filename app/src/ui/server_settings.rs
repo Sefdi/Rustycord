@@ -7,6 +7,7 @@
 //! invite card preview. Edits stay local until Save, which sends the whole profile as module 9994 `ow` does in one
 //! `PATCH /guilds/{id}/profile` (module 250527 `_C`).
 
+use super::motion;
 use super::{Root, color, icon, window_controls};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
@@ -16,6 +17,184 @@ use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, Window,
     deferred, div, img, prelude::*, px,
 };
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+/// Save Changes bar enter/leave spring (`871682`: `Animated.spring` `{tension: 60, friction: 7}`,
+/// entering from `translateY(150%)`, leaving with an anticipation bounce before sliding out).
+const NOTICE_TENSION: f64 = 60.;
+const NOTICE_FRICTION: f64 = 7.;
+const NOTICE_SLIDE_PX: f32 = 84.;
+const NOTICE_ANTICIPATION_MS: f64 = 110.;
+const NOTICE_REDUCED_FADE_MS: f64 = 160.;
+const NOTICE_SHAKE_MS: u64 = 500;
+
+struct NoticeMotion {
+    visible: bool,
+    leaving_since: Option<f64>,
+    spring: motion::RnSpring,
+    message: String,
+    save_label: String,
+    save_hidden: bool,
+    save_disabled: bool,
+}
+
+impl Default for NoticeMotion {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            leaving_since: None,
+            spring: motion::RnSpring::new(NOTICE_TENSION, NOTICE_FRICTION, 0., 0.),
+            message: String::new(),
+            save_label: String::new(),
+            save_hidden: false,
+            save_disabled: false,
+        }
+    }
+}
+
+thread_local! {
+    static NOTICE_MOTION: RefCell<NoticeMotion> = RefCell::new(NoticeMotion::default());
+}
+
+struct NoticePose {
+    message: String,
+    save_label: String,
+    save_hidden: bool,
+    save_disabled: bool,
+    opacity: f32,
+    offset_y: f32,
+    shake_x: f32,
+    shake_y: f32,
+    shaking: bool,
+    interactive: bool,
+}
+
+fn notice_frame(
+    dirty: bool,
+    message: &str,
+    save_label: &str,
+    save_hidden: bool,
+    save_disabled: bool,
+    shake_until: Option<Instant>,
+    shake_count: u8,
+) -> Option<NoticePose> {
+    let now = motion::now();
+    let reduced = motion::reduced();
+    NOTICE_MOTION.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if dirty {
+            st.message.clear();
+            st.message.push_str(message);
+            st.save_label.clear();
+            st.save_label.push_str(save_label);
+            st.save_hidden = save_hidden;
+            st.save_disabled = save_disabled;
+            if !st.visible {
+                if st.leaving_since.is_none() || st.spring.position() <= 0.01 {
+                    st.spring = motion::RnSpring::new(NOTICE_TENSION, NOTICE_FRICTION, 0., now);
+                }
+                st.visible = true;
+                st.leaving_since = None;
+                if reduced {
+                    st.spring = motion::RnSpring::new(NOTICE_TENSION, NOTICE_FRICTION, 1., now);
+                } else {
+                    st.spring.retarget(1., now);
+                }
+            }
+        } else if st.visible {
+            st.visible = false;
+            st.leaving_since = Some(now);
+            if reduced {
+                st.spring = motion::RnSpring::new(NOTICE_TENSION, NOTICE_FRICTION, 0., now);
+            } else {
+                // Phoenix `871682`: brief anticipation bounce upward before sliding out.
+                st.spring.retarget(1.22, now);
+            }
+        }
+
+        if !st.visible && st.leaving_since.is_none() {
+            return None;
+        }
+
+        let (opacity, offset_y) = if reduced {
+            if let Some(since) = st.leaving_since {
+                let t = ((now - since) / NOTICE_REDUCED_FADE_MS).clamp(0., 1.) as f32;
+                if t >= 1. {
+                    st.leaving_since = None;
+                    return None;
+                }
+                motion::keep_animating();
+                (1. - t, 0.)
+            } else {
+                (1., 0.)
+            }
+        } else {
+            if let Some(since) = st.leaving_since
+                && now - since >= NOTICE_ANTICIPATION_MS
+                && st.spring.target() != 0.
+            {
+                st.spring.retarget(0., now);
+            }
+            st.spring.step_to(now);
+            let p = st.spring.position() as f32;
+            let leaving_done = st.leaving_since.is_some_and(|since| {
+                now - since >= NOTICE_ANTICIPATION_MS && st.spring.is_done() && p <= 0.01
+            });
+            if leaving_done {
+                st.leaving_since = None;
+                return None;
+            }
+            if !st.spring.is_done() || st.leaving_since.is_some() {
+                motion::keep_animating();
+            }
+            (p.clamp(0., 1.), (1. - p) * NOTICE_SLIDE_PX)
+        };
+
+        // Phoenix `568602` (`Shakeable`): every-other-frame shake with escalating intensity on repeated attempts.
+        let mut shake_x = 0.0_f32;
+        let mut shake_y = 0.0_f32;
+        let mut shaking = false;
+        if dirty
+            && let Some(until) = shake_until
+            && let Some(rem) = until.checked_duration_since(Instant::now())
+        {
+            shaking = true;
+            motion::keep_animating();
+            if !reduced {
+                let decay = (rem.as_secs_f32() / (NOTICE_SHAKE_MS as f32 / 1000.)).clamp(0., 1.);
+                let amp = (shake_count.clamp(1, 5) as f32 * 2.5) * decay;
+                let step = (now / 32.) as u64;
+                const PATTERN: [(f32, f32); 8] = [
+                    (1.0, -0.4),
+                    (-1.0, 0.5),
+                    (0.85, 0.4),
+                    (-0.9, -0.5),
+                    (0.7, -0.3),
+                    (-0.75, 0.35),
+                    (0.5, 0.25),
+                    (-0.5, -0.25),
+                ];
+                let (px_dir, py_dir) = PATTERN[(step as usize) % PATTERN.len()];
+                shake_x = px_dir * amp;
+                shake_y = py_dir * amp * 0.45;
+            }
+        }
+
+        Some(NoticePose {
+            message: st.message.clone(),
+            save_label: st.save_label.clone(),
+            save_hidden: st.save_hidden,
+            save_disabled: st.save_disabled,
+            opacity,
+            offset_y,
+            shake_x,
+            shake_y,
+            shaking,
+            interactive: dirty,
+        })
+    })
+}
 
 pub(super) const PROFILE_KEY: &str = "guild-profile:";
 /// The save's reply comes back under this key, then is read like a fetch.
@@ -53,17 +232,23 @@ pub(super) fn hex_rgb(hex: &str) -> Option<[u8; 3]> {
 pub(super) enum Page {
     Profile,
     Tag,
+    /// GUILD_THEME: no page here yet.
+    GuildTheme,
     Engagement,
     BoostPerks,
     Emoji,
     Stickers,
     Soundboard,
+    /// OFFICIAL_MESSAGES: no page here yet.
+    OfficialMessages,
     Members,
     Roles,
     Invites,
     Access,
     Integrations,
     AppDirectory,
+    /// LINKED_GAME_ORGANIZATION: no page here yet.
+    LinkedGameOrganization,
     SafetySetup,
     AuditLog,
     Bans,
@@ -73,73 +258,12 @@ pub(super) enum Page {
     Insights,
     Welcome,
     Landing,
+    /// ROLE_SUBSCRIPTIONS, GUILD_PRODUCTS and ROLE_SUBSCRIPTIONS_STORE_PAGE: no pages here yet.
+    RoleSubscriptions,
+    GuildProducts,
+    Promo,
     Template,
 }
-
-/// The sidebar as captured: group headers, then their entries; `None` marks a separator.
-/// A sidebar group: its header (the first takes the server's name), then its entries.
-type Group = (Option<&'static str>, &'static [(Page, &'static str)]);
-const SIDEBAR: &[Option<Group>] = &[
-    Some((
-        None,
-        &[
-            (Page::Profile, "Server Profile"),
-            (Page::Tag, "Server Tag"),
-            (Page::Engagement, "Engagement"),
-            (Page::BoostPerks, "Boost Perks"),
-        ],
-    )),
-    None,
-    Some((
-        Some("Expression"),
-        &[
-            (Page::Emoji, "Emoji"),
-            (Page::Stickers, "Stickers"),
-            (Page::Soundboard, "Soundboard"),
-        ],
-    )),
-    None,
-    Some((
-        Some("People"),
-        &[
-            (Page::Members, "Members"),
-            (Page::Roles, "Roles"),
-            (Page::Invites, "Invites"),
-            (Page::Access, "Access"),
-        ],
-    )),
-    None,
-    Some((
-        Some("Apps"),
-        &[
-            (Page::Integrations, "Integrations"),
-            (Page::AppDirectory, "App Directory"),
-        ],
-    )),
-    None,
-    Some((
-        Some("Moderation"),
-        &[
-            (Page::SafetySetup, "Safety Setup"),
-            (Page::AuditLog, "Audit Log"),
-            (Page::Bans, "Bans"),
-            (Page::AutoMod, "AutoMod"),
-        ],
-    )),
-    None,
-    Some((None, &[(Page::Community, "Enable Community")])),
-    None,
-    Some((None, &[(Page::Template, "Server Template")])),
-];
-
-/// The group that replaces Enable Community once Community is on.
-const COMMUNITY_ITEMS: &[(Page, &str)] = &[
-    (Page::Community, "Community Overview"),
-    (Page::Onboarding, "Onboarding"),
-    (Page::Insights, "Server Insights"),
-    (Page::Welcome, "Welcome Screen"),
-    (Page::Landing, "Server Web Page"),
-];
 
 /// A trait's emoji as the API stores it (`emoji_id`, `emoji_name`, `emoji_animated`); a unicode emoji goes by its
 /// first name (`uniqueName` in module 7584).
@@ -317,6 +441,9 @@ pub(crate) struct ServerSettings {
     pub(super) engagement: super::server_engagement::EngagementState,
     /// The Members page's search and features.
     pub(super) members: Option<super::server_members::MembersState>,
+    /// Unsaved-changes shake state (`568602` / `871682`).
+    pub(super) notice_shake_until: Option<Instant>,
+    pub(super) notice_shake_count: u8,
     _events: Vec<Subscription>,
 }
 
@@ -388,108 +515,54 @@ impl ServerSettings {
     }
 }
 
-fn page_allowed_for_perms(perms: u64, page: Page) -> bool {
-    let has_all = |bits: u64| perms & bits == bits;
-    let has_any = |bits: u64| perms & bits != 0;
-    match page {
-        Page::Profile
-        | Page::Tag
-        | Page::Engagement
-        | Page::BoostPerks
-        | Page::Invites
-        | Page::Access
-        | Page::SafetySetup
-        | Page::AutoMod
-        | Page::Community
-        | Page::Welcome
-        | Page::Landing
-        | Page::Template
-        | Page::AppDirectory => has_all(permissions::MANAGE_GUILD),
-        Page::Emoji | Page::Stickers | Page::Soundboard => has_any(
-            permissions::CREATE_GUILD_EXPRESSIONS | permissions::MANAGE_GUILD_EXPRESSIONS,
-        ),
-        Page::Members => has_any(
-            permissions::ADMINISTRATOR
-                | permissions::MANAGE_GUILD
-                | permissions::BAN_MEMBERS
-                | permissions::KICK_MEMBERS
-                | permissions::MODERATE_MEMBERS
-                | permissions::MANAGE_ROLES
-                | permissions::MANAGE_NICKNAMES,
-        ),
-        Page::Roles => has_all(permissions::MANAGE_ROLES),
-        Page::Integrations => has_any(permissions::MANAGE_GUILD | permissions::MANAGE_WEBHOOKS),
-        Page::AuditLog => has_all(permissions::VIEW_AUDIT_LOG),
-        Page::Bans => has_any(permissions::BAN_MEMBERS | permissions::VIEW_AUDIT_LOG),
-        Page::Onboarding => {
-            has_all(permissions::MANAGE_GUILD) && has_all(permissions::MANAGE_ROLES)
-        }
-        Page::Insights => has_all(permissions::VIEW_GUILD_ANALYTICS),
-    }
-}
-
 impl Root {
+    /// The page shows in the sidebar for this person and server (module 422559 `getSelectedSection`).
     pub(super) fn server_settings_page_allowed(&self, guild: Id, page: Page) -> bool {
-        let Some(me) = self.stores.me() else {
-            return false;
-        };
-        let Some(known) = self.stores.guild(guild) else {
-            return false;
-        };
-        page_allowed_for_perms(permissions::guild_permissions(known, me), page)
+        let (_, entries) = self.server_settings_nav_entries(guild);
+        super::server_settings_nav::nav_pages(&entries).any(|shown| shown == page)
     }
 
-    fn server_settings_item_visible(&self, guild: Id, community: bool, target: Page) -> bool {
-        if !self.server_settings_page_allowed(guild, target) {
-            return false;
-        }
-        if community && target == Page::AutoMod {
-            return false;
-        }
-        if target == Page::Onboarding && !self.onboarding_allowed(guild) {
-            return false;
-        }
-        if target == Page::Welcome && !self.welcome_listed(guild) {
-            return false;
-        }
-        if target == Page::Landing && !self.landing_listed(guild) {
-            return false;
-        }
-        true
-    }
-
-    fn server_settings_first_page(&self, guild: Id) -> Option<Page> {
-        let community = self
-            .stores
-            .guild(guild)
-            .is_some_and(|known| known.features.iter().any(|feature| feature == "COMMUNITY"));
-        if self.server_settings_item_visible(guild, community, Page::Profile) {
-            return Some(Page::Profile);
-        }
-        SIDEBAR.iter().flatten().find_map(|(_, items)| {
-            let items: &[(Page, &str)] =
-                if community && matches!(items.first(), Some((Page::Community, _))) {
-                    COMMUNITY_ITEMS
-                } else {
-                    items
-                };
-            items.iter().find_map(|(target, _)| {
-                (*target != Page::AppDirectory
-                    && self.server_settings_item_visible(guild, community, *target))
-                .then_some(*target)
-            })
+    /// Manage Server, which the pages every viewer reaches (Server Profile, Engagement) need to edit anything.
+    pub(super) fn server_settings_can_manage(&self, guild: Id) -> bool {
+        self.stores.guild(guild).zip(self.stores.me()).is_some_and(|(known, me)| {
+            permissions::can_in_guild(known, me, permissions::MANAGE_GUILD)
         })
+    }
+
+    /// Visible Server Settings sections for the guild context menu's "Server Settings" submenu (module `871638`).
+    pub(super) fn server_settings_submenu_pages(&self, guild: Id) -> Vec<(Page, &'static str)> {
+        let (facts, entries) = self.server_settings_nav_entries(guild);
+        super::server_settings_nav::submenu_items(&entries, &facts)
+    }
+
+    pub(super) fn shake_server_settings_notice(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.server_settings.as_mut() {
+            let now = Instant::now();
+            let active = open
+                .notice_shake_until
+                .is_some_and(|until| until > now);
+            open.notice_shake_count = if active {
+                open.notice_shake_count.saturating_add(1).min(5)
+            } else {
+                1
+            };
+            open.notice_shake_until = Some(now + Duration::from_millis(NOTICE_SHAKE_MS));
+        }
+        cx.notify();
     }
 
     pub(super) fn server_settings_dirty(&self, cx: &Context<Self>) -> bool {
         let Some(open) = self.server_settings.as_ref() else {
             return false;
         };
+        // Without Manage Server the official fields are disabled (`canManageGuild` on each of `I7`'s and `As`'s
+        // fields), so nothing there can become an unsaved change.
+        let manage = self.server_settings_can_manage(open.guild);
         match open.page {
-            Page::Profile => open.values(cx) != open.saved,
+            Page::Profile => manage && open.values(cx) != open.saved,
             Page::Roles => self.roles_dirty(),
             Page::Template => self.template_dirty(open.guild, cx),
-            Page::Engagement => self.engagement_dirty(),
+            Page::Engagement => manage && self.engagement_dirty(),
             Page::Integrations => self.webhook_dirty(open.guild, cx),
             Page::Access => self.access_dirty(open.guild, cx),
             Page::Community => self.overview_dirty(),
@@ -525,9 +598,8 @@ impl Root {
         if !self.stores.guilds.iter().any(|known| known.id == guild) {
             return;
         }
-        let Some(initial_page) = self.server_settings_first_page(guild) else {
-            return;
-        };
+        // Module 595818: Server Profile, which every view of the sidebar holds.
+        let initial_page = Page::Profile;
         let plain = |cx: &mut Context<Self>| cx.new(|cx| Editor::new(super::editor_style(), cx));
         let name = plain(cx);
         let description = cx.new(|cx| {
@@ -551,7 +623,13 @@ impl Root {
                             let text = text.clone();
                             editor.update(cx, |editor, _| editor.set_text(&text));
                         }
-                        EditorEvent::Cancel => this.server_settings = None,
+                        EditorEvent::Cancel => {
+                            if this.server_settings_dirty(cx) {
+                                this.shake_server_settings_notice(cx);
+                            } else {
+                                this.server_settings = None;
+                            }
+                        }
                         EditorEvent::Edited => {}
                     }
                     // Traits stop at 24 characters (`maxLength` on module 989433 `I0`'s field).
@@ -570,6 +648,7 @@ impl Root {
         }
         let (games_query, games_events) = Self::new_games_query(cx);
         events.push(games_events);
+        NOTICE_MOTION.with(|cell| *cell.borrow_mut() = NoticeMotion::default());
         self.server_settings = Some(ServerSettings {
             guild,
             page: initial_page,
@@ -624,19 +703,16 @@ impl Root {
             sticker_error: None,
             engagement: Default::default(),
             members: None,
+            notice_shake_until: None,
+            notice_shake_count: 0,
             _events: events,
         });
-        if self.server_settings_page_allowed(guild, Page::Profile) {
-            let _ = self.requests.send(Request::Fetch {
-                key: format!("{PROFILE_KEY}{guild}"),
-                route: format!("/guilds/{guild}/profile"),
-            });
-            self.request_profile_games(guild);
-        }
-        if initial_page != Page::Profile {
-            self.request_server_page(guild, initial_page, cx);
-        }
-        if self.server_settings_page_allowed(guild, Page::Community)
+        let _ = self.requests.send(Request::Fetch {
+            key: format!("{PROFILE_KEY}{guild}"),
+            route: format!("/guilds/{guild}/profile"),
+        });
+        self.request_profile_games(guild);
+        if self.server_settings_can_manage(guild)
             && self
                 .stores
                 .guild(guild)
@@ -764,7 +840,7 @@ impl Root {
         cx.notify();
     }
 
-    fn open_delete_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_delete_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Not in the pinned client: AlwaysTrust's `noDeleteSafety` without its question deletes at once
         // (`plugin_hooks.rs`).
         if super::plugin_hooks::server_delete_safety() == super::plugin_hooks::DeleteSafety::Skip
@@ -810,6 +886,9 @@ impl Root {
             return;
         };
         let guild = open.guild;
+        if !self.server_settings_can_manage(guild) {
+            return;
+        }
         let body = open.values(cx).body();
         let _ = self.requests.send(Request::Rest {
             key: Some(format!("{SAVE_KEY}{guild}")),
@@ -1267,220 +1346,12 @@ impl Root {
 
     pub(super) fn server_settings_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.server_settings.as_ref()?;
-        let guild = self
-            .stores
-            .guilds
-            .iter()
-            .find(|known| known.id == open.guild)?;
+        // The layer closes with its server.
+        self.stores.guild(open.guild)?;
         let page = open.page;
         let dirty = self.server_settings_dirty(cx);
-        let mut nav = div()
-            .w(px(264.))
-            .pt(px(60.))
-            .pl(px(20.))
-            .pr(px(6.))
-            .pb(px(60.))
-            .flex()
-            .flex_col();
-        // With Community on, its entry becomes three and AutoMod moves away (`predicate`s in module 989433).
-        let community = self
-            .stores
-            .guild(open.guild)
-            .is_some_and(|known| known.features.iter().any(|feature| feature == "COMMUNITY"));
-        let mut had_group = false;
-        let mut pending_sep = false;
-        for (index, group) in SIDEBAR.iter().enumerate() {
-            match group {
-                None => {
-                    if had_group {
-                        pending_sep = true;
-                    }
-                }
-                Some((header, items)) => {
-                    let items: &[(Page, &str)] =
-                        if community && matches!(items.first(), Some((Page::Community, _))) {
-                            COMMUNITY_ITEMS
-                        } else {
-                            items
-                        };
-                    let visible: Vec<(Page, &'static str)> = items
-                        .iter()
-                        .copied()
-                        .filter(|(target, _)| {
-                            self.server_settings_item_visible(open.guild, community, *target)
-                        })
-                        .collect();
-                    if visible.is_empty() {
-                        continue;
-                    }
-                    if pending_sep {
-                        nav = nav.child(
-                            div()
-                                .flex_none()
-                                .mx(px(10.))
-                                .my(px(8.))
-                                .h(px(1.))
-                                .bg(color("--border-subtle")),
-                        );
-                        pending_sep = false;
-                    }
-                    let first_visible = !had_group;
-                    had_group = true;
-                    let header = if index == 0 {
-                        Some(guild.name.clone())
-                    } else {
-                        header.map(str::to_owned)
-                    };
-                    if let Some(header) = header {
-                        nav = nav.child(
-                            div()
-                                .flex_none()
-                                .h(px(if first_visible { 24. } else { 30. }))
-                                .px(px(10.))
-                                .pb(px(6.))
-                                .flex()
-                                .items_end()
-                                .text_size(px(14.))
-                                .line_height(px(18.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--channels-default"))
-                                .child(header),
-                        );
-                    }
-                    for (target, label) in visible {
-                        // `decoration`.
-                        let decoration = if target == Page::Onboarding {
-                            self.onboarding_decoration(open.guild)
-                        } else {
-                            None
-                        };
-                        // `po`: Members leaves settings on a Community server, for a page not built yet.
-                        let external = target == Page::AppDirectory;
-                        let launch = external || (community && target == Page::Members);
-                        let to_view = community && target == Page::Members;
-                        nav = nav.child(
-                            div()
-                                .id(SharedString::from(format!("server-settings-{label}")))
-                                .flex_none()
-                                .h(px(32.))
-                                .mb(px(2.))
-                                .px(px(10.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .text_size(px(16.))
-                                .line_height(px(20.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(if target == page {
-                                    color("--text-strong")
-                                } else {
-                                    color("--text-subtle")
-                                })
-                                .when(target == page, |this| {
-                                    this.bg(color("--background-mod-strong"))
-                                })
-                                .when(target != page, |this| {
-                                    this.hover(|style| style.bg(color("--background-mod-subtle")))
-                                })
-                                .child(div().flex_1().child(label))
-                                .when(launch, |this| {
-                                    this.child(icon("open_external", 16., "--icon-subtle"))
-                                })
-                                .children(
-                                    (target == Page::Landing)
-                                        .then(super::server_landing::beta_badge),
-                                )
-                                .children(decoration.map(|decoration| {
-                                    div()
-                                        .font_weight(FontWeight(400.))
-                                        .text_color(color("--text-brand"))
-                                        .child(decoration)
-                                }))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if external {
-                                        // App Directory opens on the web, as the official entry's arrow says.
-                                        cx.open_url(&format!(
-                                            "https://discord.com/application-directory?guild_id={}",
-                                            this.server_settings
-                                                .as_ref()
-                                                .map_or(0, |open| open.guild)
-                                        ));
-                                        return;
-                                    }
-                                    let current_page =
-                                        this.server_settings.as_ref().map(|open| open.page);
-                                    if current_page
-                                        .is_some_and(|current| current != target || to_view)
-                                        && this.server_settings_dirty(cx)
-                                    {
-                                        cx.notify();
-                                        return;
-                                    }
-                                    // `po`: Members leaves settings for the server's own Members view.
-                                    if to_view {
-                                        if let Some(guild) =
-                                            this.server_settings.as_ref().map(|open| open.guild)
-                                        {
-                                            this.server_settings = None;
-                                            this.guild = Some(guild);
-                                            this.open_member_view(guild, cx);
-                                        }
-                                        return;
-                                    }
-                                    if this
-                                        .server_settings
-                                        .as_ref()
-                                        .is_some_and(|open| open.page == Page::Onboarding)
-                                        && target != Page::Onboarding
-                                    {
-                                        this.onboarding_leave(cx);
-                                    }
-                                    let Some(open) = this.server_settings.as_mut() else {
-                                        return;
-                                    };
-                                    open.page = target;
-                                    // `t6` sets the section back to the overview when the page unmounts.
-                                    open.app_open = None;
-                                    open.followed_open = false;
-                                    let guild = open.guild;
-                                    this.request_server_page(guild, target, cx);
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                }
-            }
-        }
-        let is_owner = guild.owner_id.is_some()
-            && guild.owner_id == self.stores.current_user.as_ref().map(|me| me.id);
-        if is_owner {
-            nav = nav.child(
-                div()
-                    .id("server-settings-delete")
-                    .flex_none()
-                    .h(px(32.))
-                    .px(px(10.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .text_size(px(16.))
-                    .line_height(px(20.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(color("--text-feedback-critical"))
-                    .hover(|style| style.bg(color("--background-mod-subtle")))
-                    .child(div().flex_1().child("Delete Server"))
-                    .child(icon(
-                        "channel_settings_trash",
-                        16.,
-                        "--text-feedback-critical",
-                    ))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_delete_server(window, cx)),
-                    ),
-            );
-        }
+        let view = SidebarView::of(self.viewport.0);
+        let nav = self.server_settings_nav(open.guild, page, view.narrow, cx);
         let content: AnyElement = match page {
             Page::Profile => self.server_profile_page(open, cx),
             Page::Tag => self.server_tag_page(open.guild, cx),
@@ -1502,7 +1373,16 @@ impl Root {
                 self.app_page(open.guild, &app, cx)
             }
             Page::Integrations => self.server_integrations_page(open.guild, cx),
-            Page::AppDirectory => Self::server_page_title("App Directory"),
+            Page::AppDirectory
+            | Page::GuildTheme
+            | Page::OfficialMessages
+            | Page::LinkedGameOrganization
+            | Page::RoleSubscriptions
+            | Page::GuildProducts
+            | Page::Promo => {
+                let facts = self.server_settings_nav_facts(open.guild);
+                Self::server_page_title(super::server_settings_nav::page_label(page, &facts))
+            }
             Page::SafetySetup => {
                 let community = self.stores.guild(open.guild).is_some_and(|known| {
                     known.features.iter().any(|feature| feature == "COMMUNITY")
@@ -1532,15 +1412,14 @@ impl Root {
             Page::Landing => self.server_landing_page(open.guild, cx),
             Page::Template => self.server_template_page(open.guild, cx),
         };
-        // ESC sits right of the content column: 835 beside Server Profile's card, 740 after a plain page,
-        // clamped inside the right pane on narrow windows so it never clips off-screen.
-        let pane_w = (self.viewport.0 - 264.).max(320.);
-        let close_left: f32 = match page {
-            Page::Profile => 835.,
-            Page::Members | Page::Landing => 837.,
-            _ => 740.,
+        // ESC sits right of the content column: 835 beside Server Profile's card, 837 after the wide custom pages,
+        // after `contentColumn_jnk11m` on the others.
+        let pane_w = view.content;
+        let close_left = match page {
+            Page::Profile => view.tools_after(835.),
+            Page::Members | Page::Landing => view.tools_after(837.),
+            _ => view.tools_left,
         };
-        let close_left = close_left.min((pane_w - 60.).max(16.));
         // Custom pages (Invites) put ESC 32px higher: their scroller starts at the window's top.
         let close_top = if matches!(
             page,
@@ -1557,54 +1436,30 @@ impl Root {
             div().w(px(300.)).flex_none().children(self.invite_preview(
                 open.guild,
                 open.color.as_deref().and_then(hex_rgb),
+                Some(open.custom_banner.as_deref()),
                 Some(name),
                 body,
                 cx,
             ))
         });
-        let close = div()
-            .pt(px(60.))
-            .w(px(36.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(
-                div()
-                    .id("server-settings-close")
-                    .size(px(36.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(color("--icon-subtle"))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("settings_esc_close", 18., "--icon-subtle"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.server_settings_dirty(cx) {
-                            cx.notify();
-                            return;
-                        }
-                        if this
-                            .server_settings
-                            .as_ref()
-                            .is_some_and(|open| open.page == Page::Onboarding)
-                        {
-                            this.onboarding_leave(cx);
-                        }
-                        this.server_settings = None;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .mt(px(6.))
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .font_weight(FontWeight(600.))
-                    .text_color(color("--icon-subtle"))
-                    .child("ESC"),
-            );
+        let close = close_tools(
+            "server-settings-close",
+            cx.listener(|this, _, _, cx| {
+                if this.server_settings_dirty(cx) {
+                    this.shake_server_settings_notice(cx);
+                    return;
+                }
+                if this
+                    .server_settings
+                    .as_ref()
+                    .is_some_and(|open| open.page == Page::Onboarding)
+                {
+                    this.onboarding_leave(cx);
+                }
+                this.server_settings = None;
+                cx.notify();
+            }),
+        );
         let access_bar = match page {
             Page::Access => self.access_bar(open.guild, cx),
             Page::Welcome => Some(super::server_access::AccessBar {
@@ -1624,15 +1479,69 @@ impl Root {
             .as_ref()
             .and_then(|bar| bar.save)
             .is_some_and(|(_, disabled)| disabled);
-        let notice = dirty.then(|| {
+        let save_hidden = access_bar.as_ref().is_some_and(|bar| bar.save.is_none());
+        let is_saving = page == Page::Roles
+            && open
+                .roles
+                .as_ref()
+                .is_some_and(|roles| roles.saving_pending > 0);
+        let notice_message = self.access_error_text().unwrap_or_else(|| {
+            access_bar.as_ref().map_or_else(
+                || "Careful \u{2014} you have unsaved changes!".to_owned(),
+                |bar| bar.message.clone(),
+            )
+        });
+        let notice_save_label = access_bar.as_ref().and_then(|bar| bar.save).map_or(
+            if page == Page::Onboarding {
+                "Save"
+            } else {
+                "Save Changes"
+            },
+            |(label, _)| label,
+        );
+        let notice = notice_frame(
+            dirty,
+            &notice_message,
+            notice_save_label,
+            save_hidden,
+            save_disabled,
+            open.notice_shake_until,
+            open.notice_shake_count,
+        )
+        .map(|pose| {
+            let save_blocked = pose.save_disabled || is_saving || !pose.interactive;
+            let save_content: AnyElement = if is_saving {
+                motion::keep_animating();
+                let dots = (0..3).map(|idx| {
+                    let (opacity, scale) = motion::typing_dot(idx, true);
+                    let size = 6. * scale;
+                    div()
+                        .size(px(size))
+                        .rounded_full()
+                        .bg(gpui::white())
+                        .opacity(opacity)
+                });
+                div()
+                    .h(px(16.))
+                    .px(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .children(dots)
+                    .into_any_element()
+            } else {
+                pose.save_label.clone().into_any_element()
+            };
             div()
                 .absolute()
-                .left_0()
-                .bottom_0()
+                .left(px(pose.shake_x))
+                .bottom(px(-pose.offset_y - pose.shake_y))
                 .w_full()
                 .max_w(px(740.))
                 .px(px(20.))
                 .pb(px(20.))
+                .opacity(pose.opacity)
                 .child(
                     div()
                         .h(px(54.))
@@ -1640,8 +1549,23 @@ impl Root {
                         .pr(px(10.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(color("--border-subtle"))
-                        .bg(color("--background-surface-highest"))
+                        .border_color(if pose.shaking {
+                            color("--status-danger")
+                        } else {
+                            color("--border-subtle")
+                        })
+                        .bg(if pose.shaking {
+                            color("--background-feedback-critical")
+                        } else {
+                            color("--background-surface-highest")
+                        })
+                        .shadow(vec![gpui::BoxShadow {
+                            color: gpui::hsla(0., 0., 0., 0.24),
+                            offset: gpui::point(px(0.), px(2.)),
+                            blur_radius: px(10.),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
                         .flex()
                         .items_center()
                         .child(
@@ -1651,27 +1575,39 @@ impl Root {
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(gpui::white())
-                                .child(self.access_error_text().unwrap_or_else(|| {
-                                    access_bar.as_ref().map_or_else(
-                                        || "Careful \u{2014} you have unsaved changes!".to_owned(),
-                                        |bar| bar.message.clone(),
-                                    )
-                                })),
+                                .child(pose.message),
                         )
                         .child(
                             div()
                                 .id("server-settings-reset")
                                 .w(px(60.))
                                 .h(px(32.))
-                                .cursor_pointer()
+                                .rounded(px(8.))
+                                .when(!is_saving && pose.interactive, |this| {
+                                    this.cursor_pointer().hover(|style| {
+                                        style.text_decoration_1()
+                                    })
+                                })
+                                .when(is_saving, |this| this.opacity(0.5))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(500.))
-                                .text_color(color("--text-brand"))
+                                .text_color(if pose.shaking {
+                                    gpui::white().into()
+                                } else {
+                                    color("--text-brand")
+                                })
                                 .child("Reset")
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_saving || !pose.interactive {
+                                        return;
+                                    }
+                                    if let Some(open) = this.server_settings.as_mut() {
+                                        open.notice_shake_until = None;
+                                        open.notice_shake_count = 0;
+                                    }
                                     match this
                                         .server_settings
                                         .as_ref()
@@ -1708,34 +1644,26 @@ impl Root {
                                 .px(px(11.))
                                 .rounded(px(8.))
                                 .bg(color("--control-connected-background-default"))
-                                .cursor_pointer()
+                                .when(!save_blocked, |this| {
+                                    this.cursor_pointer().hover(|style| {
+                                        style.bg(color("--control-connected-background-hover"))
+                                    })
+                                })
                                 .flex()
                                 .items_center()
                                 .text_size(px(14.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(gpui::white())
-                                .when(
-                                    access_bar.as_ref().is_some_and(|bar| bar.save.is_none()),
-                                    |this| this.hidden(),
-                                )
-                                .when(
-                                    access_bar
-                                        .as_ref()
-                                        .and_then(|bar| bar.save)
-                                        .is_some_and(|(_, disabled)| disabled),
-                                    |this| this.opacity(0.5),
-                                )
-                                .child(access_bar.as_ref().and_then(|bar| bar.save).map_or(
-                                    if page == Page::Onboarding {
-                                        "Save"
-                                    } else {
-                                        "Save Changes"
-                                    },
-                                    |(label, _)| label,
-                                ))
+                                .when(pose.save_hidden, |this| this.hidden())
+                                .when(pose.save_disabled, |this| this.opacity(0.5))
+                                .child(save_content)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if save_disabled {
+                                    if save_blocked {
                                         return;
+                                    }
+                                    if let Some(open) = this.server_settings.as_mut() {
+                                        open.notice_shake_until = None;
+                                        open.notice_shake_count = 0;
                                     }
                                     match this
                                         .server_settings
@@ -1831,13 +1759,13 @@ impl Root {
                         })
                         .flex()
                         .gap(px(40.))
-                        // `contentColumn_jnk11m`: 660 inside its padding, except beside the card.
+                        // `contentColumn_jnk11m` inside its 40px padding, except beside the card.
                         .child(if matches!(page, Page::Profile | Page::Landing) {
                             content
                         } else {
                             div()
-                                .w_full()
-                                .max_w(px(660.))
+                                .flex_none()
+                                .w(px((view.column - 80.).max(0.)))
                                 .min_w(px(0.))
                                 .child(content)
                                 .into_any_element()
@@ -1873,20 +1801,15 @@ impl Root {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .flex()
                     .child(
-                        div()
-                            .relative()
-                            .flex_grow(1.)
-                            .flex_shrink_0()
-                            .flex_basis(px(264.))
-                            .min_w(px(264.))
-                            .h_full()
+                        sidebar_region(view)
                             .child(
                                 div()
                                     .id("server-settings-sidebar")
                                     .size_full()
+                                    .bg(solid("--background-base-lowest"))
                                     .pr(px(8.))
                                     .overflow_y_scroll()
                                     .track_scroll(&open.sidebar_scroll)
@@ -1901,14 +1824,7 @@ impl Root {
                             )),
                     )
                     .child(
-                        div()
-                            .relative()
-                            .flex_grow(1.)
-                            .flex_shrink(1.)
-                            .flex_basis(px(800.))
-                            .min_w(px(0.))
-                            .h_full()
-                            .bg(color("--background-base-low"))
+                        content_region(view)
                             .child(body)
                             .when(!raw, |this| {
                                 this.child(super::scrollbar::auto_vertical_fade(
@@ -2099,6 +2015,182 @@ impl Root {
     }
 }
 
+/// `--custom-standard-sidebar-view-sidebar-total-width`: the nav's width and the sidebar region's flex basis.
+pub(super) const SIDEBAR_TOTAL_WIDTH: f32 = 264.;
+/// `contentRegion_jnk11m`'s flex basis.
+const CONTENT_REGION_BASIS: f32 = 800.;
+/// The `@media (max-width:780px)` block of the `_jnk11m` sheet.
+const NARROW_MAX_WIDTH: f32 = 780.;
+/// `contentRegionScroller_jnk11m` is `scrollbarGutterStable_tqapBM auto_tqapBM`: a 16px gutter is always kept.
+const CONTENT_GUTTER: f32 = 16.;
+/// `toolsContainer_jnk11m` (`flex: 0 0 36px`) and its `margin-inline-end: 21px` inside the content scroller.
+const TOOLS_WIDTH: f32 = 36.;
+const TOOLS_END_MARGIN: f32 = 21.;
+/// `contentColumn_jnk11m`: `flex: 1 1 auto`, `min-width: 460px`, `max-width: 740px`.
+const COLUMN_MIN: f32 = 460.;
+const COLUMN_MAX: f32 = 740.;
+
+/// The regions of `standardSidebarView_jnk11m` in a window `width` px wide. Above 780px `sidebarRegion` is
+/// `flex: 1 0 264px` and `contentRegion` `flex: 1 1 800px`, so both take half of any width past 1064 and only the
+/// content shrinks below it; at 780px and under they are 30% and 70%. The content column and the tools share the
+/// content scroller less its gutter, the column taking what the tools leave up to 740; under 780px the column fills the
+/// scroller and the tools are pinned to the region's right edge. `column` and `tools_left` are from the region's left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SidebarView {
+    pub(super) sidebar: f32,
+    pub(super) content: f32,
+    pub(super) column: f32,
+    pub(super) tools_left: f32,
+    pub(super) narrow: bool,
+}
+
+impl SidebarView {
+    pub(super) fn of(width: f32) -> Self {
+        let width = width.max(0.);
+        if width <= NARROW_MAX_WIDTH {
+            let sidebar = width * 0.3;
+            let content = width - sidebar;
+            return Self {
+                sidebar,
+                content,
+                column: (content - CONTENT_GUTTER).max(0.),
+                tools_left: (content - TOOLS_WIDTH).max(0.),
+                narrow: true,
+            };
+        }
+        let free = width - SIDEBAR_TOTAL_WIDTH - CONTENT_REGION_BASIS;
+        let (sidebar, content) = if free >= 0. {
+            (
+                SIDEBAR_TOTAL_WIDTH + free / 2.,
+                CONTENT_REGION_BASIS + free / 2.,
+            )
+        } else {
+            (SIDEBAR_TOTAL_WIDTH, width - SIDEBAR_TOTAL_WIDTH)
+        };
+        let column = (content - CONTENT_GUTTER - TOOLS_WIDTH - TOOLS_END_MARGIN)
+            .clamp(COLUMN_MIN, COLUMN_MAX);
+        Self {
+            sidebar,
+            content,
+            column,
+            tools_left: column,
+            narrow: false,
+        }
+    }
+
+    /// The tools of a page whose own column is wider than `contentColumn_jnk11m` (Server Profile beside its card),
+    /// at `left` while the region has room for them there.
+    pub(super) fn tools_after(self, left: f32) -> f32 {
+        if self.narrow {
+            return self.tools_left;
+        }
+        let room = self.content - CONTENT_GUTTER - TOOLS_WIDTH - TOOLS_END_MARGIN;
+        left.min(room.max(COLUMN_MIN))
+    }
+}
+
+/// The shell's backgrounds are plain `background: var(--background-base-*)` with no `--background-gradient-*` form,
+/// so under a colour theme they are the opaque mixed palette colour, never the translucent layer laid on the
+/// window's gradient (which let the main window's backdrop and its rail and channel list shades show through).
+pub(super) fn solid(token: &str) -> gpui::Rgba {
+    super::settings::client_theme::solid(token)
+}
+
+/// `sidebarRegion_jnk11m`: `flex: 1 0 264px`, or `flex: 1 1 30%` from 0 under 780px.
+pub(super) fn sidebar_region(view: SidebarView) -> gpui::Div {
+    div()
+        .relative()
+        .h_full()
+        .flex_grow(1.)
+        .map(|this| {
+            if view.narrow {
+                this.flex_shrink(1.)
+                    .flex_basis(gpui::relative(0.3))
+                    .min_w(px(0.))
+            } else {
+                this.flex_shrink_0()
+                    .flex_basis(px(SIDEBAR_TOTAL_WIDTH))
+                    .min_w(px(SIDEBAR_TOTAL_WIDTH))
+            }
+        })
+}
+
+/// `contentRegion_jnk11m`: `flex: 1 1 800px` (`70%` under 780px) on `--background-base-low`.
+pub(super) fn content_region(view: SidebarView) -> gpui::Div {
+    div()
+        .relative()
+        .h_full()
+        .flex_grow(1.)
+        .flex_shrink(1.)
+        .map(|this| {
+            if view.narrow {
+                this.flex_basis(gpui::relative(0.7))
+            } else {
+                this.flex_basis(px(CONTENT_REGION_BASIS))
+            }
+        })
+        .min_w(px(0.))
+        .bg(solid("--background-base-low"))
+}
+
+/// `toolsContainer_jnk11m` holding the close button (`closeButton_e76OBR`: 36px, 2px border, `--interactive-*`
+/// colours) and its `ESC` keybind (`keybind_e76OBR`: 6px under it, centred, `body-xs/semibold`).
+pub(super) fn close_tools(
+    id: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Div {
+    let group = SharedString::from(format!("{id}-tools"));
+    div()
+        .group(group.clone())
+        .pt(px(60.))
+        .w(px(TOOLS_WIDTH))
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(
+            div()
+                .id(id)
+                .size(px(36.))
+                .flex_none()
+                .rounded_full()
+                .border_2()
+                .border_color(color("--interactive-text-default"))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|style| {
+                    style
+                        .bg(color("--interactive-background-hover"))
+                        .border_color(color("--interactive-text-hover"))
+                })
+                .active(|style| {
+                    style
+                        .bg(color("--interactive-background-active"))
+                        .border_color(color("--interactive-text-active"))
+                })
+                .child(
+                    icon("settings_esc_close", 18., "--interactive-text-default")
+                        .group_hover(group.clone(), |style| {
+                            style.text_color(color("--interactive-text-hover"))
+                        }),
+                )
+                .on_click(on_click),
+        )
+        .child(
+            div()
+                .mt(px(6.))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(FontWeight(600.))
+                .text_color(color("--interactive-text-default"))
+                .group_hover(group, |style| {
+                    style.text_color(color("--interactive-text-hover"))
+                })
+                .child("ESC"),
+        )
+}
+
 /// `deleteGuild` (module 727419): `POST /guilds/{id}/delete` (`GUILD_DELETE`, module 652215), which is the route that
 /// takes the MFA step; the plain `DELETE /guilds/{id}` is not what the official client sends.
 fn delete_guild_request(guild: Id) -> Request {
@@ -2129,6 +2221,61 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_regions_split_as_the_standard_sidebar_view_does() {
+        // `guild-soundboard-darker-cozy.json` at 1280: sidebar region 372, content region 372..1280, the column
+        // 740 wide and the tools at 1112.
+        let at_1280 = SidebarView::of(1280.);
+        assert_eq!((at_1280.sidebar, at_1280.content), (372., 908.));
+        assert_eq!(at_1280.column, 740.);
+        assert_eq!(at_1280.sidebar + at_1280.tools_left, 1112.);
+        assert!(!at_1280.narrow);
+        // Maximized on 1920: half of the 856 past 1064 to each region; the column stops at 740.
+        let at_1920 = SidebarView::of(1920.);
+        assert_eq!((at_1920.sidebar, at_1920.content), (692., 1228.));
+        assert_eq!((at_1920.column, at_1920.tools_left), (740., 740.));
+        // 2560: still 740, the rest of the region stays empty.
+        let at_2560 = SidebarView::of(2560.);
+        assert_eq!((at_2560.sidebar, at_2560.content), (1012., 1548.));
+        assert_eq!(at_2560.column, 740.);
+        // At 1064 the bases fit exactly.
+        assert_eq!(SidebarView::of(1064.).sidebar, 264.);
+        assert_eq!(SidebarView::of(1064.).column, 727.);
+    }
+
+    #[test]
+    fn below_the_bases_only_the_content_shrinks() {
+        // The 940px minimum window: the sidebar keeps 264, the column gives way to the gutter and the tools.
+        let at_940 = SidebarView::of(940.);
+        assert_eq!((at_940.sidebar, at_940.content), (264., 676.));
+        assert_eq!((at_940.column, at_940.tools_left), (603., 603.));
+        // 781: the column is held at its 460 minimum.
+        let at_781 = SidebarView::of(781.);
+        assert_eq!((at_781.sidebar, at_781.content), (264., 517.));
+        assert_eq!(at_781.column, 460.);
+        assert!(!at_781.narrow);
+    }
+
+    #[test]
+    fn under_780_the_regions_are_thirty_and_seventy_percent() {
+        let at_700 = SidebarView::of(700.);
+        assert!(at_700.narrow);
+        assert!((at_700.sidebar - 210.).abs() < 1e-3 && (at_700.content - 490.).abs() < 1e-3);
+        // The column fills the scroller less its gutter; the tools sit on the region's right edge.
+        assert!((at_700.column - 474.).abs() < 1e-3);
+        assert!((at_700.tools_left - 454.).abs() < 1e-3);
+        assert!(SidebarView::of(780.).narrow);
+    }
+
+    #[test]
+    fn wide_pages_keep_their_tools_while_there_is_room() {
+        assert_eq!(SidebarView::of(1920.).tools_after(835.), 835.);
+        assert_eq!(SidebarView::of(1280.).tools_after(835.), 835.);
+        // 940: 676 - 16 - 36 - 21.
+        assert_eq!(SidebarView::of(940.).tools_after(835.), 603.);
+        assert!((SidebarView::of(700.).tools_after(835.) - 454.).abs() < 1e-3);
+    }
 
     #[test]
     fn the_profile_round_trips_as_module_9994_maps_it() {
@@ -2170,128 +2317,51 @@ mod tests {
     }
 
     #[test]
-    fn page_permissions_gate_sidebar_tabs_by_official_bits() {
-        assert!(page_allowed_for_perms(permissions::MANAGE_ROLES, Page::Roles));
-        assert!(page_allowed_for_perms(
-            permissions::MANAGE_ROLES,
-            Page::Members
-        ));
-        assert!(!page_allowed_for_perms(
-            permissions::MANAGE_ROLES,
-            Page::Profile
-        ));
-        assert!(!page_allowed_for_perms(permissions::MANAGE_ROLES, Page::Bans));
-        assert!(!page_allowed_for_perms(
-            permissions::MANAGE_ROLES,
-            Page::AuditLog
-        ));
-        assert!(!page_allowed_for_perms(permissions::MANAGE_ROLES, Page::Emoji));
-        assert!(!page_allowed_for_perms(
-            permissions::MANAGE_ROLES,
-            Page::Integrations
-        ));
+    fn save_notice_springs_in_anticipates_on_leave_and_unmounts() {
+        motion::reset_for_tests();
+        NOTICE_MOTION.with(|cell| *cell.borrow_mut() = NoticeMotion::default());
 
-        assert!(page_allowed_for_perms(permissions::BAN_MEMBERS, Page::Bans));
-        assert!(page_allowed_for_perms(
-            permissions::BAN_MEMBERS,
-            Page::Members
-        ));
-        assert!(!page_allowed_for_perms(
-            permissions::BAN_MEMBERS,
-            Page::AuditLog
-        ));
-        assert!(!page_allowed_for_perms(
-            permissions::BAN_MEMBERS,
-            Page::Profile
-        ));
+        motion::freeze(Some(0.));
+        motion::begin_frame(false);
+        assert!(notice_frame(false, "", "", false, false, None, 0).is_none());
 
-        assert!(page_allowed_for_perms(
-            permissions::VIEW_AUDIT_LOG,
-            Page::AuditLog
-        ));
-        assert!(page_allowed_for_perms(
-            permissions::VIEW_AUDIT_LOG,
-            Page::Bans
-        ));
-        assert!(!page_allowed_for_perms(
-            permissions::VIEW_AUDIT_LOG,
-            Page::Profile
-        ));
-        assert!(!page_allowed_for_perms(
-            permissions::VIEW_AUDIT_LOG,
-            Page::Roles
-        ));
+        // Enter: starts near 0 opacity and offset below rest.
+        let p0 = notice_frame(true, "Unsaved!", "Save Changes", false, false, None, 0)
+            .expect("notice mounts when dirty");
+        assert!(p0.offset_y > 50.);
 
-        assert!(page_allowed_for_perms(
-            permissions::CREATE_GUILD_EXPRESSIONS,
-            Page::Emoji
-        ));
-        assert!(page_allowed_for_perms(
-            permissions::CREATE_GUILD_EXPRESSIONS,
-            Page::Stickers
-        ));
-        assert!(page_allowed_for_perms(
-            permissions::CREATE_GUILD_EXPRESSIONS,
-            Page::Soundboard
-        ));
-        assert!(!page_allowed_for_perms(
-            permissions::CREATE_GUILD_EXPRESSIONS,
-            Page::Profile
-        ));
+        // After ~400ms the spring settles near rest.
+        motion::freeze(Some(400.));
+        motion::begin_frame(false);
+        let p1 = notice_frame(true, "Unsaved!", "Save Changes", false, false, None, 0)
+            .expect("notice stays mounted");
+        assert!(p1.offset_y.abs() < 8.);
+        assert!(p1.opacity > 0.9);
 
-        assert!(page_allowed_for_perms(
-            permissions::MANAGE_WEBHOOKS,
-            Page::Integrations
-        ));
-        assert!(!page_allowed_for_perms(
-            permissions::MANAGE_WEBHOOKS,
-            Page::Profile
-        ));
+        // Leave: anticipation bounce holds the notice visible past t=0 and nudges slightly upward.
+        motion::freeze(Some(450.));
+        motion::begin_frame(false);
+        let p_leave = notice_frame(false, "", "", false, false, None, 0)
+            .expect("notice stays mounted during leave");
+        assert_eq!(p_leave.message, "Unsaved!");
+        assert!(!p_leave.interactive);
 
-        assert!(page_allowed_for_perms(
-            permissions::VIEW_GUILD_ANALYTICS,
-            Page::Insights
-        ));
-        assert!(!page_allowed_for_perms(
-            permissions::VIEW_GUILD_ANALYTICS,
-            Page::Profile
-        ));
+        motion::freeze(Some(530.));
+        motion::begin_frame(false);
+        let p_bounce = notice_frame(false, "", "", false, false, None, 0)
+            .expect("notice visible during anticipation");
+        assert!(p_bounce.offset_y < 0., "expected upward anticipation bounce");
 
-        assert!(!page_allowed_for_perms(
-            permissions::MANAGE_GUILD,
-            Page::Onboarding
-        ));
-        assert!(page_allowed_for_perms(
-            permissions::MANAGE_GUILD | permissions::MANAGE_ROLES,
-            Page::Onboarding
-        ));
-
-        for page in [
-            Page::Profile,
-            Page::Tag,
-            Page::Engagement,
-            Page::BoostPerks,
-            Page::Emoji,
-            Page::Stickers,
-            Page::Soundboard,
-            Page::Members,
-            Page::Roles,
-            Page::Invites,
-            Page::Access,
-            Page::Integrations,
-            Page::AppDirectory,
-            Page::SafetySetup,
-            Page::AuditLog,
-            Page::Bans,
-            Page::AutoMod,
-            Page::Community,
-            Page::Onboarding,
-            Page::Insights,
-            Page::Welcome,
-            Page::Landing,
-            Page::Template,
-        ] {
-            assert!(page_allowed_for_perms(permissions::ALL, page));
+        // After exit spring settles, the notice unmounts cleanly.
+        for step in (600..=2600).step_by(50) {
+            motion::freeze(Some(step as f64));
+            motion::begin_frame(false);
+            if notice_frame(false, "", "", false, false, None, 0).is_none() {
+                motion::freeze(None);
+                return;
+            }
         }
+        motion::freeze(None);
+        panic!("save notice never finished leaving");
     }
 }

@@ -2224,7 +2224,12 @@ impl Root {
             add: op.add,
             location: op.location,
             burst: op.burst,
+            user: None,
         });
+        // `N("MESSAGE_REACTION_ADD"/"_REMOVE")` in module 649963: the reactors of an open popout or modal follow.
+        if !crate::inert::on() && !crate::storage::is_capture_run() {
+            self.note_own_reactor(message, &op.emoji, op.burst, op.add);
+        }
         // The optimistic change counts plain reactions; a super reaction waits for the gateway's echo.
         if !op.burst && !crate::inert::on() && !crate::storage::is_capture_run() {
             let (name, emoji_id) = parse_reaction_route(&op.emoji);
@@ -2594,7 +2599,7 @@ impl Root {
                         .rounded(px(8.))
                         .bg(color("--background-surface-higher"))
                         .border_1()
-                        .border_color(color("--border-subtle"))
+                        .border_color(color(super::settings::client_theme::menu_border()))
                         .shadow(vec![super::shadow_high()])
                         .on_mouse_down_out(cx.listener(
                             |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -2708,8 +2713,9 @@ impl Root {
         window: &Window,
         width: f32,
     ) -> AnyElement {
-        let height = 2. + 16. + rows.iter().map(|(_, height)| height).sum::<f32>();
         let viewport = window.viewport_size();
+        let max_h = (f32::from(viewport.height) - 16.).max(120.);
+        let height = (2. + 16. + rows.iter().map(|(_, height)| height).sum::<f32>()).min(max_h);
         let right_side = f32::from(row.right()) + 4. + width <= f32::from(viewport.width) - 8.;
         let left = if right_side {
             f32::from(row.right()) + 4.
@@ -2728,9 +2734,11 @@ impl Root {
                 .left(px(left))
                 .top(px(top))
                 .w(px(width))
+                .max_h(px(max_h))
+                .overflow_y_scroll()
                 .rounded(px(8.))
                 .border_1()
-                .border_color(color("--border-subtle"))
+                .border_color(color(super::settings::client_theme::menu_border()))
                 .bg(color("--background-surface-higher"))
                 .shadow(vec![super::shadow_high()])
                 .p(px(8.))
@@ -3166,6 +3174,8 @@ impl Root {
             .quick_reactions()
             .into_iter()
             .chain(self.hover_bar_reactions())
+            // Add Reaction's submenu lists up to twelve more: favourites, then the frecent ones.
+            .chain(self.priority_reactions().into_iter().take(12))
             .collect();
         for item in wanted {
             self.request_quick_reaction_item(&item);

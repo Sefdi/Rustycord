@@ -341,6 +341,7 @@ impl Drop for Camera {
 
 fn camera_config(target: Target) -> Config {
     Config {
+        codec: crate::VideoCodec::H264,
         width: target.width as u32,
         height: target.height as u32,
         fps: target.fps,
@@ -382,13 +383,16 @@ impl Pipeline {
             Error::failed(format!("camera did not provide a {width}x{height} picture"))
         })?;
         let chroma = self.encoder.chroma();
+        let preview_bytes = preview
+            .cpu_bytes()
+            .ok_or_else(|| Error::failed("camera preview missing CPU bytes"))?;
         to_yuv420(
             Raw {
                 width,
                 height,
                 stride: width * 4,
                 order: PixelOrder::Rgba,
-                data: &preview.data,
+                data: preview_bytes,
             },
             width,
             height,
@@ -412,6 +416,7 @@ impl Pipeline {
             timestamp: rtp_ticks(self.origin.elapsed()),
             keyframe: output.keyframe,
             data: output.data,
+            codec: crate::VideoCodec::H264,
         });
         // A requested keyframe that did not come out as one is asked for again.
         if force && !encoded.as_ref().is_some_and(|frame| frame.keyframe) {

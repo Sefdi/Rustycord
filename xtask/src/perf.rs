@@ -6,8 +6,15 @@
 //!
 //! Scenarios: `all` (default), `start`, `idle`, `typing`, `scroll`, `soak`, `states` (idle shown, minimised and in a
 //! simulated call, first openings, switches, twenty channel visits), `idle10` (ten minutes of idle) and `pickers` (the
-//! memory before the emoji and sticker pickers open, right after they close, and 45 and 90 s later). The report goes
+//! memory before the emoji and sticker pickers open, right after they close, and 45 and 90 s later) and `lean` (idle
+//! focused, unfocused, under off-screen gateway events and minimised, with threads and memory by holder). The report goes
 //! to `design/perf/<label>.md`.
+//!
+//! `latency` runs two processes with the latency spans on (`RUSTYCORD_LATENCY=1`, `app/src/latency.rs`) and a picture
+//! cache of their own: `cold` starts with an empty one, `warm` with what `cold` left. Each opens DMs and server channels,
+//! the clip editor on the clips of `--clips <folder>` (copied, so the originals are never written), and reports the
+//! percentiles of the time to paint of pictures (by source and kind), openings, the clip editor's stages, frames and the
+//! frames an asynchronous result waited for. `warm` also has the idle windows of the memory and CPU budgets.
 //! The real server is only selected, scrolled and read: no write is sent from a harness run.
 //!
 //! `--replay <folder>` runs every scenario against a local replay of Discord (`replay.rs`) instead of the real servers:
@@ -36,6 +43,22 @@ const TARGET_START_MS: f64 = 1000.;
 const BUDGET_INPUT_MS: f64 = 16.;
 const BUDGET_FRAME_MS: f64 = 16.7;
 const BUDGET_IDLE_CPU_PCT: f64 = 1.;
+// Proposed budgets of the `latency` scenario (p90, milliseconds; at 60 Hz a frame is 16.7 ms): a picture already in
+// memory paints within three frames, one read from disk within six, a downloaded one within half a second; an opening
+// shows its route within three frames and its messages within half a second; the clip editor shows its first thumbnail
+// within a second; at most one asynchronous result in twenty waits more than a frame for its paint.
+const BUDGET_IMAGE_MEMORY_MS: f64 = 50.;
+const BUDGET_IMAGE_DISK_MS: f64 = 100.;
+const BUDGET_IMAGE_NETWORK_MS: f64 = 500.;
+const BUDGET_NAV_VIEW_MS: f64 = 50.;
+const BUDGET_NAV_MESSAGES_MS: f64 = 500.;
+const BUDGET_CLIP_FIRST_THUMB_MS: f64 = 1000.;
+const BUDGET_WAIT_LATE_PCT: f64 = 5.;
+// A view redrawn from a background thread at a stream's 60 frames a second starts a frame for every result before the
+// next one comes: no result waits longer than the stream's own frame period.
+const BUDGET_PULSE_START_MAX_MS: f64 = 1000. / 60.;
+/// A DM of the replay recording with pages of messages (and so avatars) to show.
+const LATENCY_DM: &str = "1572673030151340243";
 
 struct Options {
     release: bool,
@@ -55,6 +78,8 @@ struct Options {
     record: Option<PathBuf>,
     ready_delay_ms: Option<u64>,
     no_latency: bool,
+    /// `--clips <folder>`: the clips the `latency` scenario opens in the editor (copies of them).
+    clips: Option<PathBuf>,
 }
 
 fn parse(args: &[&str]) -> Result<Options> {
@@ -73,6 +98,7 @@ fn parse(args: &[&str]) -> Result<Options> {
         record: None,
         ready_delay_ms: None,
         no_latency: false,
+        clips: None,
     };
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -82,11 +108,12 @@ fn parse(args: &[&str]) -> Result<Options> {
             "--no-wait" => options.wait = false,
             "--no-latency" => options.no_latency = true,
             "--runs" | "--laps" | "--scenario" | "--label" | "--idle-secs" | "--timeout-min"
-            | "--exe" | "--replay" | "--record" | "--ready-delay-ms" => {
+            | "--exe" | "--replay" | "--record" | "--ready-delay-ms" | "--clips" => {
                 let value = rest.next().copied().context("flag without a value")?;
                 match *flag {
                     "--replay" => options.replay = Some(PathBuf::from(value)),
                     "--record" => options.record = Some(PathBuf::from(value)),
+                    "--clips" => options.clips = Some(PathBuf::from(value)),
                     "--ready-delay-ms" => options.ready_delay_ms = Some(value.parse()?),
                     "--exe" => {
                         options.exe = Some(PathBuf::from(value));
@@ -101,17 +128,21 @@ fn parse(args: &[&str]) -> Result<Options> {
                 }
             }
             other => bail!(
-                "usage: cargo xtask perf [--release] [--runs N] [--laps N] [--scenario all|start|idle|typing|scroll|soak|stickers|hitch|anim|states|idle10|pickers] [--label L] [--no-build] [--no-wait] [--idle-secs N] [--timeout-min N] [--exe PATH] [--replay FOLDER [--ready-delay-ms N] [--no-latency]] [--record FOLDER], got {other}"
+                "usage: cargo xtask perf [--release] [--runs N] [--laps N] [--scenario all|start|idle|typing|scroll|soak|stickers|hitch|anim|states|idle10|pickers|lean|prof|latency [--clips FOLDER]] [--label L] [--no-build] [--no-wait] [--idle-secs N] [--timeout-min N] [--exe PATH] [--replay FOLDER [--ready-delay-ms N] [--no-latency]] [--record FOLDER], got {other}"
             ),
         }
     }
     if ![
         "all", "start", "idle", "typing", "scroll", "soak", "stickers", "hitch", "anim", "states",
-        "idle10", "pickers",
+        "idle10", "pickers", "lean", "prof", "probe", "latency",
     ]
     .contains(&options.scenario.as_str())
     {
         bail!("unknown scenario {}", options.scenario);
+    }
+    if options.scenario == "latency" && options.replay.is_none() {
+        // Two starts per run, one with an empty picture cache: only a replay answers them without signing in again.
+        bail!("the latency scenario takes --replay");
     }
     if options.record.is_some() {
         // A recording signs in once: one run of one script.
@@ -273,6 +304,128 @@ fn idle10_script() -> String {
         .to_owned()
 }
 
+/// The server `REAL_CHANNEL` belongs to; the `lean` scenario's events go there while the fixture's channel is open.
+const REAL_GUILD: &str = "1554855651514122281";
+/// The fixture's server and its text channel (`36 109` and the last of [`VISIT_CHANNELS`]).
+const FIXTURE_GUILD: &str = "1568692564637524109";
+const FIXTURE_CHANNEL: &str = "1568692565136375900";
+
+/// What a busy account receives while nothing it shows changes: presences of people not on screen, typing, reactions
+/// and voice states in a channel of another server. `count` events, one every `every_ms`, each with its own user.
+fn offscreen_events(count: usize, every_ms: u64) -> String {
+    let mut steps = String::new();
+    for index in 0..count {
+        let kind = match index % 8 {
+            0..=3 => 0,
+            4 | 5 => 1,
+            6 => 2,
+            _ => 3,
+        };
+        steps.push_str(&offscreen_event(kind, index));
+        steps.push_str(&format!("; wait {every_ms}; "));
+    }
+    steps
+}
+
+/// `count` events of one kind of [`offscreen_event`], one every `every_ms`.
+fn offscreen_events_of(kind: usize, count: usize, every_ms: u64) -> String {
+    (0..count)
+        .map(|index| format!("{}; wait {every_ms}; ", offscreen_event(kind, index)))
+        .collect()
+}
+
+/// One event a busy account receives about something not on screen: 0 a presence, 1 typing, 2 a reaction, 3 a voice
+/// state, each from user number `index`.
+fn offscreen_event(kind: usize, index: usize) -> String {
+    let user = 900_000_000_000_000_000u64 + index as u64;
+    match kind {
+        0 => format!(
+            r#"gw PRESENCE_UPDATE {{"user":{{"id":"{user}"}},"guild_id":"{REAL_GUILD}","status":"online","activities":[]}}"#
+        ),
+        1 => format!(
+            r#"gw TYPING_START {{"channel_id":"{REAL_CHANNEL}","guild_id":"{REAL_GUILD}","user_id":"{user}","timestamp":1764800000}}"#
+        ),
+        2 => format!(
+            r#"gw MESSAGE_REACTION_ADD {{"channel_id":"{REAL_CHANNEL}","guild_id":"{REAL_GUILD}","message_id":"1","user_id":"{user}","emoji":{{"id":null,"name":"A"}},"type":0}}"#
+        ),
+        _ => format!(
+            r#"gw VOICE_STATE_UPDATE {{"guild_id":"{REAL_GUILD}","channel_id":null,"user_id":"{user}","session_id":"s","deaf":false,"mute":false,"self_deaf":false,"self_mute":false,"self_video":false,"suppress":false}}"#
+        ),
+    }
+}
+
+/// A sampled window of `ms`: the process's numbers at its start and end, and the threads that used the CPU in it.
+fn window_of(label: &str, ms: u64) -> String {
+    format!(
+        "perf sample {label}0; perf threads begin; wait {ms}; perf sample {label}1; perf threads end; "
+    )
+}
+
+/// The `lean` scenario: the start's stages, then CPU, renders and threads idle with the window focused, unfocused,
+/// under a stream of gateway events that change nothing on screen, and minimised, with the memory by holder.
+fn lean_script(options: &Options) -> String {
+    let window = |label: &str| window_of(label, options.idle_secs * 1000);
+    let mut steps = String::from("perf start; perf sample start; wait 3000; perf timeline; ");
+    // By id: a larger (synthetic) account puts other servers before the fixture's in the rail.
+    steps.push_str(&format!(
+        "go guild {FIXTURE_GUILD} {FIXTURE_CHANNEL}; wait 3000; perf caches idle; perf heap; perf ws; "
+    ));
+    steps.push_str(&window("vis"));
+    steps.push_str("native deactivate; wait 2000; ");
+    steps.push_str(&window("unf"));
+    // The same number of harness steps without events, so the steps' own cost is told from the events'.
+    steps.push_str("perf sample ctl0; perf threads begin; ");
+    steps.push_str(&"wait 125; ".repeat(120));
+    steps.push_str("perf sample ctl1; perf threads end; ");
+    steps.push_str("perf sample evt0; perf threads begin; ");
+    steps.push_str(&offscreen_events(120, 125));
+    steps.push_str("perf sample evt1; perf threads end; ");
+    // What the events leave behind: typing notices run out ten seconds later.
+    steps.push_str(&window_of("tail", 11_000));
+    steps.push_str("window minimize; wait 3000; ");
+    steps.push_str(&window("min"));
+    steps.push_str(
+        "perf ws; perf caches min; window restore; wait 2500; native activate; wait 1000; ",
+    );
+    steps.push_str("perf sample end; perf caches end; perf heap");
+    steps
+}
+
+/// The `prof` scenario: where the UI thread spends its time idle with the window focused, unfocused and minimised,
+/// and what the thread woken most often does (`app/src/perf/prof.rs`).
+fn prof_script(options: &Options) -> String {
+    let ms = options.idle_secs * 1000;
+    let profile = |label: &str| {
+        format!(
+            "perf sample {label}0; perf prof begin; wait {ms}; perf prof end 30; perf sample {label}1; "
+        )
+    };
+    let mut steps = format!(
+        "perf start; perf sample start; wait 3000; go guild {FIXTURE_GUILD} {FIXTURE_CHANNEL}; wait 3000; "
+    );
+    steps.push_str(&profile("vis"));
+    steps.push_str("native deactivate; wait 2000; ");
+    steps.push_str(&profile("unf"));
+    // Which off-screen events redraw: presences, reactions and voice states, each kind on its own (typing last, as its
+    // notices run out ten seconds later), with the UI thread profiled under the presences.
+    steps.push_str("perf sample evp0; perf prof begin; ");
+    steps.push_str(&offscreen_events_of(0, 32, 125));
+    steps.push_str("perf prof end 30; perf sample evp1; wait 1000; ");
+    for (label, kind) in [("evr", 2), ("evv", 3), ("evt", 1)] {
+        steps.push_str(&format!("perf sample {label}0; "));
+        steps.push_str(&offscreen_events_of(kind, 32, 125));
+        steps.push_str(&format!("perf sample {label}1; wait 1000; "));
+    }
+    steps.push_str("perf sample tail0; wait 11000; perf sample tail1; ");
+    steps.push_str("window minimize; wait 3000; ");
+    steps.push_str(&profile("min"));
+    steps.push_str(&format!(
+        "perf prof begin waker; wait {ms}; perf prof end 15; "
+    ));
+    steps.push_str("window restore; wait 1500; perf sample end");
+    steps
+}
+
 /// The `pickers` scenario: private bytes at idle, right after the emoji picker and then the sticker picker were each
 /// opened once and closed, and 45 s (the decoded-picture cache's idle time) and 90 s after that.
 fn pickers_script() -> String {
@@ -284,9 +437,83 @@ fn pickers_script() -> String {
     )
 }
 
+/// The `latency` scenario's script for its `cold` or `warm` process: the start, DM and channel openings (first visits,
+/// then visits again), the clip editor on two clips when `clips` holds some, the idle windows (`warm` only), then the
+/// spans' report under the process's name.
+fn latency_script(options: &Options, process: &str, clips: Option<&Path>) -> String {
+    let mut steps = String::from("perf start; perf sample start; wait 6000; perf timeline; ");
+    steps.push_str(&format!("go dm-id {LATENCY_DM}; wait 3000; "));
+    for index in 0..3 {
+        steps.push_str(&format!("go dm {index}; wait 2500; "));
+    }
+    // By id: where the server sits in the rail depends on the recording.
+    for (_, channel) in &VISIT_CHANNELS[..4] {
+        steps.push_str(&format!("go guild {REAL_GUILD} {channel}; wait 2500; "));
+    }
+    // Again: their messages and pictures are in memory now.
+    steps.push_str(&format!(
+        "go dm-id {LATENCY_DM}; wait 2500; go dm 0; wait 2500; "
+    ));
+    steps.push_str(&format!(
+        "go guild {REAL_GUILD} {REAL_CHANNEL}; wait 2500; go guild {REAL_GUILD} {}; wait 2500; ",
+        VISIT_CHANNELS[3].1
+    ));
+    if let Some(clips) = clips {
+        steps.push_str(&format!(
+            "clips library {}; wait 1000; clips open 0; wait 10000; clips editor; clips close; wait 1500; \
+             clips open 1; wait 10000; clips editor; clips close; wait 1500; ",
+            clips.display()
+        ));
+    }
+    if process == "warm" {
+        steps.push_str(&format!(
+            "go guild {FIXTURE_GUILD} {FIXTURE_CHANNEL}; wait 2000; perf sample idle0; wait {ms}; perf sample idle1; perf caches idle1; wait {ms}; \
+             perf sample idle2; ",
+            ms = options.idle_secs * 1000
+        ));
+    }
+    steps.push_str(&format!("latency report {process}; latency dump; "));
+    if process == "warm" {
+        // A pointer moving fast along the server list, posted once a millisecond: the frames it gets, measured alone.
+        steps.push_str(
+            "latency reset; native move 36 109; native flood 36 109 300 4000; wait 500; latency report flood; ",
+        );
+        // With the pointer gone and still, a background thread's results redraw the main view 60 times a second (a
+        // stream's frames): each one is to start a frame within a display interval.
+        steps.push_str(
+            "native leave; wait 300; latency reset; pulse 60 3000; wait 200; latency report pulse; ",
+        );
+    }
+    steps.push_str("perf sample end; perf caches end");
+    steps
+}
+
+/// Copies the files of `from` (not its folders) into a new, empty `to`: the clips the editor opens, which it may write.
+fn copy_clips(from: &Path, to: &Path) -> Result<()> {
+    let _ = fs::remove_dir_all(to);
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
 fn script(options: &Options) -> String {
     if options.scenario == "pickers" {
         return pickers_script();
+    }
+    if options.scenario == "lean" {
+        return lean_script(options);
+    }
+    if options.scenario == "prof" {
+        return prof_script(options);
+    }
+    // `probe`: the steps of `RUSTYCORD_PERF_STEPS`, for a one-off question.
+    if options.scenario == "probe" {
+        return std::env::var("RUSTYCORD_PERF_STEPS").unwrap_or_default();
     }
     if options.scenario == "states" {
         return states_script(options);
@@ -437,6 +664,11 @@ fn build(repo: &Path, release: bool) -> Result<PathBuf> {
         bail!("rustycord did not build");
     }
     Ok(exe_of(repo, release))
+}
+
+/// A folder of the `latency` scenario's, outside the repository: its picture cache or its copies of the clips.
+fn latency_dir(label: &str, what: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("rustycord-latency-{label}-{what}"))
 }
 
 fn exe_of(repo: &Path, release: bool) -> PathBuf {
@@ -616,6 +848,15 @@ fn metrics(log: &str) -> BTreeMap<String, f64> {
             if let Some(value) = fields(values).get("ms") {
                 out.insert(format!("click.{}.ms", label.trim()), *value);
             }
+        } else if let Some(rest) = line.strip_prefix("latency ")
+            && let Some((name, values)) = rest.split_once(':')
+            && !name.contains(' ')
+            && name != "off"
+        {
+            // The spans' report (`app/src/latency.rs`): `latency <process>.<measure>: n=.. p50_ms=.. ..`.
+            for (key, value) in fields(values) {
+                out.insert(format!("latency.{}.{key}", name.trim()), value);
+            }
         } else if let Some(rest) = line.strip_prefix("frames type:") {
             let values = fields(rest);
             for key in ["median_ms", "p95_ms", "worst_ms"] {
@@ -641,6 +882,7 @@ fn metrics(log: &str) -> BTreeMap<String, f64> {
         for (field, name) in [
             ("heap", "heap_mb"),
             ("heap_peak", "heap_peak_mb"),
+            ("private_ws", "private_ws_mb"),
             ("commit_image", "commit_image_mb"),
             ("commit_mapped", "commit_mapped_mb"),
             ("commit_private", "commit_private_mb"),
@@ -704,9 +946,34 @@ fn budget(name: &str) -> Option<(f64, Option<f64>)> {
         }
         "idle1.cpu_pct" | "idle2.cpu_pct" | "home1.cpu_pct" => Some((BUDGET_IDLE_CPU_PCT, None)),
         "type.median_ms" | "type.p95_ms" => Some((BUDGET_INPUT_MS, None)),
+        n if n.starts_with("latency.") => latency_budget(n).map(|limit| (limit, None)),
         n if (n.starts_with("scroll.") || n.starts_with("watch.")) && n.ends_with(".p95_ms") => {
             Some((BUDGET_FRAME_MS, None))
         }
+        _ => None,
+    }
+}
+
+/// The proposed budget of a `latency.<process>.<measure>.<field>` metric.
+fn latency_budget(name: &str) -> Option<f64> {
+    let rest = name.strip_prefix("latency.")?;
+    let (_process, measure) = rest.split_once('.')?;
+    if let Some(completion) = measure.strip_prefix("wait.") {
+        if completion == "pulse.to_start.max_ms" {
+            return Some(BUDGET_PULSE_START_MAX_MS);
+        }
+        return completion
+            .ends_with(".late_pct")
+            .then_some(BUDGET_WAIT_LATE_PCT);
+    }
+    let measure = measure.strip_suffix(".p90_ms")?;
+    match measure {
+        "image.memory.all" => Some(BUDGET_IMAGE_MEMORY_MS),
+        "image.disk.all" => Some(BUDGET_IMAGE_DISK_MS),
+        "image.network.all" => Some(BUDGET_IMAGE_NETWORK_MS),
+        "clip.first_thumb" => Some(BUDGET_CLIP_FIRST_THUMB_MS),
+        n if n.starts_with("nav.") && n.ends_with(".view") => Some(BUDGET_NAV_VIEW_MS),
+        n if n.starts_with("nav.") && n.ends_with(".messages") => Some(BUDGET_NAV_MESSAGES_MS),
         _ => None,
     }
 }
@@ -728,6 +995,21 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
             .map(|(name, script)| (name.to_owned(), script))
             .collect(),
         "anim" => vec![("anim".to_owned(), anim_script())],
+        "latency" => {
+            let clips = options
+                .clips
+                .as_ref()
+                .map(|_| latency_dir(&options.label, "clips"));
+            ["cold", "warm"]
+                .iter()
+                .map(|process| {
+                    (
+                        (*process).to_owned(),
+                        latency_script(&options, process, clips.as_deref()),
+                    )
+                })
+                .collect()
+        }
         "states" => vec![
             ("states".to_owned(), states_script(&options)),
             ("voice".to_owned(), voice_script(&options)),
@@ -773,7 +1055,27 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
             options.runs, options.scenario
         );
         let mut merged = BTreeMap::new();
+        if options.scenario == "latency" {
+            // The spans on, and the start and picture disk caches (off in capture runs unless asked for) in a folder
+            // of the scenario's own that the `cold` process finds empty and the `warm` one finds filled.
+            let cache = latency_dir(&options.label, "cache");
+            let _ = fs::remove_dir_all(&cache);
+            fs::create_dir_all(&cache)?;
+            // SAFETY: no other thread of this process reads the environment.
+            unsafe {
+                std::env::set_var("RUSTYCORD_LATENCY", "1");
+                std::env::set_var("RUSTYCORD_CACHE", "1");
+                std::env::set_var("RUSTYCORD_CACHE_DIR", &cache);
+            }
+        }
         for (name, script) in &scripts {
+            if let Some(from) = options
+                .clips
+                .as_ref()
+                .filter(|_| options.scenario == "latency")
+            {
+                copy_clips(from, &latency_dir(&options.label, "clips"))?;
+            }
             if let Some(folder) = &options.replay {
                 // A server of its own for each process, so every run is answered from the start of the recording.
                 let server = crate::replay::start(
@@ -855,6 +1157,7 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<()> {
             Some((limit, target)) => (
                 match target {
                     Some(target) => format!("<= {limit} (target {target})"),
+                    None if name.starts_with("latency.") => format!("<= {limit} (proposed)"),
                     None => format!("<= {limit}"),
                 },
                 if middle <= limit { "pass" } else { "FAIL" },
@@ -897,6 +1200,54 @@ mod tests {
     }
 
     #[test]
+    fn latency_lines_become_metrics_with_proposed_budgets() {
+        let log = "latency cold.image.network.all: n=40 p50_ms=120.0 p90_ms=310.5 p99_ms=800.0 max_ms=900.0\n\
+                   latency warm.wait.image: late=3 late_pct=7.5 n=40 p50_ms=9.0 p90_ms=20.0 p99_ms=30.0 max_ms=31.0\n\
+                   latency image seq=4 kind=avatar source=network total_ms=12.0\n\
+                   latency off: set RUSTYCORD_LATENCY=1\n";
+        let out = metrics(log);
+        assert_eq!(out["latency.cold.image.network.all.p90_ms"], 310.5);
+        assert_eq!(out["latency.warm.wait.image.late_pct"], 7.5);
+        assert!(!out.keys().any(|key| key.contains("seq")));
+        assert_eq!(
+            budget("latency.cold.image.network.all.p90_ms"),
+            Some((BUDGET_IMAGE_NETWORK_MS, None))
+        );
+        assert_eq!(
+            budget("latency.warm.nav.dm.first.cache.view.p90_ms"),
+            Some((BUDGET_NAV_VIEW_MS, None))
+        );
+        assert_eq!(
+            budget("latency.warm.wait.image.late_pct"),
+            Some((BUDGET_WAIT_LATE_PCT, None))
+        );
+        assert_eq!(budget("latency.cold.image.network.all.p50_ms"), None);
+        assert_eq!(
+            budget("latency.pulse.wait.pulse.to_start.max_ms"),
+            Some((BUDGET_PULSE_START_MAX_MS, None))
+        );
+        assert_eq!(budget("latency.pulse.wait.update.to_start.max_ms"), None);
+    }
+
+    #[test]
+    fn the_latency_scenario_needs_a_replay_and_reports_each_process() {
+        assert!(parse(&["--scenario", "latency"]).is_err());
+        let options = parse(&["--scenario", "latency", "--replay", "x", "--clips", "c"]).unwrap();
+        let cold = latency_script(&options, "cold", Some(Path::new("C:/clips")));
+        assert!(cold.contains("clips library C:/clips; "));
+        assert!(
+            cold.ends_with("latency report cold; latency dump; perf sample end; perf caches end")
+        );
+        assert!(!cold.contains("perf sample idle1"));
+        let warm = latency_script(&options, "warm", None);
+        assert!(warm.contains("perf sample idle1") && !warm.contains("clips"));
+        assert!(warm.contains("native flood 36 109 300 4000; wait 500; latency report flood; "));
+        assert!(warm.contains(
+            "native leave; wait 300; latency reset; pulse 60 3000; wait 200; latency report pulse; "
+        ));
+    }
+
+    #[test]
     fn median_of_even_and_odd() {
         assert_eq!(median(&[3., 1., 2.]), 2.);
         assert_eq!(median(&[4., 1., 2., 3.]), 2.5);
@@ -907,5 +1258,21 @@ mod tests {
         let options = parse(&["--scenario", "typing"]).unwrap();
         assert!(script(&options).ends_with("perf sample end; perf caches end; perf heap"));
         assert!(parse(&["--scenario", "nope"]).is_err());
+    }
+
+    #[test]
+    fn the_lean_script_fits_on_a_command_line() {
+        let options = parse(&["--scenario", "lean"]).unwrap();
+        let lean = script(&options);
+        // CreateProcessW takes at most 32,767 characters, the executable and the other arguments included.
+        assert!(lean.len() < 30_000, "{} characters", lean.len());
+        assert!(lean.ends_with("perf sample end; perf caches end; perf heap"));
+        assert_eq!(lean.matches("gw PRESENCE_UPDATE").count(), 60);
+        let prof = script(&parse(&["--scenario", "prof"]).unwrap());
+        assert!(prof.len() < 30_000, "{} characters", prof.len());
+        assert_eq!(prof.matches("gw VOICE_STATE_UPDATE").count(), 32);
+        // A payload never holds the steps' separator: eight events are sixteen steps.
+        let events = offscreen_events(8, 125);
+        assert_eq!(events.matches(';').count(), 16);
     }
 }

@@ -25,22 +25,11 @@ pub(crate) struct Popout {
     pub gap: f32,
     /// The prompt of the status bubble, drawn once per open (module 645507, `useMemo`).
     pub prompt: &'static str,
+    pub scroll: gpui::ScrollHandle,
 }
 
 pub(super) fn profile_key(user: Id) -> String {
     format!("profile:{user}")
-}
-
-/// The circular `--opacity-black-40` darkening overlay shown when hovering a popout avatar.
-pub(super) fn popout_avatar_hover_overlay(group: &'static str) -> gpui::Div {
-    div()
-        .absolute()
-        .inset_0()
-        .size(px(80.))
-        .rounded_full()
-        .opacity(0.)
-        .group_hover(group, |style| style.opacity(1.))
-        .bg(color("--opacity-black-40"))
 }
 
 /// `getBadges` of the display profile (module 527212): the account's badges, then the server profile's
@@ -139,6 +128,7 @@ impl Root {
                 .size_full(),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
                 let anchor = this.tip_anchors.borrow().get(&lookup).copied();
                 if let Some(anchor) = anchor {
                     this.open_profile(user, anchor, left, cx);
@@ -171,6 +161,7 @@ impl Root {
         }
         let me = self.stores.current_user.as_ref().map(|current| current.id);
         let other = Some(user) != me;
+        self.clear_profile_popout();
         self.close_competing_popouts(super::keyboard::Layer::Profile);
         let mut route = format!(
             "/users/{user}/profile?type=popout&with_mutual_guilds={other}&with_mutual_friends={other}&with_mutual_friends_count=false"
@@ -190,6 +181,7 @@ impl Root {
             message,
             gap: 8.,
             prompt: super::profile_editor::random_prompt(),
+            scroll: gpui::ScrollHandle::new(),
         });
         self.link_popout(super::keyboard::Layer::Profile);
         if self.popout_parent(super::keyboard::Layer::Profile)
@@ -422,10 +414,10 @@ impl Root {
         }
         let palette = self.profile_palette(user.id, self.guild, false);
         let themed = palette.theme.is_some();
-        let light = palette
-            .theme
-            .as_ref()
-            .is_some_and(super::profile_theme::ProfileTheme::light);
+        let light = palette.theme.as_ref().map_or(
+            super::theme() == dc_tokens::Theme::Light,
+            super::profile_theme::ProfileTheme::light,
+        );
         let strong: Hsla = palette.text;
         let default: Hsla = palette.token("--text-default").into();
         let subtle: Hsla = palette.subtle;
@@ -520,8 +512,13 @@ impl Root {
                                     .size(px(80.))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .child(self.profile_avatar(&user, &self.stores.status, cx))
-                                    .child(popout_avatar_hover_overlay("self-popout-avatar"))
+                                    .child(self.profile_avatar_hoverable(
+                                        &user,
+                                        self.guild,
+                                        &self.stores.status,
+                                        "self-popout-avatar",
+                                        cx,
+                                    ))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.profile = None;
                                         this.open_full_profile(user.id, window, cx);
@@ -532,19 +529,7 @@ impl Root {
             )
             .child({
                 let prompt = popout.prompt;
-                let custom = self
-                    .stores
-                    .status_state()
-                    .and_then(|state| state.custom)
-                    .filter(|custom| !custom.text.is_empty());
-                let opens = custom.is_none().then_some(prompt);
-                status_bubble(prompt, custom.map(|custom| custom.text), &palette).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        // `onCloseProfile`, then the "Set your status" modal.
-                        this.profile = None;
-                        this.open_custom_status_with(opens, window, cx);
-                    }),
-                )
+                self.status_bubble(self.resolve_custom_status(user.id), prompt, &palette, cx)
             });
         // The button on the banner is on the top layer, above the profile effect, so it is drawn after it.
         let more = div()
@@ -554,8 +539,8 @@ impl Root {
             .size(px(32.))
             .rounded_full()
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.08))
-            .bg(hsla(0., 0., 0., 0.56))
+            .border_color(color("--opacity-white-8"))
+            .bg(color("--control-overlay-secondary-background-default"))
             .flex()
             .items_center()
             .justify_center()
@@ -570,9 +555,6 @@ impl Root {
                 cx,
             )
         });
-        let platform =
-            self.platform_icons(user.id, super::plugin_hooks::PlatformPlace::Profile, cx);
-        let has_platform = platform.is_some();
         let has_pronouns = pronouns.is_some();
         let has_tag = user.tag.is_some();
         let names = div()
@@ -622,11 +604,7 @@ impl Root {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_x(px(if has_pronouns || has_platform || has_tag {
-                        6.
-                    } else {
-                        9.33
-                    }))
+                    .gap_x(px(if has_pronouns || has_tag { 6. } else { 9.33 }))
                     .gap_y(px(2.))
                     .text_size(px(14.))
                     .line_height(px(18.))
@@ -658,10 +636,6 @@ impl Root {
                             line.into_any_element()
                         }
                     })
-                    .when_some(platform, |this, icons| {
-                        this.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                            .child(icons)
-                    })
                     .when_some(pronouns, |this, pronouns| {
                         let tip = super::tooltip::Tip::text(
                             dc_intl::t!("GI2A8C"),
@@ -672,9 +646,14 @@ impl Root {
                             .id(SharedString::from(format!("self-popout-pronouns-{}", user.id)))
                             .mr(px(2.))
                             .child(pronouns);
-                        this.when(!has_platform, |row| {
-                            row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                        })
+                        this.child(
+                            div()
+                                .mx(px(1.))
+                                .flex_none()
+                                .size(px(4.))
+                                .rounded_full()
+                                .bg(default),
+                        )
                         .child(self.with_tip(
                             format!("self-popout-pronouns-tip-{}", user.id),
                             tip,
@@ -720,6 +699,13 @@ impl Root {
                 ))
             })
             // Module 646986: the live activity cards (the Spotify track among them) come before the voice card.
+            .children(self.game_collection(
+                "popout",
+                super::dm_profile::BreadcrumbSurface::Popout,
+                user.id,
+                &palette,
+                cx,
+            ))
             .children(self.live_activity_cards(
                 user.id,
                 super::live_activity::Surface::Popout,
@@ -727,7 +713,7 @@ impl Root {
                 subtle,
                 cx,
             ))
-            .children(self.popout_voice_card(user.id, cx))
+            .children(self.profile_voice_card(user.id, &palette, false, cx))
             .children(
                 self.guild
                     .and_then(|guild| self.popout_roles(guild, user.id, cx)),
@@ -822,22 +808,7 @@ impl Root {
                 inset: false,
             }]
         } else {
-            vec![
-                BoxShadow {
-                    color: hsla(0., 0., if light { 0. } else { 1. }, 0.08),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hsla(0., 0., 0., 0.24),
-                    offset: point(px(0.), px(12.)),
-                    blur_radius: px(24.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-            ]
+            vec![super::shadow_border_in(light), super::shadow_high_in(light)]
         };
         let card = div()
             .id("profile-popout")
@@ -871,10 +842,20 @@ impl Root {
                     .child(header)
                     .child(
                         div()
-                            .id("self-popout-body-scroll")
+                            .relative()
                             .min_h(px(0.))
-                            .overflow_y_scroll()
-                            .child(body),
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id("self-popout-body-scroll")
+                                    .min_h(px(0.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&popout.scroll)
+                                    .child(body),
+                            )
+                            // `body_NOlkhE` (`95362.Ip` with `fade: true`, `thin_tqapBM fade_tqapBM`).
+                            .child(super::scrollbar::thin_vertical_fade(popout.scroll.clone())),
                     )
                     .child(footer)
                     .children(effect)
@@ -891,6 +872,10 @@ impl Root {
             )
         };
         let card = card.child(self.popout_card_probe(super::keyboard::Layer::Profile));
+        // A user popout opened from the activity popout's header is one of its portals.
+        let card = card.when(self.inventory_profile_child(), |card| {
+            card.child(self.inventory_child_probe(cx))
+        });
         let card = super::keyboard::outside(card, super::keyboard::Layer::Profile, cx);
         Some(
             deferred(
@@ -1137,72 +1122,6 @@ pub(super) fn status_text(prompt: &str, muted: Rgba) -> impl IntoElement {
         )
         .direction(crate::inline::Direction::AutoStart),
     )
-}
-
-/// `outer_rmCN9_`: this client's empty custom status, a speech bubble with two thought dots trailing to the avatar.
-///
-/// With a custom status set (`shown`) the bubble reads it; without one it is the add button with the `prompt`.
-fn status_bubble(
-    prompt: &str,
-    shown: Option<String>,
-    palette: &super::dm_profile::Palette,
-) -> gpui::Stateful<gpui::Div> {
-    let light_theme = palette
-        .theme
-        .as_ref()
-        .is_some_and(super::profile_theme::ProfileTheme::light);
-    let surface = palette.token("--background-surface-highest");
-    let border = palette.token(if palette.themed && !light_theme {
-        "--border-strong"
-    } else {
-        "--border-muted"
-    });
-    let default = palette.token("--text-default");
-    let muted = palette.token("--text-muted");
-    let dot = |size: f32, left: f32, top: f32| {
-        div()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .size(px(size))
-            .rounded_full()
-            .bg(surface)
-            .border_1()
-            .border_color(border)
-    };
-    div()
-        .id("self-popout-status-bubble")
-        .absolute()
-        .left(px(103.))
-        .top(px(96.))
-        .w(px(181.))
-        .cursor_pointer()
-        .child(
-            div()
-                .relative()
-                .rounded(px(16.))
-                .border_1()
-                .border_color(border)
-                .bg(surface)
-                .shadow(vec![BoxShadow {
-                    color: hsla(0., 0., 0., 0.14),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(4.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }])
-                .child(dot(20., 10., -8.))
-                .child(dot(10., -3., -15.))
-                // `content_rmCN9_`: the add icon is inline (16px, 4px after it), so the text wraps under it.
-                .child(div().px(px(12.)).py(px(8.)).map(|content| match shown {
-                    Some(text) => content
-                        .text_size(px(14.))
-                        .line_height(px(18.))
-                        .text_color(default)
-                        .child(text),
-                    None => content.child(status_text(prompt, muted)),
-                })),
-        )
 }
 
 #[cfg(test)]

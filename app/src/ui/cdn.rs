@@ -230,9 +230,136 @@ pub(crate) fn message_links_expiring(message: &dc_state::Message, now_ms: u64) -
         })
 }
 
+/// `GLOBAL_ENV.IMAGE_PROXY_ENDPOINTS` of the pinned build's `index.html`: the hosts of the image proxy's `/external/`
+/// copies.
+const IMAGE_PROXY_HOSTS: [&str; 2] = ["images-ext-1.discordapp.net", "images-ext-2.discordapp.net"];
+
+/// Module 534573 `o` (`v4`): a copy the image proxy made of an outside picture.
+fn image_proxy_copy(url: &url::Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| IMAGE_PROXY_HOSTS.contains(&host))
+        && url.path().starts_with("/external/")
+}
+
+/// Module 679164 `E` (`i`): an attachment on a signed host.
+fn signed_attachment(url: &url::Url) -> bool {
+    url.host_str().is_some_and(signed_host)
+        && ATTACHMENT_PATHS
+            .iter()
+            .any(|path| url.path().starts_with(path))
+}
+
+/// `URLSearchParams.set` on a query read as pairs: the value in place of the first pair of that name (the other pairs
+/// of that name dropped), else a new pair at the end.
+fn search_params_set(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
+    match pairs.iter().position(|(known, _)| known == name) {
+        Some(at) => {
+            pairs[at].1 = value.to_owned();
+            let mut seen = 0;
+            pairs.retain(|(known, _)| {
+                seen += usize::from(known == name);
+                known != name || seen == 1
+            });
+        }
+        None => pairs.push((name.to_owned(), value.to_owned())),
+    }
+}
+
+fn query_pairs(url: &url::Url) -> Vec<(String, String)> {
+    url.query_pairs()
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect()
+}
+
+/// Module 884037 `b`: the address a GIF picker tile asks for. A GIF or an animated picture the image proxy serves (an
+/// outside picture's copy, or an attachment) is asked for as an animated WebP: `format=webp` for a `.gif`, then
+/// `animated=true`, set as `URLSearchParams.set` does (in place when present, else at the end). Anything else is asked
+/// for as it is.
+pub(crate) fn picker_picture_url(src: &str) -> String {
+    let Ok(mut url) = url::Url::parse(src) else {
+        return src.to_owned();
+    };
+    if !(image_proxy_copy(&url) || signed_attachment(&url)) {
+        return src.to_owned();
+    }
+    let path = url.path().to_ascii_lowercase();
+    let gif = path.ends_with(".gif");
+    if !(gif || path.ends_with(".webp") || path.ends_with(".avif")) {
+        return src.to_owned();
+    }
+    let mut pairs = query_pairs(&url);
+    if gif {
+        search_params_set(&mut pairs, "format", "webp");
+    }
+    search_params_set(&mut pairs, "animated", "true");
+    url.query_pairs_mut().clear().extend_pairs(pairs);
+    url.to_string()
+}
+
+/// Module 534573 `Ec` with only a size (`side`, already `kr(size * devicePixelRatio)`): an image proxy copy gets
+/// `width` and `height`; a CDN address gets `size`, unless it already names a smaller one than `side`; any other
+/// address (or one that does not parse) is used as it is.
+pub(super) fn sized_picture(src: &str, side: u32) -> String {
+    let Ok(mut url) = url::Url::parse(src) else {
+        return src.to_owned();
+    };
+    let mut pairs = query_pairs(&url);
+    if image_proxy_copy(&url) {
+        search_params_set(&mut pairs, "width", &side.to_string());
+        search_params_set(&mut pairs, "height", &side.to_string());
+    } else if url.host_str() == CDN.strip_prefix("https://") {
+        let current = pairs
+            .iter()
+            .find(|(name, _)| name == "size")
+            .and_then(|(_, value)| value.parse::<f64>().ok())
+            .unwrap_or(0.);
+        if current > 0. && f64::from(side) > current {
+            return src.to_owned();
+        }
+        search_params_set(&mut pairs, "size", &side.to_string());
+    } else {
+        return src.to_owned();
+    }
+    url.query_pairs_mut().clear().extend_pairs(pairs);
+    url.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_pictures_of_the_image_proxy_are_asked_for_as_animated_webp() {
+        // A category of `/gifs/trending`, as the official front page asks for it (gif-darker-cozy.json).
+        let category = "https://images-ext-1.discordapp.net/external/iOT6c73iXIXX2v6-BI8gZIWtsjrDP20MV98YOgV9q4Q/https/static.klipy.com/ii/d7aec6f6f171607374b2065c836f92f4/ec/f3/OXB1QWhn.gif?keep_aspect_ratio=true&height=440&width=440";
+        assert_eq!(
+            picker_picture_url(category),
+            format!("{category}&format=webp&animated=true")
+        );
+        // An animated WebP copy only gains `animated`; a value already there is replaced in place.
+        assert_eq!(
+            picker_picture_url(
+                "https://images-ext-2.discordapp.net/external/s/https/static.klipy.com/a/b.webp?animated=false&width=200"
+            ),
+            "https://images-ext-2.discordapp.net/external/s/https/static.klipy.com/a/b.webp?animated=true&width=200"
+        );
+        assert_eq!(
+            picker_picture_url("https://media.discordapp.net/attachments/1/2/cat.GIF"),
+            "https://media.discordapp.net/attachments/1/2/cat.GIF?format=webp&animated=true"
+        );
+        for unchanged in [
+            // Provider files and other hosts are asked for as they are.
+            "https://static.klipy.com/ii/e293a233a303a98e471f78d04e13a1b0/13/d1/Sz4nTvkY.webp",
+            "https://media.giphy.com/media/1TOSaJsWtnhe0/giphy.gif",
+            // A clip, or a proxy path that is not a copy.
+            "https://images-ext-1.discordapp.net/external/s/https/static.klipy.com/a/b.mp4",
+            "https://images-ext-1.discordapp.net/avatars/a.gif",
+            "https://media.discordapp.net/stickers/1.gif",
+            "not a url",
+        ] {
+            assert_eq!(picker_picture_url(unchanged), unchanged);
+        }
+    }
 
     #[test]
     fn signed_links_expire_an_hour_early_as_module_679164_reads_them() {
@@ -416,5 +543,36 @@ mod tests {
         // An unknown scheme, or an id with no application, has no picture.
         assert_eq!(activity_asset(Some("1"), "steam:1", 160), None);
         assert_eq!(activity_asset(None, "565945770067623946", 160), None);
+    }
+
+    #[test]
+    fn sized_pictures_follow_module_534573() {
+        // An image proxy copy: `width` and `height`, in place when present.
+        assert_eq!(
+            sized_picture(
+                "https://images-ext-1.discordapp.net/external/x/https/images.igdb.com/i.jpg?width=10",
+                48
+            ),
+            "https://images-ext-1.discordapp.net/external/x/https/images.igdb.com/i.jpg?width=48&height=48"
+        );
+        // A CDN address: `size`, unless it already asks for a smaller picture.
+        assert_eq!(
+            sized_picture("https://cdn.discordapp.com/app-icons/1/h.png", 48),
+            "https://cdn.discordapp.com/app-icons/1/h.png?size=48"
+        );
+        assert_eq!(
+            sized_picture("https://cdn.discordapp.com/app-icons/1/h.png?size=128", 48),
+            "https://cdn.discordapp.com/app-icons/1/h.png?size=48"
+        );
+        assert_eq!(
+            sized_picture("https://cdn.discordapp.com/app-icons/1/h.png?size=32", 48),
+            "https://cdn.discordapp.com/app-icons/1/h.png?size=32"
+        );
+        // Anything else, as it is.
+        assert_eq!(
+            sized_picture("https://images.igdb.com/i.jpg", 48),
+            "https://images.igdb.com/i.jpg"
+        );
+        assert_eq!(sized_picture("not a url", 48), "not a url");
     }
 }

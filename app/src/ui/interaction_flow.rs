@@ -23,6 +23,58 @@ const TIMEOUT: Duration = Duration::from_millis(3000);
 const TOO_FAST: &str = "Slow down! You're clicking too fast.";
 /// `VCsUJu`: every other failure.
 const FAILED: &str = "This interaction failed";
+/// `t02.UNKNOWN_INTEGRATION` and `t02.INVALID_FORM_BODY` (module 652215).
+const UNKNOWN_INTEGRATION: u64 = 10005;
+const INVALID_FORM_BODY: u64 = 50035;
+
+/// First leaf entry of Discord's nested `50035` `errors` tree (`_errors[0]`, module 964363 `wy`).
+fn first_form_error(errors: &Value) -> Option<(Option<&str>, Option<&str>)> {
+    let obj = errors.as_object()?;
+    if let Some(first) = obj
+        .get("_errors")
+        .and_then(Value::as_array)
+        .and_then(|list| list.first())
+    {
+        return Some((first["code"].as_str(), first["message"].as_str()));
+    }
+    for (key, value) in obj {
+        if key != "_errors"
+            && value.is_object()
+            && let Some(found) = first_form_error(value)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Module 964363 `wy`: returns `(command_error_text, invalidate_command_index)` for a non-2xx `POST /interactions`.
+pub(super) fn classify_interaction_error(status: u64, body: &Value) -> (Option<String>, bool) {
+    if status == 429 {
+        return (Some(TOO_FAST.to_owned()), false);
+    }
+    if !(400..500).contains(&status) || !body.is_object() {
+        return (None, false);
+    }
+    let code = body["code"].as_u64();
+    if code == Some(INVALID_FORM_BODY) && body["errors"].is_object() {
+        let (err_code, err_msg) = first_form_error(&body["errors"]).unwrap_or((None, None));
+        let bad_version = matches!(
+            err_code,
+            Some(
+                "INTERACTION_APPLICATION_COMMAND_INVALID_VERSION"
+                    | "INTERACTION_APPLICATION_COMMAND_INVALID"
+            )
+        );
+        let text = err_msg.filter(|s| !s.is_empty()).map(str::to_owned);
+        return (text, bad_version);
+    }
+    let text = body["message"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (text, code == Some(UNKNOWN_INTEGRATION))
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -92,12 +144,29 @@ pub(super) fn component_body(
     body
 }
 
+/// The message `id` among those of `channels`, in order: the open channel, then the thread open in the side panel.
+fn find_message(
+    messages: &std::collections::HashMap<Id, Vec<Message>>,
+    channels: impl IntoIterator<Item = Id>,
+    id: Id,
+) -> Option<&Message> {
+    channels
+        .into_iter()
+        .filter_map(|channel| messages.get(&channel))
+        .find_map(|list| list.iter().find(|known| known.id == id))
+}
+
 impl Root {
+    /// A message whose components can be used: in the open channel or in the thread of the side panel, where the
+    /// official client's buttons and selects work as well.
     fn message_by_id(&self, id: Id) -> Option<Message> {
-        self.channel
-            .and_then(|channel| self.stores.messages.get(&channel))
-            .and_then(|messages| messages.iter().find(|known| known.id == id))
-            .cloned()
+        let side = self.thread_side.as_ref().map(|side| side.channel);
+        find_message(
+            &self.stores.messages,
+            self.channel.into_iter().chain(side),
+            id,
+        )
+        .cloned()
     }
 
     /// The press of a button that is not a link.
@@ -188,7 +257,7 @@ impl Root {
                     .is_some_and(|known| known.state == InteractionState::Queued);
                 if waiting {
                     this.stores.interactions.fail(&nonce, None, None, None);
-                    this.interaction_ended(&nonce, cx);
+                    this.interaction_ended(&nonce, None, cx);
                 }
             });
         })
@@ -196,13 +265,18 @@ impl Root {
     }
 
     /// An interaction left the table or failed: the rows redraw, and a command's pseudo-message follows it.
-    pub(super) fn interaction_ended(&mut self, nonce: &str, cx: &mut Context<Self>) {
-        self.command_interaction_ended(nonce);
+    pub(super) fn interaction_ended(
+        &mut self,
+        nonce: &str,
+        command_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.command_interaction_ended(nonce, command_error);
         cx.notify();
     }
 
     /// The answer to the post (`Update::Fetched` of an `interaction:` key). A refusal of this run keeps the press
-    /// waiting; any failure of the server fails it.
+    /// waiting; any failure of the server fails it (module 964363 `wy`).
     pub(super) fn interaction_answered(
         &mut self,
         nonce: &str,
@@ -217,11 +291,31 @@ impl Root {
             return;
         }
         let status = body["status"].as_u64().unwrap_or(0);
-        // The official text for anything but a rate limit is the generic one.
+        let (command_error, bad_version) = classify_interaction_error(status, &body["body"]);
+        if bad_version {
+            let target = self
+                .interaction_ui
+                .locals
+                .get(nonce)
+                .map(|local| (local.guild, Some(local.channel), Some(local.app_id.clone())))
+                .or_else(|| {
+                    self.stores.interactions.get(nonce).map(|known| {
+                        (
+                            self.guild,
+                            Some(known.channel_id),
+                            known.application_id.map(|id| id.to_string()),
+                        )
+                    })
+                });
+            if let Some((guild, channel, app_id)) = target {
+                self.invalidate_command_index(guild, channel, app_id.as_deref());
+            }
+        }
+        // Component controls show the generic line except on rate limit.
         let shown = (status == 429).then(|| TOO_FAST.to_owned());
         let code = body["body"]["code"].as_u64();
         self.stores.interactions.fail(nonce, code, shown, None);
-        self.interaction_ended(nonce, cx);
+        self.interaction_ended(nonce, command_error, cx);
     }
 
     /// The gateway told of an interaction: modals open, commands settle, rows redraw.
@@ -241,8 +335,24 @@ impl Root {
                 cx.notify();
             }
             "INTERACTION_MODAL_CREATE" => {
+                self.command_event(name, data);
                 self.open_interaction_modal(cx);
                 cx.notify();
+            }
+            "INTERACTION_IFRAME_MODAL_CREATE" => {
+                self.command_event(name, data);
+                cx.notify();
+            }
+            "GUILD_APPLICATION_COMMAND_INDEX_UPDATE" => {
+                if let Some(guild) = data["guild_id"]
+                    .as_str()
+                    .and_then(|id| id.parse::<Id>().ok())
+                {
+                    self.invalidate_command_index(Some(guild), None, None);
+                    if self.guild == Some(guild) && self.slash.list.is_some() {
+                        self.request_command_index();
+                    }
+                }
             }
             "APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE" => {
                 self.slash_autocomplete_response(data, cx);
@@ -530,5 +640,107 @@ impl Root {
         let text = serde_json::to_string_pretty(body).unwrap_or_default();
         let _ = std::fs::write("design/webhook-demo-ids.json", &text);
         tracing::info!("webhook demo: {} ids {}", body["ok"], body["ids"]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_in_the_side_panel_thread_is_found_for_its_components() {
+        let message = |id: &str, channel: &str| {
+            Message::from_value(&json!({"id": id, "channel_id": channel, "content": "x",
+                "timestamp": "2026-12-08T17:00:00+00:00", "author": {"id": "9", "username": "bot"}}))
+            .unwrap()
+        };
+        let messages = std::collections::HashMap::from([
+            (1, vec![message("10", "1")]),
+            (2, vec![message("20", "2")]),
+        ]);
+        // The open channel's message, and the side panel thread's one.
+        assert_eq!(find_message(&messages, [1, 2], 10).map(|m| m.id), Some(10));
+        assert_eq!(find_message(&messages, [1, 2], 20).map(|m| m.id), Some(20));
+        // With no thread in the side panel, only the open channel's messages are searched.
+        assert_eq!(find_message(&messages, [1], 20).map(|m| m.id), None);
+    }
+
+    #[test]
+    fn classify_interaction_error_extracts_form_errors_and_bad_version_flags() {
+        let bad_ver = json!({
+            "code": 50035,
+            "message": "Invalid Form Body",
+            "errors": {
+                "data": {
+                    "version": {
+                        "_errors": [{
+                            "code": "INTERACTION_APPLICATION_COMMAND_INVALID_VERSION",
+                            "message": "The command version is outdated."
+                        }]
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            classify_interaction_error(400, &bad_ver),
+            (Some("The command version is outdated.".to_owned()), true)
+        );
+
+        let invalid_cmd = json!({
+            "code": 50035,
+            "message": "Invalid Form Body",
+            "errors": {
+                "data": {
+                    "application_command": {
+                        "_errors": [{
+                            "code": "INTERACTION_APPLICATION_COMMAND_INVALID",
+                            "message": "Invalid command."
+                        }]
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            classify_interaction_error(400, &invalid_cmd),
+            (Some("Invalid command.".to_owned()), true)
+        );
+
+        let other_form = json!({
+            "code": 50035,
+            "message": "Invalid Form Body",
+            "errors": {
+                "guild_id": {
+                    "_errors": [{
+                        "code": "BASE_TYPE_SNOWFLAKE",
+                        "message": "Value must be snowflake."
+                    }]
+                }
+            }
+        });
+        assert_eq!(
+            classify_interaction_error(400, &other_form),
+            (Some("Value must be snowflake.".to_owned()), false)
+        );
+
+        let unknown_integration = json!({"code": 10005, "message": "Unknown Integration"});
+        assert_eq!(
+            classify_interaction_error(404, &unknown_integration),
+            (Some("Unknown Integration".to_owned()), true)
+        );
+
+        let forbidden = json!({"code": 50013, "message": "Missing Permissions"});
+        assert_eq!(
+            classify_interaction_error(403, &forbidden),
+            (Some("Missing Permissions".to_owned()), false)
+        );
+
+        assert_eq!(
+            classify_interaction_error(429, &json!({})),
+            (Some(TOO_FAST.to_owned()), false)
+        );
+        assert_eq!(
+            classify_interaction_error(500, &json!({"message": "oops"})),
+            (None, false)
+        );
     }
 }

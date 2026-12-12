@@ -67,6 +67,7 @@ impl Generator {
     /// A software encoder for `width` x `height` (even) at `fps` and `bitrate`.
     pub fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
         let config = Config {
+            codec: crate::VideoCodec::H264,
             width,
             height,
             fps,
@@ -112,6 +113,7 @@ impl Generator {
             data: output.data,
             keyframe: output.keyframe,
             timestamp,
+            codec: crate::VideoCodec::H264,
         }))
     }
 
@@ -267,7 +269,7 @@ mod tests {
             }
         }
         assert!(pictures.len() >= 4);
-        assert_ne!(pictures[0].data, pictures[3].data);
+        assert_ne!(pictures[0], pictures[3]);
     }
 
     #[test]

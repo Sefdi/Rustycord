@@ -253,6 +253,37 @@ fn the_reverse_table_is_the_literal_en_us_messages() {
 }
 
 #[test]
+fn newer_build_messages_fall_back_to_english_in_other_locales() {
+    // `en-US.newer.json` is merged into en-US only; a German catalog has none of its keys.
+    let newer: serde_json::Value =
+        serde_json::from_str(include_str!("../data/en-US.newer.json")).unwrap();
+    let keys: Vec<&String> = newer["messages"].as_object().unwrap().keys().collect();
+    assert!(!keys.is_empty());
+    let german: &'static Catalog = Box::leak(Box::new(
+        Catalog::parse("de", &[r#"{"xNiB/O":["Empfohlen"]}"#]).unwrap(),
+    ));
+    let (locale, found) = message_in("de", Some(german), "xNiB/O").unwrap();
+    assert_eq!(locale, "de");
+    assert_eq!(found.text.as_deref(), Some("Empfohlen"));
+    for key in keys {
+        let (locale, found) =
+            message_in("de", Some(german), key).unwrap_or_else(|| panic!("{key} resolves"));
+        assert_eq!(locale, DEFAULT_LOCALE, "{key}");
+        assert!(std::ptr::eq(found, en_us().get(key).unwrap()), "{key}");
+    }
+    let (_, daily) = message_in("de", Some(german), "a05zGh").unwrap();
+    assert_eq!(daily.text.as_deref(), Some("Daily deals"));
+    // The pinned German catalogs, when present, lack them too.
+    if let Some(pinned) = every_catalog("de") {
+        assert!(pinned.get("a05zGh").is_none());
+        assert_eq!(
+            message_in("de", Some(pinned), "a05zGh").unwrap().0,
+            DEFAULT_LOCALE
+        );
+    }
+}
+
+#[test]
 fn ambiguous_literals_resolve_by_their_translations() {
     assert_eq!(resolve("No such literal anywhere", None), Resolved::Unknown);
     assert_eq!(resolve("Friends", None), Resolved::One("Friends"));
@@ -430,6 +461,35 @@ fn runs_keep_the_bold_names_apart() {
     );
 }
 
+/// "{emojiName} reacted by {a} and <$link>{n, plural, one {1 other} other {# others}}</$link>" (`dgtYDJ`): the link
+/// inside the plural keeps its run, and `#` prints the count.
+#[test]
+fn runs_keep_a_tag_inside_a_plural_option() {
+    let shown = |n: f64| -> Vec<(String, Option<String>)> {
+        format_runs(
+            "dgtYDJ",
+            &[
+                ("emojiName", Arg::from(":joy:")),
+                ("a", Arg::from("Ann")),
+                ("n", Arg::Num(n)),
+            ],
+        )
+        .into_iter()
+        .map(|(text, tag)| (text, tag.map(String::from)))
+        .collect()
+    };
+    let link = |text: &str| (text.to_owned(), Some("$link".to_owned()));
+    let plain = |text: &str| (text.to_owned(), None);
+    assert_eq!(
+        shown(1.),
+        [plain(":joy: reacted by Ann and "), link("1 other")]
+    );
+    assert_eq!(
+        shown(12.),
+        [plain(":joy: reacted by Ann and "), link("12 others")]
+    );
+}
+
 /// moment's `humanize()`: its rounding and thresholds, and the words of the moment locales (functions included).
 #[test]
 fn durations_humanize_in_the_moment_locales() {
@@ -512,9 +572,8 @@ fn paragraphs_split_at_their_p_tags() {
 /// gives, key for key: the same nodes, the same text, and no message for a value of another shape.
 #[test]
 fn messages_parse_on_first_lookup_as_the_whole_catalog_would() {
-    let bytes = zstd::decode_all(&include_bytes!("../data/en-US.json.zst")[..]).unwrap();
-    let json = String::from_utf8(bytes).unwrap();
-    let lazy = Catalog::parse(DEFAULT_LOCALE, &[&json]).unwrap();
+    let json = EN_US_JSON;
+    let lazy = Catalog::parse(DEFAULT_LOCALE, &[json]).unwrap();
     assert_eq!(lazy.parsed_count(), 0);
     assert!(lazy.get("no-such-key").is_none());
     assert_eq!(lazy.parsed_count(), 0);
@@ -529,7 +588,7 @@ fn messages_parse_on_first_lookup_as_the_whole_catalog_would() {
     lazy.each_message(|_, _| seen += 1);
     assert_eq!(lazy.parsed_count(), 1);
     let formatters = locale_data::formatters(DEFAULT_LOCALE);
-    let whole: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let whole: serde_json::Value = serde_json::from_str(json).unwrap();
     let whole = whole.as_object().unwrap();
     let mut messages = 0;
     for (key, value) in whole {
@@ -574,4 +633,38 @@ fn merged_catalogs_keep_the_last_message_of_a_key() {
 fn catalog_entry_stays_compact() {
     assert_eq!(std::mem::size_of::<Entry>(), 12);
     assert!(en_us().overflow.is_empty());
+}
+
+#[test]
+fn baked_en_us_entries_match_runtime_parse() {
+    let baked = en_us();
+    assert!(matches!(baked.entries, Cow::Borrowed(_)));
+    assert!(matches!(baked.sources, Cow::Borrowed(_)));
+    let runtime =
+        Catalog::from_static(DEFAULT_LOCALE, vec![EN_US_JSON]).expect("runtime en-US parses");
+    assert!(runtime.overflow.is_empty());
+    assert!(!baked.entries.is_empty());
+    assert_eq!(baked.entries.as_ref(), runtime.entries.as_ref());
+}
+
+/// `text-transform: uppercase` follows the root `lang`: a Turkish `i` keeps its dot, other locales use the default
+/// mapping.
+#[test]
+fn uppercase_keeps_the_turkish_dotted_i() {
+    assert_eq!(
+        uppercase_in("tr", "Nitro ile Bir Dünya Dolusu Avantajın Kilidini Aç"),
+        "NİTRO İLE BİR DÜNYA DOLUSU AVANTAJIN KİLİDİNİ AÇ"
+    );
+    assert_eq!(uppercase_in("en-US", "Unlock a World"), "UNLOCK A WORLD");
+    assert_eq!(uppercase_in("de", "Straße"), "STRASSE");
+}
+
+/// A text composed in code around values is found by its words; a literal message has no skeleton.
+#[test]
+fn template_skeletons_name_their_message() {
+    let hole = TEMPLATE_HOLE;
+    let key = template_key(&format!("Cooldown until {hole}")).expect("a templated message");
+    assert!(en_us_text(key).is_none(), "{key} takes a value");
+    assert!(template_key(&format!("Settings{hole}")).is_none());
+    assert!(template_key("Settings").is_none());
 }

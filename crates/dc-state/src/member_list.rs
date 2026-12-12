@@ -3,7 +3,10 @@
 
 use crate::{Channel, Guild, Id, User, permissions};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Index;
+
+static UNKNOWN_ROW: Row = Row::Unknown;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
@@ -95,9 +98,179 @@ impl Row {
     }
 }
 
+/// Sparse storage for [`MemberList::rows`]: stores only populated (`Group` / `Member`) entries in a
+/// `BTreeMap` while tracking the logical row count `len`, so unsent (`Row::Unknown`) slots occupy zero bytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SparseRows {
+    len: usize,
+    entries: BTreeMap<usize, Row>,
+}
+
+impl SparseRows {
+    /// Logical number of rows in the list (including unsent `Row::Unknown` slots).
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Number of populated (non-`Unknown`) rows stored in memory.
+    pub fn populated_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&Row> {
+        (index < self.len).then(|| self.entries.get(&index).unwrap_or(&UNKNOWN_ROW))
+    }
+
+    /// Iterates every logical slot `0..self.len()`, yielding `&Row::Unknown` for unsent slots.
+    pub fn iter(&self) -> SparseRowsIter<'_> {
+        SparseRowsIter {
+            rows: self,
+            next: 0,
+            back: self.len,
+        }
+    }
+
+    /// Iterates only populated `(index, &Row)` pairs in ascending index order.
+    pub fn populated(&self) -> std::collections::btree_map::Iter<'_, usize, Row> {
+        self.entries.iter()
+    }
+
+    /// Iterates only populated `&Row` values in ascending index order.
+    pub fn populated_values(&self) -> std::collections::btree_map::Values<'_, usize, Row> {
+        self.entries.values()
+    }
+
+    /// Iterates only populated `&mut Row` values in ascending index order.
+    pub fn populated_values_mut(&mut self) -> std::collections::btree_map::ValuesMut<'_, usize, Row> {
+        self.entries.values_mut()
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.entries.clear();
+    }
+
+    pub fn push(&mut self, row: Row) {
+        let index = self.len;
+        self.len += 1;
+        if row != Row::Unknown {
+            self.entries.insert(index, row);
+        }
+    }
+
+    pub fn set(&mut self, index: usize, row: Row) {
+        assert!(index < self.len, "index {index} out of bounds for len {}", self.len);
+        if row == Row::Unknown {
+            self.entries.remove(&index);
+        } else {
+            self.entries.insert(index, row);
+        }
+    }
+
+    pub fn insert(&mut self, index: usize, row: Row) {
+        let at = index.min(self.len);
+        let tail = self.entries.split_off(&at);
+        for (idx, value) in tail {
+            self.entries.insert(idx + 1, value);
+        }
+        if row != Row::Unknown {
+            self.entries.insert(at, row);
+        }
+        self.len += 1;
+    }
+
+    pub fn remove(&mut self, index: usize) -> Row {
+        assert!(index < self.len, "index {index} out of bounds for len {}", self.len);
+        let removed = self.entries.remove(&index).unwrap_or(Row::Unknown);
+        let tail = self.entries.split_off(&(index + 1));
+        for (idx, value) in tail {
+            self.entries.insert(idx - 1, value);
+        }
+        self.len -= 1;
+        removed
+    }
+
+    pub fn resize_unknown(&mut self, new_len: usize) {
+        if new_len < self.len {
+            let _ = self.entries.split_off(&new_len);
+        }
+        self.len = new_len;
+    }
+}
+
+impl Index<usize> for SparseRows {
+    type Output = Row;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        assert!(index < self.len, "index {index} out of bounds for len {}", self.len);
+        self.entries.get(&index).unwrap_or(&UNKNOWN_ROW)
+    }
+}
+
+pub struct SparseRowsIter<'a> {
+    rows: &'a SparseRows,
+    next: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for SparseRowsIter<'a> {
+    type Item = &'a Row;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.back {
+            return None;
+        }
+        let idx = self.next;
+        self.next += 1;
+        Some(self.rows.entries.get(&idx).unwrap_or(&UNKNOWN_ROW))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.back.saturating_sub(self.next);
+        (remaining, Some(remaining))
+    }
+}
+
+impl DoubleEndedIterator for SparseRowsIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.next >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some(self.rows.entries.get(&self.back).unwrap_or(&UNKNOWN_ROW))
+    }
+}
+
+impl ExactSizeIterator for SparseRowsIter<'_> {}
+
+impl<'a> IntoIterator for &'a SparseRows {
+    type Item = &'a Row;
+    type IntoIter = SparseRowsIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl From<Vec<Row>> for SparseRows {
+    fn from(rows: Vec<Row>) -> Self {
+        let len = rows.len();
+        let entries = rows
+            .into_iter()
+            .enumerate()
+            .filter(|(_, row)| *row != Row::Unknown)
+            .collect();
+        Self { len, entries }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MemberList {
-    pub rows: Vec<Row>,
+    pub rows: SparseRows,
     pub groups: Vec<(String, u64)>,
     /// The row each group's header sits at (`setGroups`: each group takes its header and `count` rows).
     group_starts: Vec<usize>,
@@ -127,9 +300,9 @@ impl MemberList {
                     {
                         // `this.rows[e] = ...` past the end grows the array; `setGroups` sizes it after.
                         if self.rows.len() <= index {
-                            self.rows.resize(index + 1, Row::Unknown);
+                            self.rows.resize_unknown(index + 1);
                         }
-                        self.rows[index] = row;
+                        self.rows.set(index, row);
                     }
                 }
                 Some("DELETE") => {
@@ -158,8 +331,8 @@ impl MemberList {
             self.group_starts.push(total);
             total = total.saturating_add(count as usize).saturating_add(1);
         }
-        self.rows.resize(total.min(MAX_LIST_ROWS), Row::Unknown);
-        for row in &mut self.rows {
+        self.rows.resize_unknown(total.min(MAX_LIST_ROWS));
+        for row in self.rows.populated_values_mut() {
             if let Row::Group { id, count } = row
                 && let Some((_, known)) = self.groups.iter().find(|(group, _)| group == id)
             {
@@ -183,7 +356,7 @@ impl MemberList {
         let Some(user) = id_of(&data["user"]["id"]) else {
             return;
         };
-        for row in &mut self.rows {
+        for row in self.rows.populated_values_mut() {
             if let Row::Member {
                 user: listed,
                 nick,
@@ -221,16 +394,17 @@ impl MemberList {
         };
         let items = op["items"].as_array().map_or(&[][..], Vec::as_slice);
         // A range start beyond any real list (a guild has at most a few million members) is malformed: skip it
-        // instead of allocating that many rows.
+        // instead of growing `len` arbitrarily.
         if start > MAX_LIST_ROWS {
             return;
         }
         let end = (start + items.len()).min(MAX_LIST_ROWS);
         if self.rows.len() < end {
-            self.rows.resize(end, Row::Unknown);
+            self.rows.resize_unknown(end);
         }
         for (offset, item) in items.iter().enumerate().take(end - start) {
-            self.rows[start + offset] = Row::from_value(item, &self.groups);
+            self.rows
+                .set(start + offset, Row::from_value(item, &self.groups));
         }
     }
 
@@ -239,10 +413,13 @@ impl MemberList {
         let Some((start, end)) = Self::range(op) else {
             return;
         };
-        for index in start..=end {
-            match self.rows.get_mut(index) {
-                None | Some(Row::Unknown) => break,
-                Some(row) => *row = Row::Unknown,
+        let limit = end.min(self.rows.len().saturating_sub(1));
+        if self.rows.is_empty() || start > limit {
+            return;
+        }
+        for index in start..=limit {
+            if self.rows.entries.remove(&index).is_none() {
+                break;
             }
         }
     }
@@ -322,6 +499,81 @@ impl MemberLists {
 
     pub fn values(&self) -> impl Iterator<Item = &MemberList> {
         self.lists.values().flat_map(HashMap::values)
+    }
+
+    /// Total number of cached `(guild, list_id)` member lists across all guilds.
+    pub fn list_count(&self) -> usize {
+        self.lists.values().map(HashMap::len).sum()
+    }
+
+    /// The memory trim: drops each list that is not the one `keep` names for its guild and holds no row, and
+    /// forgets which list a guild not in `keep` shows. Returns how many lists were removed.
+    ///
+    /// A list with rows stays: the gateway takes rows back with INVALIDATE when the channels that read the list are
+    /// unsubscribed, and rows dropped here would not come back when one of those channels is subscribed again with
+    /// the ranges the gateway already counts as sent (only the next update's groups would, as headers over blanks).
+    pub fn retain_kept_or_sent(&mut self, keep: &HashMap<Id, String>) -> usize {
+        let mut dropped = 0usize;
+        self.lists.retain(|guild, guild_lists| {
+            let kept = keep.get(guild);
+            let before = guild_lists.len();
+            guild_lists
+                .retain(|list_id, list| kept == Some(list_id) || list.rows.populated_len() > 0);
+            dropped += before - guild_lists.len();
+            if guild_lists.capacity() > guild_lists.len().saturating_mul(4)
+                && guild_lists.capacity() > 16
+            {
+                guild_lists.shrink_to_fit();
+            }
+            !guild_lists.is_empty()
+        });
+        self.shown.retain(|guild, _| keep.contains_key(guild));
+        if self.lists.capacity() > self.lists.len().saturating_mul(4) && self.lists.capacity() > 16
+        {
+            self.lists.shrink_to_fit();
+        }
+        dropped
+    }
+
+    /// The start cache's list of `guild` is replaced by the live one: the cached list `list` goes, the others stay.
+    pub fn remove_list(&mut self, guild: Id, list: &str) {
+        if let Some(guild_lists) = self.lists.get_mut(&guild) {
+            guild_lists.remove(list);
+            if guild_lists.is_empty() {
+                self.lists.remove(&guild);
+            }
+        }
+    }
+
+    /// Drops every cached member list except the single active list named in `keep` for each retained guild,
+    /// returning how many lists were removed.
+    pub fn retain_active(&mut self, keep: &HashMap<Id, String>) -> usize {
+        let mut dropped = 0usize;
+        self.lists.retain(|guild, guild_lists| {
+            let Some(active_list) = keep.get(guild) else {
+                dropped += guild_lists.len();
+                return false;
+            };
+            let before = guild_lists.len();
+            guild_lists.retain(|list_id, _| list_id == active_list);
+            dropped += before - guild_lists.len();
+            if guild_lists.capacity() > guild_lists.len().saturating_mul(4)
+                && guild_lists.capacity() > 16
+            {
+                guild_lists.shrink_to_fit();
+            }
+            !guild_lists.is_empty()
+        });
+        self.shown.retain(|guild, _| keep.contains_key(guild));
+        if self.lists.capacity() > self.lists.len().saturating_mul(4) && self.lists.capacity() > 16
+        {
+            self.lists.shrink_to_fit();
+        }
+        if self.shown.capacity() > self.shown.len().saturating_mul(4) && self.shown.capacity() > 16
+        {
+            self.shown.shrink_to_fit();
+        }
+        dropped
     }
 }
 
@@ -415,6 +667,33 @@ mod tests {
 
     fn member(id: &str, status: &str) -> Value {
         json!({"member": {"nick": null, "user": {"id": id, "username": format!("user{id}"), "discriminator": "0"}, "presence": {"status": status}}})
+    }
+
+    #[test]
+    fn the_sent_rows_are_every_known_row_of_the_whole_list_in_its_order() {
+        let group = |count| Row::Group {
+            id: "online".to_owned(),
+            count,
+        };
+        let mut rows = SparseRows::default();
+        rows.resize_unknown(100_000);
+        rows.set(3, group(1));
+        rows.set(70_000, group(2));
+        rows.set(99_999, group(3));
+        rows.insert(10, group(4));
+        let known = |rows: &SparseRows| -> Vec<Row> {
+            rows.iter()
+                .filter(|row| **row != Row::Unknown)
+                .cloned()
+                .collect()
+        };
+        let sent = |rows: &SparseRows| -> Vec<Row> { rows.populated_values().cloned().collect() };
+        assert_eq!(sent(&rows), known(&rows));
+        assert_eq!(sent(&rows).len(), 4);
+        // A shorter list lets go of the rows past its end.
+        rows.resize_unknown(50_000);
+        assert_eq!(sent(&rows), known(&rows));
+        assert_eq!(sent(&rows).len(), 2);
     }
 
     #[test]
@@ -669,5 +948,76 @@ mod tests {
         let mut named = channel_with(0, vec![]);
         named.member_list_id = Some("42".into());
         assert_eq!(list_id(&guild, &named, None), "42");
+    }
+
+    #[test]
+    fn sparse_rows_only_store_populated_slots_and_shift_accurately() {
+        let mut list = MemberList::default();
+        list.apply(&json!({
+            "groups": [{"id": "online", "count": 61_000}],
+            "ops": [
+                {"op": "SYNC", "range": [0, 1], "items": [{"group": {"id": "online"}}, member("1", "online")]},
+                {"op": "SYNC", "range": [50_000, 50_001], "items": [member("50", "idle"), member("51", "dnd")]}
+            ],
+        }));
+        assert_eq!(list.rows.len(), 61_001);
+        assert_eq!(list.rows.populated_len(), 4);
+        assert_eq!(list.rows[25_000], Row::Unknown);
+
+        // Insert before gap shifts both near and far populated rows up by 1.
+        list.apply(&json!({
+            "groups": [{"id": "online", "count": 61_001}],
+            "ops": [{"op": "INSERT", "index": 1, "item": member("9", "online")}],
+        }));
+        assert_eq!(list.rows.populated_len(), 5);
+        assert!(matches!(&list.rows[1], Row::Member { user, .. } if user.id == 9));
+        assert!(matches!(&list.rows[2], Row::Member { user, .. } if user.id == 1));
+        assert!(matches!(&list.rows[50_001], Row::Member { user, .. } if user.id == 50));
+        assert!(matches!(&list.rows[50_002], Row::Member { user, .. } if user.id == 51));
+
+        // Delete inside an empty Unknown gap still shifts later populated rows down by 1.
+        list.apply(&json!({
+            "groups": [{"id": "online", "count": 61_000}],
+            "ops": [{"op": "DELETE", "index": 100}],
+        }));
+        assert_eq!(list.rows.populated_len(), 5);
+        assert!(matches!(&list.rows[50_000], Row::Member { user, .. } if user.id == 50));
+        assert!(matches!(&list.rows[50_001], Row::Member { user, .. } if user.id == 51));
+
+        // Shrinking via set_groups drops populated rows past the new tail.
+        list.apply(&json!({
+            "groups": [{"id": "online", "count": 10}],
+            "ops": [],
+        }));
+        assert_eq!(list.rows.len(), 11);
+        assert_eq!(list.rows.populated_len(), 3);
+    }
+
+    #[test]
+    fn retain_active_drops_stale_guild_and_channel_lists() {
+        let mut lists = MemberLists::default();
+        let sync = |id: &str, uid: &str| {
+            json!({
+                "id": id,
+                "groups": [{"id": "online", "count": 1}],
+                "ops": [{"op": "SYNC", "range": [0, 99], "items": [{"group": {"id": "online"}}, member(uid, "online")]}],
+            })
+        };
+        lists.apply(1, &sync("everyone", "10"));
+        lists.apply(1, &sync("staff", "11"));
+        lists.apply(2, &sync("everyone", "20"));
+        lists.apply(3, &sync("everyone", "30"));
+        lists.show(1, "staff");
+        lists.show(2, "everyone");
+        assert_eq!(lists.list_count(), 4);
+
+        let keep = HashMap::from([(1, "staff".to_owned())]);
+        assert_eq!(lists.retain_active(&keep), 3);
+        assert_eq!(lists.list_count(), 1);
+        assert!(lists.list(1, "staff").is_some());
+        assert!(lists.list(1, "everyone").is_none());
+        assert!(lists.list(2, "everyone").is_none());
+        assert!(lists.list(3, "everyone").is_none());
+        assert_eq!(lists.shown_id(1), "staff");
     }
 }

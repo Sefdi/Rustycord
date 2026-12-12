@@ -9,6 +9,7 @@ use super::{Root, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::ui::motion::Posed as _;
+use crate::ui::settings::client_theme::solid;
 use dc_state::Id;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, deferred,
@@ -230,6 +231,24 @@ impl Root {
                 && let Ok(guild) = guild.parse::<Id>()
             {
                 self.send_community_enable(guild);
+            } else if let Some(guild) = key
+                .strip_prefix(SAVED_PREFIX)
+                .and_then(|guild| guild.parse::<Id>().ok())
+            {
+                let body = &report["body"];
+                if let Some(known) = self.stores.guilds.iter_mut().find(|known| known.id == guild) {
+                    apply_guild_community_patch(known, body, true);
+                }
+                if let Some(open) = self.server_settings.as_mut()
+                    && open.guild == guild
+                {
+                    open.community = None;
+                }
+                if has_overview_fields(body) {
+                    self.set_overview_from_body(guild, body, cx);
+                } else {
+                    self.request_overview(guild);
+                }
             } else if let Some(open) = self.server_settings.as_mut() {
                 open.community = None;
             }
@@ -522,7 +541,7 @@ impl Root {
             .p(px(20.))
             .pt(px(16.))
             .rounded(px(4.))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .child(
                 div()
                     .mb(px(8.))
@@ -601,7 +620,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .shadow(vec![gpui::BoxShadow {
                 color: gpui::hsla(0., 0., 0., 0.24),
                 offset: gpui::point(px(0.), px(12.)),
@@ -1176,12 +1195,12 @@ impl Root {
             .flex_none()
             .p(px(16.))
             .rounded(px(8.))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .child(
                 div()
                     .size(px(40.))
                     .rounded_full()
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1245,7 +1264,7 @@ impl Root {
                     .pl(px(4.))
                     .pr(px(8.))
                     .rounded(px(4.))
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -1507,6 +1526,42 @@ fn overview_body(saved: &OverviewValues, now: &OverviewValues, features: &[Strin
     body
 }
 
+/// Whether a `PATCH /guilds/{id}` or `GUILD_UPDATE` payload carries the full guild fields needed to
+/// populate Community Settings directly without waiting on a follow-up `GET /guilds/{id}`.
+fn has_overview_fields(body: &Value) -> bool {
+    body["preferred_locale"].is_string()
+}
+
+fn overview_values_from_body(body: &Value) -> OverviewValues {
+    let text = |name: &str| body[name].as_str().map(str::to_owned);
+    OverviewValues {
+        rules: text("rules_channel_id"),
+        updates: text("public_updates_channel_id"),
+        alerts: text("safety_alerts_channel_id"),
+        locale: text("preferred_locale").unwrap_or_default(),
+        description: text("description").unwrap_or_default(),
+        disabling: false,
+    }
+}
+
+/// Applies the `features` and `rules_channel_id` returned by `PATCH /guilds/{id}` (`GUILD_SETTINGS_SUBMIT_SUCCESS`
+/// in `47a27a23bed166d6.js`) so the settings page and sidebar switch immediately even before `GUILD_UPDATE`.
+fn apply_guild_community_patch(guild: &mut dc_state::Guild, body: &Value, enabling: bool) {
+    if let Some(features) = body["features"].as_array() {
+        guild.features = features
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect();
+    } else if enabling && !guild.features.iter().any(|feature| feature == "COMMUNITY") {
+        guild.features.push("COMMUNITY".to_owned());
+    }
+    if body.get("rules_channel_id").is_some() {
+        guild.rules_channel_id = body["rules_channel_id"]
+            .as_str()
+            .and_then(|value| value.parse::<Id>().ok());
+    }
+}
+
 /// `c5`: the language's own name, and plain English for `en-US`.
 pub(super) fn locale_name(value: &str) -> String {
     if value == "en-US" {
@@ -1546,35 +1601,59 @@ impl Root {
         });
     }
 
-    pub(super) fn overview_fetched(&mut self, key: &str, cx: &mut Context<Self>) {
-        let report = self.fetched.get(key).cloned().unwrap_or_default();
-        if key.starts_with(OVERVIEW_SAVED_PREFIX) {
-            if report["ok"] == true {
-                if let Some(guild) = key
-                    .strip_prefix(OVERVIEW_SAVED_PREFIX)
-                    .and_then(|guild| guild.parse::<Id>().ok())
-                {
-                    self.request_overview(guild);
-                }
-            } else if let Some(overview) = self.overview_mut() {
-                overview.error = report["body"]["message"].as_str().map(str::to_owned);
-            }
-            cx.notify();
+    /// Keeps `ServerSettings::overview` populated when `GUILD_UPDATE` toggles `COMMUNITY` while the
+    /// Community settings page is already open (e.g., arriving ahead of the `PATCH /guilds/{id}` response).
+    pub(super) fn sync_community_overview(
+        &mut self,
+        guild: Id,
+        data: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((on_community_page, has_overview)) = self
+            .server_settings
+            .as_ref()
+            .filter(|open| open.guild == guild)
+            .map(|open| {
+                (
+                    open.page == super::server_settings::Page::Community,
+                    open.overview.is_some(),
+                )
+            })
+        else {
             return;
-        }
-        if report["ok"] != true {
-            return;
-        }
-        let body = &report["body"];
-        let text = |name: &str| body[name].as_str().map(str::to_owned);
-        let values = OverviewValues {
-            rules: text("rules_channel_id"),
-            updates: text("public_updates_channel_id"),
-            alerts: text("safety_alerts_channel_id"),
-            locale: text("preferred_locale").unwrap_or_default(),
-            description: text("description").unwrap_or_default(),
-            disabling: false,
         };
+        let is_community = self
+            .stores
+            .guild(guild)
+            .is_some_and(|known| known.features.iter().any(|feature| feature == "COMMUNITY"));
+        if !is_community {
+            if has_overview
+                && let Some(open) = self.server_settings.as_mut()
+                && open.guild == guild
+            {
+                open.overview = None;
+            }
+            return;
+        }
+        if !on_community_page || has_overview {
+            return;
+        }
+        if has_overview_fields(data) {
+            self.set_overview_from_body(guild, data, cx);
+        } else {
+            self.request_overview(guild);
+        }
+    }
+
+    fn set_overview_from_body(&mut self, guild: Id, body: &Value, cx: &mut Context<Self>) {
+        if !self
+            .server_settings
+            .as_ref()
+            .is_some_and(|open| open.guild == guild)
+        {
+            return;
+        }
+        let values = overview_values_from_body(body);
         let editor = cx.new(|cx| {
             // `.textArea_uI0xjn` keeps `line-height: normal`: a 21px pitch (module 989433, `rows` 3).
             let mut style = super::editor_style();
@@ -1605,9 +1684,14 @@ impl Root {
             cx.notify();
         });
         let dismissed = self
-            .overview_mut()
+            .server_settings
+            .as_ref()
+            .filter(|open| open.guild == guild)
+            .and_then(|open| open.overview.as_ref())
             .is_some_and(|overview| overview.dismissed);
-        if let Some(open) = self.server_settings.as_mut() {
+        if let Some(open) = self.server_settings.as_mut()
+            && open.guild == guild
+        {
             open.overview = Some(Overview {
                 saved: values.clone(),
                 now: values,
@@ -1619,6 +1703,53 @@ impl Root {
                 _events: events,
             });
         }
+    }
+
+    pub(super) fn overview_fetched(&mut self, key: &str, cx: &mut Context<Self>) {
+        let report = self.fetched.get(key).cloned().unwrap_or_default();
+        if key.starts_with(OVERVIEW_SAVED_PREFIX) {
+            if report["ok"] == true {
+                if let Some(guild) = key
+                    .strip_prefix(OVERVIEW_SAVED_PREFIX)
+                    .and_then(|guild| guild.parse::<Id>().ok())
+                {
+                    let body = &report["body"];
+                    if let Some(known) =
+                        self.stores.guilds.iter_mut().find(|known| known.id == guild)
+                    {
+                        apply_guild_community_patch(known, body, false);
+                    }
+                    let still_community = self.stores.guild(guild).is_some_and(|known| {
+                        known.features.iter().any(|feature| feature == "COMMUNITY")
+                    });
+                    if !still_community {
+                        if let Some(open) = self.server_settings.as_mut()
+                            && open.guild == guild
+                        {
+                            open.overview = None;
+                        }
+                    } else if has_overview_fields(body) {
+                        self.set_overview_from_body(guild, body, cx);
+                    } else {
+                        self.request_overview(guild);
+                    }
+                }
+            } else if let Some(overview) = self.overview_mut() {
+                overview.error = report["body"]["message"].as_str().map(str::to_owned);
+            }
+            cx.notify();
+            return;
+        }
+        if report["ok"] != true {
+            return;
+        }
+        let Some(guild) = key
+            .strip_prefix(OVERVIEW_PREFIX)
+            .and_then(|guild| guild.parse::<Id>().ok())
+        else {
+            return;
+        };
+        self.set_overview_from_body(guild, &report["body"], cx);
         cx.notify();
     }
 
@@ -1843,7 +1974,7 @@ impl Root {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color("--border-subtle"))
-                .bg(color("--background-surface-high"))
+                .bg(solid("--background-surface-high"))
                 .child(
                     div()
                         .pr(px(8.))
@@ -1912,7 +2043,26 @@ impl Root {
             .as_ref()
             .and_then(|open| open.overview.as_ref())
         else {
-            return div().into_any_element();
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_size(px(20.))
+                        .line_height(px(24.))
+                        .font_weight(FontWeight(600.))
+                        .text_color(color("--text-strong"))
+                        .child("Community Settings"),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .text_color(color("--text-subtle"))
+                        .child(dc_intl::tr("Loading...")),
+                )
+                .into_any_element();
         };
         let now = overview.now.clone();
         let description = overview.description.clone();
@@ -2377,5 +2527,56 @@ mod tests {
     fn the_mask_takes_every_risky_permission() {
         assert_eq!(risky_mask() & (1 << 3), 1 << 3);
         assert_eq!(risky_mask() & (1 << 10), 0);
+    }
+
+    #[test]
+    fn finish_setup_patch_populates_overview_and_guild_state() {
+        let full = json!({
+            "id": "42",
+            "features": ["SOUNDBOARD", "COMMUNITY", "NEWS"],
+            "rules_channel_id": "101",
+            "public_updates_channel_id": null,
+            "safety_alerts_channel_id": "202",
+            "preferred_locale": "en-US",
+            "description": "Community hub",
+        });
+        assert!(has_overview_fields(&full));
+        assert!(!has_overview_fields(&json!({"id": "42", "features": ["COMMUNITY"]})));
+
+        let values = overview_values_from_body(&full);
+        assert_eq!(values.rules.as_deref(), Some("101"));
+        assert_eq!(values.updates, None);
+        assert_eq!(values.alerts.as_deref(), Some("202"));
+        assert_eq!(values.locale, "en-US");
+        assert_eq!(values.description, "Community hub");
+        assert!(!values.disabling);
+
+        let mut guild = dc_state::Guild {
+            id: 42,
+            features: vec!["SOUNDBOARD".to_owned()],
+            ..Default::default()
+        };
+        apply_guild_community_patch(&mut guild, &full, true);
+        assert_eq!(guild.features, vec!["SOUNDBOARD", "COMMUNITY", "NEWS"]);
+        assert_eq!(guild.rules_channel_id, Some(101));
+
+        // Partial PATCH acknowledgement still flips COMMUNITY on when enabling, without wiping rules if omitted.
+        let mut minimal = dc_state::Guild {
+            id: 42,
+            rules_channel_id: Some(77),
+            ..Default::default()
+        };
+        apply_guild_community_patch(&mut minimal, &json!({}), true);
+        assert_eq!(minimal.features, vec!["COMMUNITY"]);
+        assert_eq!(minimal.rules_channel_id, Some(77));
+
+        // Disabling clears COMMUNITY and null rules_channel_id without re-adding COMMUNITY.
+        apply_guild_community_patch(
+            &mut guild,
+            &json!({"features": ["SOUNDBOARD", "NEWS"], "rules_channel_id": null}),
+            false,
+        );
+        assert_eq!(guild.features, vec!["SOUNDBOARD", "NEWS"]);
+        assert_eq!(guild.rules_channel_id, None);
     }
 }

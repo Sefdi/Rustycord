@@ -578,26 +578,56 @@ impl Root {
         cx.notify();
     }
 
-    /// Whether a custom emoji in the picker is locked for the active target (pack emojis require Tier 2;
-    /// status emojis require Nitro `EmojisEverywhere` even for current-guild emojis).
-    pub(super) fn picker_item_locked(&self, id: Id, animated: bool) -> bool {
-        if self.nitro_packs_active() {
-            let store = self.resolved_emoji_packs();
-            let id_str = id.to_string();
-            if store.pack_for_emoji(&id_str).is_some() {
-                return self.premium() != PremiumType::Nitro;
-            }
-        }
-        if self
-            .picker
-            .as_ref()
-            .is_some_and(|picker| matches!(picker.target, super::Target::StatusEmoji))
+    /// FakeNitro unlocks a custom emoji for the composer only: that is the one target that rewrites it into a link,
+    /// so a reaction or a status emoji would reach Discord raw and be refused.
+    fn fake_nitro_unlocks(target: super::Target, bypass: bool) -> bool {
+        bypass && target == super::Target::Composer
+    }
+
+    /// The lock of one custom emoji. The pack check comes before `fake_nitro_unlocks`: FakeNitro rewrites only the
+    /// emojis its stores hold (`plugin_hooks/fake_nitro.rs`), so a pack emoji would reach Discord as `:name:` and be
+    /// refused.
+    fn picker_lock(
+        target: super::Target,
+        bypass: bool,
+        packs: Option<&EmojiPackStore>,
+        tier: PremiumType,
+        id: Id,
+        animated: bool,
+        custom_locked: impl FnOnce() -> bool,
+    ) -> bool {
+        if let Some(packs) = packs
+            && packs.pack_for_emoji(&id.to_string()).is_some()
         {
-            let tier = self.premium();
+            return tier != PremiumType::Nitro;
+        }
+        if matches!(target, super::Target::StatusEmoji) {
             return !tier.has(dc_state::premium::Feature::EmojisEverywhere)
                 || (animated && !tier.has(dc_state::premium::Feature::AnimatedEmojis));
         }
-        self.custom_emoji_locked(id, animated)
+        if Self::fake_nitro_unlocks(target, bypass) {
+            return false;
+        }
+        custom_locked()
+    }
+
+    /// Whether a custom emoji in the picker is locked for the active target (pack emojis require Tier 2;
+    /// status emojis require Nitro `EmojisEverywhere` even for current-guild emojis).
+    pub(in crate::ui) fn picker_item_locked(&self, id: Id, animated: bool) -> bool {
+        let target = self
+            .picker
+            .as_ref()
+            .map_or(super::Target::Composer, |picker| picker.target);
+        let packs = self.nitro_packs_active().then(|| self.resolved_emoji_packs());
+        Self::picker_lock(
+            target,
+            super::super::plugin_hooks::fake_nitro::emoji_bypass(),
+            packs.as_ref(),
+            self.account_premium(),
+            id,
+            animated,
+            || self.custom_emoji_locked(id, animated),
+        )
     }
 
     /// `"View Nitro Emojis"` gradient trigger at the top of the category rail (`to` in `920134.js`, `861973`).
@@ -1044,6 +1074,187 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pack emoji stays locked in the composer. FakeNitro rewrites only the emojis its stores hold, so the pack
+    /// emoji would reach Discord as `:name:` and be refused. This calls the function `picker_item_locked` calls, so
+    /// moving the bypass back above the pack check fails it.
+    #[test]
+    fn a_pack_emoji_stays_locked_in_the_composer() {
+        use super::super::Target;
+        let mut store = EmojiPackStore::default();
+        store.apply_packs(&json!([{
+            "id": "p_good",
+            "name": "Wumpus & Friends",
+            "available": true,
+            "emojis": [
+                { "id": "101", "name": "wave", "animated": false, "available": true },
+                { "id": "102", "name": "party", "animated": true, "available": true }
+            ]
+        }]));
+        let pack = "101".parse::<Id>().unwrap();
+        let guild = "900".parse::<Id>().unwrap();
+        let in_composer = |id, tier, bypass, custom_locked| {
+            Root::picker_lock(
+                Target::Composer,
+                bypass,
+                Some(&store),
+                tier,
+                id,
+                false,
+                || custom_locked,
+            )
+        };
+        assert!(
+            in_composer(pack, PremiumType::None, true, false),
+            "a pack emoji is locked even with the bypass on"
+        );
+        assert!(
+            !in_composer(pack, PremiumType::Nitro, true, false),
+            "Tier 2 sends the pack emoji"
+        );
+        assert!(
+            !in_composer(guild, PremiumType::None, true, true),
+            "the bypass unlocks a guild emoji in the composer"
+        );
+        assert!(
+            in_composer(guild, PremiumType::None, false, true),
+            "the lock stays when the bypass is off"
+        );
+        assert!(
+            Root::picker_lock(
+                Target::StatusEmoji,
+                true,
+                Some(&store),
+                PremiumType::None,
+                guild,
+                false,
+                || false,
+            ),
+            "a status emoji ignores the composer bypass"
+        );
+    }
+
+    /// NoNitroUpsell's override reads a free account as Nitro for the upsells only: the lock takes the account's own
+    /// tier, so a pack emoji stays locked without real Tier 2 whichever of FakeNitro and NoNitroUpsell is on.
+    #[test]
+    fn a_pack_emoji_stays_locked_under_no_nitro_upsell_without_real_tier_2() {
+        use super::super::Target;
+        let mut store = EmojiPackStore::default();
+        store.apply_packs(&json!([{
+            "id": "p_good",
+            "name": "Wumpus & Friends",
+            "available": true,
+            "emojis": [{ "id": "101", "name": "wave", "animated": false, "available": true }]
+        }]));
+        let pack = "101".parse::<Id>().unwrap();
+        for (fake_nitro, no_upsell) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut state = crate::plugins::State::default();
+            state.set_enabled("FakeNitro", fake_nitro);
+            state.set_enabled("NoNitroUpsell", no_upsell);
+            let spoofed = super::super::super::plugin_hooks::premium_type_override_in(&state);
+            assert_eq!(spoofed, no_upsell.then_some(2));
+            for real in [None, Some(0), Some(1), Some(3)] {
+                assert!(
+                    Root::picker_lock(
+                        Target::Composer,
+                        fake_nitro,
+                        Some(&store),
+                        PremiumType::from_wire(real),
+                        pack,
+                        false,
+                        || false,
+                    ),
+                    "{fake_nitro} {no_upsell} {real:?}"
+                );
+            }
+        }
+    }
+
+    /// The composer picker's lock of another server's emoji, with FakeNitro off and on, over the account's own tier.
+    /// On, the `CHAT` intention unlocks every emoji the channel holds (`preSend` links the ones the account may not
+    /// use); reactions and statuses keep the pinned client's lock. A Nitro account sees no change.
+    #[test]
+    fn fake_nitro_unlocks_other_servers_emojis_in_the_composer_picker_only() {
+        use super::super::Target;
+        use crate::plugins::State;
+        let reaction = Target::Reaction {
+            channel: 1,
+            message: 2,
+        };
+        let other_guild = "900".parse::<Id>().unwrap();
+        for fake_nitro in [false, true] {
+            let mut state = State::default();
+            state.set_enabled("FakeNitro", fake_nitro);
+            let bypass = crate::ui::plugin_hooks::fake_nitro::emoji_bypass_in(&state);
+            assert_eq!(bypass, fake_nitro);
+            for wire in [None, Some(1), Some(2), Some(3)] {
+                let tier = PremiumType::from_wire(wire);
+                for animated in [false, true] {
+                    for external in [false, true] {
+                        let official =
+                            crate::ui::nitro::custom_lock(tier, false, external, animated);
+                        for target in [Target::Composer, reaction] {
+                            let locked = Root::picker_lock(
+                                target,
+                                bypass,
+                                None,
+                                tier,
+                                other_guild,
+                                animated,
+                                || official,
+                            );
+                            let expected = if fake_nitro && target == Target::Composer {
+                                false
+                            } else {
+                                official
+                            };
+                            assert_eq!(
+                                locked, expected,
+                                "{fake_nitro} {wire:?} animated={animated} external={external} {target:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Free account, plugin off: another server's emoji is locked as the pinned client has it (the report's
+        // lock icon); Nitro with external emojis allowed is open either way.
+        assert!(crate::ui::nitro::custom_lock(
+            PremiumType::None,
+            false,
+            true,
+            false
+        ));
+        assert!(!crate::ui::nitro::custom_lock(
+            PremiumType::Nitro,
+            false,
+            true,
+            true
+        ));
+        assert!(!crate::ui::nitro::custom_lock(
+            PremiumType::None,
+            true,
+            false,
+            false
+        ));
+    }
+
+    /// FakeNitro stops the lock for the composer only: the other targets send an emoji raw.
+    #[test]
+    fn fake_nitro_unlocks_the_composer_only() {
+        use super::super::Target;
+        assert!(Root::fake_nitro_unlocks(Target::Composer, true));
+        assert!(!Root::fake_nitro_unlocks(Target::Composer, false));
+        assert!(!Root::fake_nitro_unlocks(Target::StatusEmoji, true));
+        assert!(!Root::fake_nitro_unlocks(
+            Target::Reaction {
+                channel: 1,
+                message: 2
+            },
+            true
+        ));
+    }
 
     #[test]
     fn pack_intl_keys_all_resolve() {

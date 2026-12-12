@@ -31,6 +31,9 @@ const MAX_ATTEMPTS: u8 = 10;
 /// Reorder distances remembered for the wait before a first request.
 const REORDER_SAMPLES: usize = 64;
 const MAX_REQUESTS: usize = 64;
+/// A backward sequence jump larger than this (up to half the 16-bit space) indicates a stream restart
+/// rather than a late or duplicate packet.
+pub(crate) const BACKWARD_RESTART_THRESHOLD: u16 = 10_000;
 
 pub(crate) struct Packet {
     pub sequence: u16,
@@ -67,10 +70,35 @@ pub(crate) struct Window {
     pub repaired: u64,
     pub expired_packets: u64,
     pub late_packets: u64,
+    /// Packets refused because the window no longer waits for them: already there, given up on, or older than it.
+    pub stale_packets: u64,
     pub response_ms: u64,
 }
 
 impl Window {
+    /// Starts the ordering over at the next packet as a new window does, with every learned wait back at its start,
+    /// but the running counts go on, so the receive logs read across a resync. A learned wait outliving the resync
+    /// kept retries too far apart on a drained congested link (the `lossy` congested-link runs).
+    pub fn restart(&mut self) {
+        *self = Self {
+            repaired: self.repaired,
+            expired_packets: self.expired_packets,
+            late_packets: self.late_packets,
+            stale_packets: self.stale_packets,
+            response_ms: self.response_ms,
+            ..Self::default()
+        };
+    }
+
+    /// Whether `sequence` is older than every packet the window still waits for, yet close enough not to be a
+    /// sequence restart: a straggler.
+    pub fn is_behind(&self, sequence: u16) -> bool {
+        self.next.is_some_and(|next| {
+            let behind = (next as u16).wrapping_sub(sequence);
+            sequence.wrapping_sub(next as u16) >= 32768 && behind <= BACKWARD_RESTART_THRESHOLD
+        })
+    }
+
     #[cfg(test)]
     pub fn budget_ms(&self) -> u64 {
         self.budget().as_millis() as u64
@@ -135,7 +163,38 @@ impl Window {
         let next = *self.next.get_or_insert(u64::from(sequence));
         let distance = sequence.wrapping_sub(next as u16);
         if distance >= 32768 {
-            let behind = u64::from((next as u16).wrapping_sub(sequence));
+            let behind = (next as u16).wrapping_sub(sequence);
+            if behind > BACKWARD_RESTART_THRESHOLD {
+                tracing::debug!(
+                    from = next as u16,
+                    to = sequence,
+                    behind,
+                    "video sequence number restart behind reorder window"
+                );
+                let restarted = u64::from(sequence);
+                self.packets.clear();
+                self.missing.clear();
+                self.expired.clear();
+                self.bytes = 0;
+                self.next = Some(restarted);
+                self.newest = restarted;
+                if payload.len() > MAX_PAYLOAD {
+                    self.next = Some(restarted + 1);
+                    return true;
+                }
+                self.bytes = payload.len();
+                self.packets.insert(
+                    restarted,
+                    Packet {
+                        sequence,
+                        timestamp,
+                        marker,
+                        payload: payload.to_vec(),
+                    },
+                );
+                return true;
+            }
+            let behind = u64::from(behind);
             if let Some(old) = next.checked_sub(behind)
                 && let Some(index) = self.expired.iter().position(|(known, _)| *known == old)
             {
@@ -143,10 +202,12 @@ impl Window {
                 self.late_packets += 1;
                 self.observe_repair(&missing, now);
             }
+            self.stale_packets += 1;
             return false;
         } // Old or duplicate, including expired RTX.
         let extended = next + u64::from(distance);
         if self.packets.contains_key(&extended) {
+            self.stale_packets += 1;
             return false;
         }
         let budget = self.budget();
@@ -155,6 +216,7 @@ impl Window {
             .get(&extended)
             .is_some_and(|missing| now.saturating_duration_since(missing.since) >= budget)
         {
+            self.stale_packets += 1;
             return false;
         }
         let reset = u64::from(distance) >= MAX_PACKETS
@@ -297,6 +359,26 @@ impl Window {
 mod tests {
     use super::*;
     const RETRY: Duration = Duration::from_millis(40);
+    #[test]
+    fn a_restart_starts_over_like_a_new_window_but_keeps_the_counts() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut window = Window::default();
+        window.push(1, 1, true, &[1], at(0));
+        window.push(3, 3, true, &[3], at(0));
+        assert!(window.nack(7, 9, at(20)).is_some());
+        window.push(2, 2, true, &[2], at(100));
+        assert!(window.budget_ms() > REPAIR_AGE.as_millis() as u64);
+        assert_eq!(window.repaired, 1);
+        window.restart();
+        assert_eq!(window.budget_ms(), REPAIR_AGE.as_millis() as u64);
+        assert_eq!(window.rtt, None);
+        assert_eq!(window.repaired, 1, "the counts go on");
+        assert!(window.pop(at(400)).0.is_none(), "the old packets are gone");
+        window.push(900, 9, true, &[9], at(400));
+        assert_eq!(window.pop(at(400)).0.map(|p| p.sequence), Some(900));
+    }
+
     #[test]
     fn late_requested_repair_teaches_subsequent_holes_without_replaying_old_pictures() {
         let start = Instant::now();
@@ -487,5 +569,45 @@ mod tests {
         ));
         assert_eq!(window.bytes, 0);
         assert!(window.missing.is_empty());
+    }
+    #[test]
+    fn backward_jump_past_threshold_restarts_window_immediately() {
+        let now = Instant::now();
+        let mut window = Window::default();
+        assert!(!window.push(20_000, 100, true, &[1, 2], now));
+        assert_eq!(window.pop(now).0.unwrap().sequence, 20_000);
+        // Leave a hole at 20_001 by pushing 20_002.
+        assert!(!window.push(20_002, 200, true, &[3, 4], now));
+        assert_eq!(window.missing.len(), 1);
+        // Exactly 10,000 packets behind `next` (20_001): still treated as old/duplicate.
+        assert!(!window.push(10_001, 50, true, &[9], now));
+        assert_eq!(window.missing.len(), 1);
+        assert_eq!(window.bytes, 2);
+        // 10,001 packets behind `next` (20_001): sequence restart resets buffered state and yields the packet.
+        assert!(window.push(10_000, 300, true, &[5, 6, 7], now));
+        assert!(window.missing.is_empty());
+        assert_eq!(window.bytes, 3);
+        let (packet, lost) = window.pop(now);
+        assert!(!lost);
+        assert_eq!(packet.unwrap().sequence, 10_000);
+        assert!(!window.push(10_001, 400, true, &[8], now));
+        assert_eq!(window.pop(now).0.unwrap().sequence, 10_001);
+
+        // Wraparound boundary: `next = 5_000`, `60_536` is 10_000 behind (duplicate), `60_535` is 10_001 (restart).
+        let mut wrapped = Window::default();
+        assert!(!wrapped.push(4_999, 1, true, &[1], now));
+        wrapped.pop(now);
+        assert!(!wrapped.push(60_536, 2, true, &[2], now));
+        assert!(wrapped.pop(now).0.is_none());
+        assert!(wrapped.push(60_535, 3, true, &[3], now));
+        assert_eq!(wrapped.pop(now).0.unwrap().sequence, 60_535);
+
+        // Exactly half-space backward (`distance == 32_768`, `behind == 32_768`): also restarts.
+        let mut half = Window::default();
+        assert!(!half.push(100, 1, true, &[1], now));
+        half.pop(now); // next = 101
+        let target = 101u16.wrapping_add(32_768);
+        assert!(half.push(target, 2, true, &[2], now));
+        assert_eq!(half.pop(now).0.unwrap().sequence, target);
     }
 }

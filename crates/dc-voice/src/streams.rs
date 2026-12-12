@@ -204,7 +204,12 @@ pub fn parse_dispatch(name: &str, data: &Value) -> Option<Dispatch> {
         }),
         "STREAM_SERVER_UPDATE" => Some(Dispatch::ServerUpdate {
             key,
-            endpoint: data["endpoint"].as_str()?.to_owned(),
+            // `endpoint: null` (or empty): the stream's server is not allocated yet; the next update names it.
+            endpoint: data["endpoint"]
+                .as_str()
+                .map(str::trim)
+                .filter(|endpoint| !endpoint.is_empty())?
+                .to_owned(),
             token: data["token"].as_str()?.to_owned(),
         }),
         "STREAM_UPDATE" => Some(Dispatch::Update {
@@ -638,6 +643,11 @@ mod tests {
         assert_eq!(ended(json!({"stream_key": "call:2:3"})), EndReason::Other);
         assert!(parse_dispatch("STREAM_CREATE", &json!({"stream_key": "call:2:3"})).is_none());
         assert!(parse_dispatch("STREAM_SERVER_UPDATE", &json!({"stream_key": "x"})).is_none());
+        // An endpoint that is null, empty or blank means the server is not allocated yet: no join, no failure.
+        for endpoint in [json!(null), json!(""), json!("  ")] {
+            let data = json!({"stream_key": "call:2:3", "endpoint": endpoint, "token": "t"});
+            assert!(parse_dispatch("STREAM_SERVER_UPDATE", &data).is_none());
+        }
         assert!(parse_dispatch("VOICE_STATE_UPDATE", &json!({"stream_key": "call:2:3"})).is_none());
     }
 
@@ -682,6 +692,85 @@ mod tests {
         assert!(rendezvous.expired(now + RENDEZVOUS_TIMEOUT));
         let shown = format!("{:?}", rendezvous.feed(&server).unwrap());
         assert!(!shown.contains("discord.media") && !shown.contains("session"));
+    }
+
+    /// Module 616356 `STREAM_UPDATE` (as `STREAM_CREATE`): `rtcStreams[key].viewerIds = viewer_ids`, which
+    /// `getViewerIds` hands the viewer pile and the picture-in-picture of the stream we send.
+    #[test]
+    fn our_stream_takes_its_viewers_from_stream_update() {
+        let now = Instant::now();
+        let key = StreamKey::parse("guild:1:2:3").unwrap();
+        let mut tracker = Tracker::new(key, Role::Send, 3, "s".into(), now);
+        let gateway = |name: &str, data: Value| parse_dispatch(name, &data).unwrap();
+        tracker.dispatch(
+            &gateway(
+                "STREAM_CREATE",
+                json!({"stream_key": "guild:1:2:3", "rtc_server_id": "900", "viewer_ids": [], "paused": false}),
+            ),
+            now,
+        );
+        tracker.dispatch(
+            &gateway(
+                "STREAM_SERVER_UPDATE",
+                json!({"stream_key": "guild:1:2:3", "endpoint": "x.discord.media", "token": "t"}),
+            ),
+            now,
+        );
+        tracker.connection(&crate::StreamEvent::Live { privacy_code: None });
+        let one = tracker
+            .dispatch(
+                &gateway(
+                    "STREAM_UPDATE",
+                    json!({"stream_key": "guild:1:2:3", "viewer_ids": ["7"], "paused": false}),
+                ),
+                now,
+            )
+            .update
+            .expect("a viewer came: the app hears of it");
+        assert_eq!((one.role, one.status), (Role::Send, StreamStatus::Live));
+        assert_eq!((one.viewers, one.viewer_ids), (1, vec![7]));
+        let three = tracker
+            .dispatch(
+                &gateway(
+                    "STREAM_UPDATE",
+                    json!({"stream_key": "guild:1:2:3", "viewer_ids": ["7", "8", "9"], "paused": false}),
+                ),
+                now,
+            )
+            .update
+            .unwrap();
+        assert_eq!((three.viewers, three.viewer_ids), (3, vec![7, 8, 9]));
+        let same = tracker.dispatch(
+            &gateway(
+                "STREAM_UPDATE",
+                json!({"stream_key": "guild:1:2:3", "viewer_ids": ["7", "8", "9"], "paused": false}),
+            ),
+            now,
+        );
+        assert!(same.update.is_none(), "the same viewers change nothing");
+        let other = tracker.dispatch(
+            &gateway(
+                "STREAM_UPDATE",
+                json!({"stream_key": "guild:1:2:4", "viewer_ids": [], "paused": false}),
+            ),
+            now,
+        );
+        assert!(
+            other.update.is_none(),
+            "another stream's viewers are not ours"
+        );
+        assert_eq!(tracker.current().viewer_ids, vec![7, 8, 9]);
+        let gone = tracker
+            .dispatch(
+                &gateway(
+                    "STREAM_UPDATE",
+                    json!({"stream_key": "guild:1:2:3", "viewer_ids": [], "paused": false}),
+                ),
+                now,
+            )
+            .update
+            .unwrap();
+        assert!(gone.viewer_ids.is_empty());
     }
 
     #[test]

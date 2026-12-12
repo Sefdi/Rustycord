@@ -16,13 +16,27 @@ use tracing::{debug, warn};
 
 pub(crate) mod file_upload;
 mod song_spotlight;
+pub(crate) mod warm_pages;
 
 pub enum Update {
     SpotifyReply {
         request: u64,
         reply: crate::spotify::Reply,
     },
+    SpotifySyncConfirmed {
+        generation: u64,
+        drift_ms: Option<i64>,
+    },
+    /// A background Listen Along play or seek of `generation` failed.
+    SpotifySyncFailed {
+        generation: u64,
+        reason: crate::spotify::FailureReason,
+    },
     GatewayConnected(bool),
+    /// Gateway dropped or could not connect and will retry after `delay_ms` (from `Event::Reconnecting`).
+    GatewayReconnecting {
+        delay_ms: u64,
+    },
     /// The network came or went, or the machine woke (`system_events`).
     System(dc_gateway::SystemEvent),
     /// The gateway forgot its session (`CONNECTION_CLOSED` of the official client): the voice connection ends.
@@ -31,8 +45,9 @@ pub enum Update {
     Rpc(dc_rpc::Event),
     /// One pass of the game scan (`games`).
     Games(Box<crate::games::GameScan>),
-    /// The foreground window changed (`dc_overlay::platform::watch`): the overlay follows the focused game.
-    OverlayFocus(Option<dc_overlay::decision::Foreground>),
+    /// The foreground window changed, or a window was moved (`dc_overlay::platform::watch`): the overlay follows the
+    /// focused game.
+    OverlayFocus(dc_overlay::decision::Watch),
     NotificationClicked(u64),
     Tray(crate::tray::Action),
     /// The updater's state changed (`updater::state`): the title bar button follows it.
@@ -90,16 +105,25 @@ pub enum Update {
         key: String,
         bytes: Vec<u8>,
     },
-    /// PNG images in bulk, such as the cells of the emoji sprite sheet.
+    /// Encoded images in bulk (PNG button sprites, or BMP emoji cells read lazily from `GVCELLS2`).
     Images(Vec<(String, Vec<u8>)>),
+    /// Both `GVCELLS2` emoji cell packs are indexed and ready for [`Request::EmojiCells`].
+    EmojiSheetReady,
+    /// A `GVCELLS2` emoji cell pack vanished or failed validation while reading; rebuild with [`Request::EmojiSheet`].
+    EmojiSheetStale,
     /// An event of the voice connection.
     /// An event of the voice connection with this number (`Request::VoiceConnect`): a connection that was replaced
     /// still reports its end, and that must not reach the call that replaced it.
     Voice(u64, dc_voice::Event),
-    /// The system-wide push to talk keybind went down or up.
+    /// The system-wide push to talk keybind went down or up (the held state is already set).
     PushToTalk(bool),
     /// A global raw mouse button transition observed for active keybind recording.
     RawMouseButton {
+        code: u32,
+        down: bool,
+    },
+    /// A global side-specific modifier key transition observed for active keybind recording.
+    RawModifierKey {
         code: u32,
         down: bool,
     },
@@ -148,6 +172,9 @@ pub enum Update {
         message: dc_state::Id,
         emoji: String,
         add: bool,
+        burst: bool,
+        /// Whose reaction a moderator's removal was taking back (`None`: the account's own).
+        user: Option<u64>,
     },
     /// The gateway closed with 4004 or a request came back 401: the stored login is dead.
     AuthFailed,
@@ -468,6 +495,9 @@ pub enum Request {
         location: &'static str,
         /// A Super Reaction: `type=1` instead of `0`.
         burst: bool,
+        /// Whose reaction a removal takes back: `None` for the account's own (`@me`), someone else's for a moderator
+        /// (MANAGE_MESSAGES) in the Reactions modal.
+        user: Option<u64>,
     },
     LoadMessages {
         channel: u64,
@@ -477,6 +507,11 @@ pub enum Request {
     /// `Update::Messages`; the view's own `LoadMessages` of that channel before READY is answered by it instead of a
     /// second request (`StartPage`). After READY every load goes to the server again.
     PrefetchMessages {
+        channel: u64,
+    },
+    /// The newest page of a channel about to open, asked for when it is pressed or the pointer rests on it
+    /// (`warm_pages`): the open's `LoadMessages` of that channel takes this answer instead of a second request.
+    WarmMessages {
         channel: u64,
     },
     /// `fetchMessages` for a page `before` or `after` the window, or `around` a message (`jumpToMessage`).
@@ -593,12 +628,12 @@ pub enum Request {
         limit: u64,
         user_ids: Vec<u64>,
     },
-    /// Saves a file (a CDN URL, no authorization) into the user's Downloads folder under a free name.
-    Download {
+    /// Saves a file (a CDN URL, no authorization) at the path chosen in Save As, replacing a file there (the dialog
+    /// asked first). The outcome comes back as `Update::Fetched { key: done, body: {"ok": bool} }`.
+    SaveTo {
         url: String,
-        filename: String,
-        /// When set, the outcome comes back as `Update::Fetched { key, body: {"ok": bool} }`.
-        done: Option<String>,
+        path: std::path::PathBuf,
+        done: String,
     },
     /// Not in the pinned client: DownloadAllAttachments (`app/src/ui/plugin_hooks/download_all.rs`). Each file is
     /// fetched from its first source that answers (four at a time); one file is saved as it is, several as a stored
@@ -647,8 +682,10 @@ pub enum Request {
         key: String,
         tint: u32,
     },
-    /// The picker's emoji sheet, cut into one PNG per `spriteIndex` (keys `sprite:<index>`).
+    /// Prepares and indexes the picker's `GVCELLS2` emoji cell packs (answers with [`Update::EmojiSheetReady`]).
     EmojiSheet,
+    /// Reads only the requested `sprite:<index>` / `dsprite:<index>` cells from the indexed `GVCELLS2` packs.
+    EmojiCells(Vec<String>),
     /// The colored sprite the composer's emoji button shows while hovered, cut into 77 cells (keys
     /// `button-sprite:<index>`).
     EmojiButtonSprites,
@@ -663,6 +700,44 @@ static IMAGE_FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new
 static IMAGE_FETCHES_BG: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
 /// Dedicated concurrency lane for chrome assets (server icons, badges, role icons) so bulk loads cannot starve them.
 static IMAGE_FETCHES_CHROME: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
+/// The GIF picker's own lane: a picker opening or scrolling asks for its tiles by the dozen, and on the shared
+/// background lane they queued behind the Shop's and every other bulk picture.
+static IMAGE_FETCHES_PICKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12);
+/// The Shop's own lane. The official client asks for a Shop page's pictures all at once over one HTTP/2 connection;
+/// six at a time on the shared background lane, behind avatars and other bulk pictures, a page of fifty filled in for
+/// seconds.
+static IMAGE_FETCHES_SHOP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
+/// The GIF picker's pictures: result and favourite tiles, category covers and collection covers.
+pub(crate) fn is_picker_image(key: &str) -> bool {
+    key.starts_with("gif:") || key.starts_with("gif-category:") || key.starts_with("gif-col:")
+}
+
+/// Whether a GIF provider's file at `url` never changes once published: Tenor and Giphy media, Klipy's static files,
+/// and Discord's signed proxy of them. A copy kept on disk is drawn without asking the provider again, however old.
+pub(crate) fn is_immutable_gif_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    let path = parsed.path();
+    match host.as_str() {
+        "media.tenor.com" | "media1.tenor.com" | "c.tenor.com" | "static.klipy.com" => true,
+        _ if host.ends_with(".giphy.com") => path.starts_with("/media/"),
+        _ if host.starts_with("images-ext-") && host.ends_with(".discordapp.net") => {
+            path.starts_with("/external/")
+        }
+        _ => false,
+    }
+}
+
+/// Whether a picture found on disk is drawn without being fetched again.
+fn disk_copy_is_final(key: &str, url: &str, stale: bool) -> bool {
+    !stale || is_immutable_cdn_url(url) || (is_picker_image(key) && is_immutable_gif_url(url))
+}
 
 type InFlightImageResult = Result<Arc<Vec<u8>>, (String, u16)>;
 type InFlightImageMap =
@@ -683,6 +758,65 @@ impl Drop for InFlightUrlGuard {
     }
 }
 
+/// Coalesces concurrent identical `Request::Fetch` GET routes within one network session so parallel callers
+/// (for instance `profile:<id>` + `shop:profile` or duplicate `/games?game_ids=...` batches) share a single HTTP GET
+/// while every distinct request key still receives its own `Update::Fetched`.
+#[derive(Clone, Default)]
+struct InFlightFetches {
+    waiters: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+}
+
+impl InFlightFetches {
+    /// Registers `key` under `route`. Returns `Some(guard)` when this caller owns the HTTP GET, or `None` when
+    /// an identical route is already in flight and will deliver to `key` on completion.
+    fn join(&self, route: &str, key: String) -> Option<InFlightFetchGuard> {
+        let mut map = self.waiters.lock().ok()?;
+        match map.get_mut(route) {
+            Some(keys) => {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+                None
+            }
+            None => {
+                map.insert(route.to_owned(), vec![key]);
+                Some(InFlightFetchGuard {
+                    waiters: self.waiters.clone(),
+                    route: Some(route.to_owned()),
+                })
+            }
+        }
+    }
+}
+
+struct InFlightFetchGuard {
+    waiters: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    route: Option<String>,
+}
+
+impl InFlightFetchGuard {
+    fn finish(mut self) -> Vec<String> {
+        let Some(route) = self.route.take() else {
+            return Vec::new();
+        };
+        self.waiters
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&route))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for InFlightFetchGuard {
+    fn drop(&mut self) {
+        if let Some(route) = self.route.take()
+            && let Ok(mut map) = self.waiters.lock()
+        {
+            map.remove(&route);
+        }
+    }
+}
+
 pub(crate) fn is_high_priority_image(key: &str) -> bool {
     key.starts_with("attachment:")
         || key.starts_with("embed:")
@@ -690,6 +824,7 @@ pub(crate) fn is_high_priority_image(key: &str) -> bool {
         || key.starts_with("lightbox:")
         || key.starts_with("sticker:")
         || key.starts_with("stickeranim:")
+        || key.starts_with("giftboxanim:")
         || key.starts_with("custom:")
         || key.starts_with("custom-animated:")
         || key.starts_with("emoji-id:")
@@ -720,6 +855,16 @@ pub(crate) fn is_chrome_priority_image(key: &str) -> bool {
 const PAGE_HEDGE_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
 const IMAGE_HEADER_HEDGE: std::time::Duration = std::time::Duration::from_secs(2);
 const IMAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Shorter per-tile timeout for GIF picker fetches so stalled third-party CDNs do not pin picker slots for a minute.
+const IMAGE_PICKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+pub(crate) fn image_fetch_timeout(key: &str) -> std::time::Duration {
+    if is_picker_image(key) {
+        IMAGE_PICKER_TIMEOUT
+    } else {
+        IMAGE_TIMEOUT
+    }
+}
 /// Download slots not in use, for the harness's `badge state` line.
 #[cfg(feature = "capture")]
 pub(crate) fn image_permits_free() -> usize {
@@ -869,11 +1014,10 @@ fn injected_image_failure(key: &str) -> bool {
 }
 /// A body that failed the end-marker check (`image_retry::complete`) and came back the same length on the next try
 /// is the whole file after all (a valid picture with an unusual trailer): it is accepted, so a check that is wrong
-/// about one file can only cost one download, never a picture that is fetched for ever and never drawn.
+/// about one file can only cost one download, never a picture that is fetched for ever and never drawn. Only a body
+/// whose end the protocol did not announce gets here.
 fn same_length_again(url: &str, length: usize) -> bool {
-    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, usize>>> =
-        std::sync::Mutex::new(None);
-    let Ok(mut seen) = SEEN.lock() else {
+    let Ok(mut seen) = CUT_LENGTHS.lock() else {
         return true;
     };
     let seen = seen.get_or_insert_with(Default::default);
@@ -883,6 +1027,80 @@ fn same_length_again(url: &str, length: usize) -> bool {
     }
     seen.insert(url.to_owned(), length);
     false
+}
+
+/// The length each address's last body that failed the end-marker check had (`same_length_again`).
+static CUT_LENGTHS: std::sync::Mutex<Option<std::collections::HashMap<String, usize>>> =
+    std::sync::Mutex::new(None);
+
+/// A whole body arrived for `url`: a length kept from an earlier cut one no longer stands for it.
+fn forget_cut_length(url: &str) {
+    if let Ok(mut seen) = CUT_LENGTHS.lock()
+        && let Some(seen) = seen.as_mut()
+    {
+        seen.remove(url);
+    }
+}
+
+/// One download of a picture: its whole body, or why not and the HTTP status (0 when there was no answer). No answer
+/// within `image_fetch_timeout`, a transport error and an error status are failures. A body whose end the protocol
+/// announced (`PublicFetch::framed`) arrived whole, or it would have been a transport error. One that ran until the
+/// connection closed may have been cut there: it is a failure too unless the picture's own ending is there
+/// (`image_retry::complete`) or it comes back the same length (`same_length_again`). So nothing partial reaches the
+/// memory or disk caches. A signed attachment link that expired is signed again once.
+async fn download_image(
+    client: &dc_http::Client,
+    key: &str,
+    url: &str,
+    #[cfg(feature = "capture")] asked: std::time::Instant,
+) -> Result<Vec<u8>, (String, u16)> {
+    #[cfg(feature = "capture")]
+    let started = std::time::Instant::now();
+    // The client has no timeout of its own: a request that stalls would hold its slot for ever and its picture would
+    // never arrive. It fails after `timeout` instead (`IMAGE_PICKER_TIMEOUT` for picker tiles, `IMAGE_TIMEOUT`
+    // elsewhere), and the UI asks again.
+    let timeout = image_fetch_timeout(key);
+    let mut answer =
+        tokio::time::timeout(timeout, client.fetch_public_hedged(url, IMAGE_HEADER_HEDGE)).await;
+    // Signed Discord CDN attachment URLs (`?ex=...`) expire after hours in a long-running session: refresh via
+    // `POST /attachments/refresh-urls` once on 403/404 and retry.
+    if let Ok(Err(ref error)) = answer
+        && matches!(http_status(error), 403 | 404)
+        && is_refreshable_discord_attachment_url(url)
+        && let Some(refreshed) = refresh_discord_attachment_url(client, url).await
+    {
+        answer = tokio::time::timeout(
+            timeout,
+            client.fetch_public_hedged(&refreshed, IMAGE_HEADER_HEDGE),
+        )
+        .await;
+    }
+    #[cfg(feature = "capture")]
+    note_image_timing(key, url, asked, started, &answer);
+    let fetched = match answer {
+        Ok(Ok(fetched)) if fetched.framed => {
+            forget_cut_length(url);
+            return Ok(fetched.bytes);
+        }
+        Ok(Ok(fetched)) => fetched.bytes,
+        Ok(Err(error)) => return Err((error.to_string(), http_status(&error))),
+        Err(_) => {
+            if dc_http::plain::is_discord_url(url) {
+                client.reset_host_pool(url);
+            }
+            return Err((format!("no answer in {} s", timeout.as_secs()), 0));
+        }
+    };
+    // A body cut short by the connection closing would be stored and fail to decode for good, or decode as the top
+    // of the picture: it is a failure to retry instead.
+    if crate::ui::image_retry::complete(&fetched) {
+        forget_cut_length(url);
+        Ok(fetched)
+    } else if same_length_again(url, fetched.len()) {
+        Ok(fetched)
+    } else {
+        Err((format!("body cut short at {} bytes", fetched.len()), 0))
+    }
 }
 
 /// The HTTP status of a failed download, 0 when there was no answer.
@@ -913,11 +1131,29 @@ fn injected_image_status() -> u16 {
 /// Pictures drawn from vector files (Lottie, Rive) at once, each on a blocking thread. Without a limit a picker of
 /// forty stickers starts forty threads that each render a frame.
 static IMAGE_DRAWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
-/// Lottie stills drawn at once. Parsing and preparing one file holds some 30 MB for a moment, and the segment heap kept
-/// the pages that six at once had freed committed: a sticker picker opening took the process from 120 to 440 MB. Two at
-/// a time draw a picker's forty stills in about 150 ms instead of 90, and the picker fills in as soon (one at a time
-/// left some cells blank 100 ms longer).
-static LOTTIE_STILLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Lottie stills drawn at once. Parsing and preparing one file holds a multi-copy AST (~30x the JSON), and
+/// overlapping prepares bloat and fragment the Windows segment heap; serializing stills to one at a time pairs with
+/// `lottie`'s prepare lock so at most one AST peak is live at once.
+static LOTTIE_STILLS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+/// Reads and writes of the picture cache on disk at once. Each ran on its own blocking thread: a settings page asking
+/// for a hundred pictures started a hundred threads (45 to 160), and the heap kept what they had touched.
+static DISK_CACHE_IO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Runs `work` (a read of the picture cache on disk) on a blocking thread once one of the [`DISK_CACHE_IO`] slots is
+/// free.
+async fn disk_cache_io<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    #[cfg(feature = "capture")]
+    if crate::perf::legacy("diskio") {
+        return tokio::task::spawn_blocking(work).await.ok();
+    }
+    let _slot = DISK_CACHE_IO.acquire().await.ok();
+    tokio::task::spawn_blocking(work).await.ok()
+}
+
+/// Writes to the picture cache on disk behind the [`DISK_CACHE_IO`] slots, without waiting for the write.
+fn save_to_disk_cache(work: impl FnOnce() + Send + 'static) {
+    tokio::spawn(disk_cache_io(work));
+}
 /// Pure classification of whether an asset kind is suitable for `img-cache` raw disk persistence.
 pub(crate) fn disk_cacheable_raw_image_kind(key: &str, url: &str) -> bool {
     if url.starts_with("data:")
@@ -946,6 +1182,7 @@ pub(crate) fn disk_cacheable_raw_image_kind(key: &str, url: &str) -> bool {
         || key.starts_with(crate::ui::profile_effects::ART_PREFIX)
         || key.starts_with("gif:")
         || key.starts_with("gif-category:")
+        || key.starts_with("gif-col:")
         || key.starts_with("gifv:")
         || key.starts_with("attachment:")
         || key.starts_with("embed:")
@@ -957,6 +1194,7 @@ pub(crate) fn disk_cacheable_raw_image_kind(key: &str, url: &str) -> bool {
         || key.starts_with("badge:")
         || key.starts_with("badge-art:")
         || key.starts_with("nitro")
+        || key.starts_with("giftboxanim:")
         || key.starts_with("profile-game:")
         || url.contains("/collectibles-shop/")
         || url.contains("/avatar-decoration-presets/")
@@ -972,6 +1210,10 @@ pub(crate) fn disk_cacheable_raw_image_kind(key: &str, url: &str) -> bool {
         || url.contains("/external/")
         || url.contains("/avatars/")
         || url.contains("/home-headers/")
+        || url.contains("/promotions/premium-marketing/")
+        || url.contains("/discovery-splashes/")
+        || url.contains("/splashes/")
+        || url.contains("/icons/")
 }
 
 /// Content-addressed CDN assets cached raw on disk under `img-cache` when the start cache is active.
@@ -1009,6 +1251,8 @@ pub(crate) fn is_immutable_cdn_url(url: &str) -> bool {
         "/collectibles-shop/",
         "/icons/",
         "/banners/",
+        "/splashes/",
+        "/discovery-splashes/",
         "/avatar-decoration-presets/",
         "/assets/content/",
         "/badge-icons/",
@@ -1021,32 +1265,35 @@ pub(crate) fn is_immutable_cdn_url(url: &str) -> bool {
     .any(|prefix| path.starts_with(prefix))
 }
 
-async fn fetch_cached_sheet(client: &Arc<Client>, url: &str) -> Result<Vec<u8>, dc_http::Error> {
+async fn fetch_cached_sheet(
+    client: &Arc<Client>,
+    url: &str,
+) -> Result<Arc<Vec<u8>>, dc_http::Error> {
     if crate::ui::start_cache::enabled() {
         let lookup = url.to_owned();
-        if let Ok(Some(cached)) =
-            tokio::task::spawn_blocking(move || crate::ui::shop::art_cache::read_raw(&lookup)).await
+        if let Some(Some(cached)) =
+            disk_cache_io(move || crate::ui::shop::art_cache::read_raw(&lookup)).await
         {
             if cached.stale {
                 let refresh_client = Arc::clone(client);
                 let refresh_url = url.to_owned();
                 tokio::spawn(async move {
                     if let Ok(fresh) = refresh_client.fetch_public(&refresh_url).await {
-                        tokio::task::spawn_blocking(move || {
-                            crate::ui::shop::art_cache::write_raw(&refresh_url, &fresh);
+                        save_to_disk_cache(move || {
+                            crate::ui::shop::art_cache::write_raw_if_whole(&refresh_url, &fresh);
                         });
                     }
                 });
             }
-            return Ok(cached.bytes);
+            return Ok(Arc::new(cached.bytes));
         }
     }
-    let bytes = client.fetch_public(url).await?;
+    let bytes = Arc::new(client.fetch_public(url).await?);
     if crate::ui::start_cache::enabled() {
         let save_url = url.to_owned();
-        let save_bytes = bytes.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::ui::shop::art_cache::write_raw(&save_url, &save_bytes);
+        let save_bytes = Arc::clone(&bytes);
+        save_to_disk_cache(move || {
+            crate::ui::shop::art_cache::write_raw_if_whole(&save_url, &save_bytes);
         });
     }
     Ok(bytes)
@@ -1091,6 +1338,11 @@ fn is_settings_write(request: &Request) -> bool {
 /// Whether the stored login was refused this run (a 401, or the gateway's 4004); the capture harness reports it
 /// (`signed-in`), so a check stops instead of signing in again and again with a dead token.
 static LOGIN_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The gateway connection as the health line reports it (`ui::render_health`): 0 not yet connected, 1 connected
+/// (READY or RESUMED seen), 2 reconnecting or closed. And how many dispatches it has delivered.
+pub static GATEWAY_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub static GATEWAY_DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg_attr(not(feature = "capture"), allow(dead_code))]
 pub(crate) fn login_refused() -> bool {
@@ -1239,9 +1491,26 @@ pub fn request_channel() -> (Requests, RequestQueue) {
     )
 }
 
+#[cfg(all(test, feature = "capture"))]
+impl RequestQueue {
+    /// The next request sent, if one is waiting.
+    pub fn try_recv(&mut self) -> Option<Request> {
+        self.receiver.try_recv().ok()
+    }
+}
+
 impl Requests {
     pub fn send(&self, request: Request) -> Result<(), Closed> {
         use std::sync::atomic::Ordering;
+        if crate::latency::enabled() {
+            match &request {
+                Request::Image { key, .. } => crate::latency::image_requested(key),
+                Request::EmojiCells(keys) => keys
+                    .iter()
+                    .for_each(|key| crate::latency::image_requested(key)),
+                _ => {}
+            }
+        }
         let counted = is_settings_write(&request);
         if counted {
             self.settings_writes.fetch_add(1, Ordering::SeqCst);
@@ -1284,21 +1553,8 @@ impl Drop for SettingsWrite {
 /// longer side. The renderer has no merge paths (`mm`, the "Zipper" layer): they are left out, which keeps the
 /// shapes' own fills and strokes.
 pub(crate) fn gift_box_png(json: &[u8], side: u32, frame: f32) -> Option<Vec<u8>> {
-    fn strip(value: &mut Value) {
-        match value {
-            Value::Object(map) => {
-                if let Some(Value::Array(items)) = map.get_mut("it") {
-                    items.retain(|item| item["ty"] != "mm");
-                }
-                map.values_mut().for_each(strip);
-            }
-            Value::Array(list) => list.iter_mut().for_each(strip),
-            _ => {}
-        }
-    }
-    let mut document: Value = serde_json::from_slice(json).ok()?;
-    strip(&mut document);
-    crate::lottie::frame_png(&serde_json::to_vec(&document).ok()?, side, Some(frame))
+    let cleaned = crate::lottie::strip_merge_paths(json)?;
+    crate::lottie::frame_png(&cleaned, side, Some(frame))
 }
 
 fn account_route(route: &str) -> bool {
@@ -1385,6 +1641,7 @@ impl Request {
             Request::React { .. } => "React",
             Request::LoadMessages { .. } => "LoadMessages",
             Request::PrefetchMessages { .. } => "PrefetchMessages",
+            Request::WarmMessages { .. } => "WarmMessages",
             Request::FetchMessages { .. } => "FetchMessages",
             Request::Send { .. } => "Send",
             Request::SendLocal { .. } => "SendLocal",
@@ -1400,7 +1657,7 @@ impl Request {
             Request::RestWithContext { .. } => "RestWithContext",
             Request::SoundboardSounds { .. } => "SoundboardSounds",
             Request::GuildMembers { .. } => "GuildMembers",
-            Request::Download { .. } => "Download",
+            Request::SaveTo { .. } => "SaveTo",
             Request::DownloadAll { .. } => "DownloadAll",
             Request::BearerGet { .. } => "BearerGet",
             Request::Interaction { .. } => "Interaction",
@@ -1410,6 +1667,7 @@ impl Request {
             Request::Image { .. } => "Image",
             Request::Sprite { .. } => "Sprite",
             Request::EmojiSheet => "EmojiSheet",
+            Request::EmojiCells(_) => "EmojiCells",
             Request::EmojiButtonSprites => "EmojiButtonSprites",
         }
     }
@@ -1441,6 +1699,7 @@ impl Request {
             | Request::PluginProbeUrl { .. }
             | Request::LoadMessages { .. }
             | Request::PrefetchMessages { .. }
+            | Request::WarmMessages { .. }
             | Request::FetchMessages { .. }
             | Request::SoundboardSounds { .. }
             | Request::GuildMembers { .. }
@@ -1450,6 +1709,7 @@ impl Request {
             | Request::Image { .. }
             | Request::Sprite { .. }
             | Request::EmojiSheet
+            | Request::EmojiCells(_)
             | Request::EmojiButtonSprites => Inert::Allow,
             Request::Rest { method, route, .. }
             | Request::RestWithCaptcha { method, route, .. }
@@ -1482,6 +1742,9 @@ impl Request {
                     Inert::Deny
                 }
             }
+            Request::Spotify(
+                crate::spotify::Command::SystemWake | crate::spotify::Command::SetSyncing { .. },
+            ) => Inert::Allow,
             Request::Spotify(_)
             | Request::Presence { .. }
             | Request::VoiceState { .. }
@@ -1510,7 +1773,7 @@ impl Request {
             | Request::Save { .. }
             | Request::GuildSettings { .. }
             | Request::DmSettings { .. }
-            | Request::Download { .. }
+            | Request::SaveTo { .. }
             | Request::DownloadAll { .. }
             | Request::Interaction { .. }
             | Request::Pin { .. } => Inert::Deny,
@@ -1715,13 +1978,40 @@ const SHEET_COLUMNS: u32 = 42;
 const DIVERSITY_COLUMNS: u32 = 10;
 const SHEET_CELL: u32 = 40;
 
-/// Every cell of a sheet as a PNG under `<prefix>:<index>`, at the sheet's own resolution: the emoji sheet is stored at
-/// twice the drawn size, 80px cells, which is what a 2x screen draws them from, and the renderer scales them down
-/// sharply where the screen is 1x.
-///
-/// The emoji sheet is stored at 3360 by 3120: decoded whole it took 42 MB, twice over while it was converted. It is
-/// read one row of cells at a time instead, and each cell's PNG is kept at its length (an encoder's buffer grows to
-/// about twice what it holds, and 2,000 cells are kept for the rest of the run).
+fn sheet_cell_size(width: u32, columns: u32) -> u32 {
+    let scale = f64::from(width) / f64::from(columns * SHEET_CELL);
+    (f64::from(SHEET_CELL) * scale).round() as u32
+}
+
+fn sheet_cell_count(width: u32, height: u32, count: u32, columns: u32, size: u32) -> u32 {
+    if size == 0 || columns == 0 {
+        return 0;
+    }
+    let mut actual = 0u32;
+    for index in 0..count {
+        let (column, row) = (index % columns, index / columns);
+        let (x, y) = (column * size, row * size);
+        if x + size > width || y + size > height {
+            break;
+        }
+        actual += 1;
+    }
+    actual
+}
+
+fn copy_cell_rgba(src: &[u8], src_width: u32, x: u32, y: u32, size: u32, dst: &mut Vec<u8>) {
+    dst.clear();
+    let stride = src_width as usize * 4;
+    let row_bytes = size as usize * 4;
+    let col_offset = x as usize * 4;
+    for dy in 0..size as usize {
+        let start = (y as usize + dy) * stride + col_offset;
+        dst.extend_from_slice(&src[start..start + row_bytes]);
+    }
+}
+
+/// Every cell of a sheet as a PNG under `<prefix>:<index>`, at the sheet's own resolution.
+/// Used for the 77-cell colored emoji button sprite and when disk cell packs are disabled.
 fn sheet_cells(
     sheet: &[u8],
     count: u32,
@@ -1729,53 +2019,51 @@ fn sheet_cells(
     prefix: &str,
 ) -> image::ImageResult<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::with_capacity(count as usize);
-    let mut keep = |index: u32, cell: image::RgbaImage| -> image::ImageResult<()> {
+    let mut cell_rgba = Vec::new();
+    let mut keep = |index: u32, size: u32, rgba: &[u8]| -> image::ImageResult<()> {
         let mut bytes = std::io::Cursor::new(Vec::new());
-        cell.write_to(&mut bytes, image::ImageFormat::Png)?;
+        image::write_buffer_with_format(
+            &mut bytes,
+            rgba,
+            size,
+            size,
+            image::ExtendedColorType::Rgba8,
+            image::ImageFormat::Png,
+        )?;
         let mut bytes = bytes.into_inner();
         bytes.shrink_to_fit();
         out.push((format!("{prefix}:{index}"), bytes));
         Ok(())
     };
-    let cell_size = |width: u32| {
-        let scale = f64::from(width) / f64::from(columns * SHEET_CELL);
-        (f64::from(SHEET_CELL) * scale).round() as u32
-    };
     if let Some(mut rows) = SheetRows::new(sheet) {
         let (width, height) = (rows.width, rows.height);
-        let size = cell_size(width);
-        let mut band: Option<(u32, image::RgbaImage)> = None;
-        for index in 0..count {
+        let size = sheet_cell_size(width, columns);
+        let actual = sheet_cell_count(width, height, count, columns, size);
+        let mut band = Vec::with_capacity(width as usize * size as usize * 4);
+        cell_rgba.reserve(size as usize * size as usize * 4);
+        let mut loaded_row: Option<u32> = None;
+        for index in 0..actual {
             let (column, row) = (index % columns, index / columns);
-            let (x, y) = (column * size, row * size);
-            if x + size > width || y + size > height {
-                break;
+            let x = column * size;
+            if loaded_row != Some(row) {
+                rows.fill_next_band(size, &mut band)?;
+                loaded_row = Some(row);
             }
-            if band.as_ref().is_none_or(|(at, _)| *at != row) {
-                band = Some((row, rows.next_band(size)?));
-            }
-            let Some((_, pixels)) = &band else {
-                break;
-            };
-            keep(
-                index,
-                image::imageops::crop_imm(pixels, x, 0, size, size).to_image(),
-            )?;
+            copy_cell_rgba(&band, width, x, 0, size, &mut cell_rgba);
+            keep(index, size, &cell_rgba)?;
         }
         return Ok(out);
     }
     let sheet = image::load_from_memory_with_format(sheet, image::ImageFormat::Png)?.to_rgba8();
-    let size = cell_size(sheet.width());
-    for index in 0..count {
+    let (width, height) = (sheet.width(), sheet.height());
+    let size = sheet_cell_size(width, columns);
+    let actual = sheet_cell_count(width, height, count, columns, size);
+    cell_rgba.reserve(size as usize * size as usize * 4);
+    for index in 0..actual {
         let (column, row) = (index % columns, index / columns);
         let (x, y) = (column * size, row * size);
-        if x + size > sheet.width() || y + size > sheet.height() {
-            break;
-        }
-        keep(
-            index,
-            image::imageops::crop_imm(&sheet, x, y, size, size).to_image(),
-        )?;
+        copy_cell_rgba(sheet.as_raw(), width, x, y, size, &mut cell_rgba);
+        keep(index, size, &cell_rgba)?;
     }
     Ok(out)
 }
@@ -1812,8 +2100,8 @@ impl<'a> SheetRows<'a> {
         })
     }
 
-    /// The next `rows` rows of the picture.
-    fn next_band(&mut self, rows: u32) -> image::ImageResult<image::RgbaImage> {
+    /// Reads the next `rows` rows of the picture as RGBA8 into `band`, reusing its allocation.
+    fn fill_next_band(&mut self, rows: u32, band: &mut Vec<u8>) -> image::ImageResult<()> {
         fn decoding(
             error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
         ) -> image::ImageError {
@@ -1822,30 +2110,596 @@ impl<'a> SheetRows<'a> {
                 error,
             ))
         }
-        let mut band = Vec::with_capacity(self.width as usize * rows as usize * 4);
+        let expected_row = self.width as usize * if self.alpha { 4 } else { 3 };
+        let expected_band = self.width as usize * rows as usize * 4;
+        band.clear();
+        if band.capacity() < expected_band {
+            band.reserve(expected_band - band.len());
+        }
         for _ in 0..rows {
             let row = self
                 .reader
                 .next_row()
                 .map_err(decoding)?
                 .ok_or_else(|| decoding("the picture ended before its rows"))?;
+            let data = row.data();
+            if data.len() != expected_row {
+                return Err(decoding("a row is shorter than the picture"));
+            }
             if self.alpha {
-                band.extend_from_slice(row.data());
+                band.extend_from_slice(data);
             } else {
-                for pixel in row.data().as_chunks::<3>().0 {
+                for pixel in data.as_chunks::<3>().0 {
                     band.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
                 }
             }
         }
-        image::RgbaImage::from_raw(self.width, rows, band)
-            .ok_or_else(|| decoding("a row is shorter than the picture"))
+        if band.len() != expected_band {
+            return Err(decoding("a band is shorter than the picture"));
+        }
+        Ok(())
     }
+}
+
+/// Indexed streaming emoji cell pack kept beside the raw sheet in `img-cache`:
+/// `[magic: 8 ("GVCELLS2")][cell_w: u32 LE][cell_h: u32 LE][count: u32 LE]`
+/// followed by `count` entries `[offset: u64 LE][compressed_len: u32 LE]`
+/// followed by contiguous zstd frames, each compressing one raw top-down `RGBA8` cell.
+const CELL_PACK_MAGIC: &[u8; 8] = b"GVCELLS2";
+const CELL_PACK_HEADER_LEN: usize = 20;
+const CELL_PACK_ENTRY_LEN: usize = 12;
+const CELL_PACK_MAX_COUNT: u32 = 1 << 16;
+const CELL_PACK_MAX_DIM: u32 = 1024;
+const CELL_PACK_MAX_RAW_BYTES: usize = 4 * 1024 * 1024;
+const CELL_PACK_ZSTD_LEVEL: i32 = 3;
+const CELL_PACK_BUF_BYTES: usize = 64 * 1024;
+
+const BMP_FILE_HEADER_LEN: usize = 14;
+const BMP_V4_HEADER_LEN: usize = 108;
+const BMP_HEADER_LEN: usize = BMP_FILE_HEADER_LEN + BMP_V4_HEADER_LEN;
+
+/// Compact offset table for one `GVCELLS2` file (exact 12 bytes per cell, no struct padding).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CellPackTable {
+    cell_w: u32,
+    cell_h: u32,
+    file_len: u64,
+    offsets: Vec<u64>,
+    lens: Vec<u32>,
+}
+
+impl CellPackTable {
+    fn entry(&self, index: u32) -> Option<(u64, u32)> {
+        let ix = index as usize;
+        Some((*self.offsets.get(ix)?, *self.lens.get(ix)?))
+    }
+
+    fn raw_cell_len(&self) -> usize {
+        self.cell_w as usize * self.cell_h as usize * 4
+    }
+}
+
+struct CellPackIndex {
+    path: std::path::PathBuf,
+    generation: u64,
+    table: CellPackTable,
+}
+
+struct EmojiCellPacks {
+    next_generation: u64,
+    sprite: Option<Arc<CellPackIndex>>,
+    dsprite: Option<Arc<CellPackIndex>>,
+}
+
+impl EmojiCellPacks {
+    const fn new() -> Self {
+        Self {
+            next_generation: 1,
+            sprite: None,
+            dsprite: None,
+        }
+    }
+
+    fn slot(&self, diversity: bool) -> &Option<Arc<CellPackIndex>> {
+        if diversity {
+            &self.dsprite
+        } else {
+            &self.sprite
+        }
+    }
+
+    fn slot_mut(&mut self, diversity: bool) -> &mut Option<Arc<CellPackIndex>> {
+        if diversity {
+            &mut self.dsprite
+        } else {
+            &mut self.sprite
+        }
+    }
+}
+
+/// Serializes `Request::EmojiSheet` builds so only one sheet streams at a time.
+static EMOJI_SHEET_BUILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Compact offset tables (~23 KiB total for both sheets) held while packs are indexed.
+static EMOJI_CELL_PACKS: std::sync::Mutex<EmojiCellPacks> =
+    std::sync::Mutex::new(EmojiCellPacks::new());
+
+fn get_emoji_pack(diversity: bool) -> Option<Arc<CellPackIndex>> {
+    EMOJI_CELL_PACKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .slot(diversity)
+        .clone()
+}
+
+fn store_emoji_pack(diversity: bool, path: std::path::PathBuf, table: CellPackTable) {
+    let mut packs = EMOJI_CELL_PACKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let generation = packs.next_generation;
+    packs.next_generation = packs.next_generation.wrapping_add(1).max(1);
+    *packs.slot_mut(diversity) = Some(Arc::new(CellPackIndex {
+        path,
+        generation,
+        table,
+    }));
+}
+
+/// Clears the cached pack index if it still matches `generation`.
+/// Returns `true` if that generation was cleared (or was already absent).
+fn invalidate_emoji_pack(diversity: bool, generation: u64) -> bool {
+    let mut packs = EMOJI_CELL_PACKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let slot = packs.slot_mut(diversity);
+    match slot {
+        Some(existing) if existing.generation == generation => {
+            *slot = None;
+            true
+        }
+        None => true,
+        Some(_) => false,
+    }
+}
+
+/// The name the `GVCELLS2` pack of `url`'s cells is kept under in `img-cache`.
+fn cell_pack_url(url: &str, count: u32, columns: u32, prefix: &str) -> String {
+    format!("{url}?cells2={prefix}-{count}-{columns}")
+}
+
+/// Legacy `GVCELLS1` pack URL removed when opening or building a `GVCELLS2` pack.
+fn legacy_cell_pack_url(url: &str, count: u32, columns: u32, prefix: &str) -> String {
+    format!("{url}?cells={prefix}-{count}-{columns}")
+}
+
+fn parse_cell_key(key: &str) -> Option<(bool, u32)> {
+    if let Some(rest) = key.strip_prefix("sprite:") {
+        Some((false, rest.parse().ok()?))
+    } else if let Some(rest) = key.strip_prefix("dsprite:") {
+        Some((true, rest.parse().ok()?))
+    } else {
+        None
+    }
+}
+
+fn write_pack_header_and_table<W: std::io::Write>(
+    out: &mut W,
+    cell_w: u32,
+    cell_h: u32,
+    offsets: &[u64],
+    lens: &[u32],
+) -> std::io::Result<()> {
+    out.write_all(CELL_PACK_MAGIC)?;
+    out.write_all(&cell_w.to_le_bytes())?;
+    out.write_all(&cell_h.to_le_bytes())?;
+    out.write_all(&(offsets.len() as u32).to_le_bytes())?;
+    for (&offset, &clen) in offsets.iter().zip(lens.iter()) {
+        out.write_all(&offset.to_le_bytes())?;
+        out.write_all(&clen.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// Streams a PNG sprite sheet one row band at a time directly into a `GVCELLS2` pack, reusing a
+/// single band buffer, a single RGBA cell scratch buffer, a single zstd compressor, and a single
+/// compressed output buffer (zero PNG re-encodes, zero per-cell reallocations).
+fn write_sheet_cell_pack<W: std::io::Write + std::io::Seek>(
+    sheet: &[u8],
+    count: u32,
+    columns: u32,
+    writer: &mut W,
+) -> image::ImageResult<(u64, CellPackTable)> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    fn write_cells<W: std::io::Write + std::io::Seek>(
+        size: u32,
+        actual: u32,
+        writer: &mut W,
+        mut fill_cell: impl FnMut(u32, &mut Vec<u8>) -> image::ImageResult<()>,
+    ) -> image::ImageResult<(u64, CellPackTable)> {
+        let mut out = std::io::BufWriter::with_capacity(CELL_PACK_BUF_BYTES, writer);
+        let data_start =
+            CELL_PACK_HEADER_LEN as u64 + u64::from(actual) * CELL_PACK_ENTRY_LEN as u64;
+        // Write zeroed header + offset table placeholder so cells stream sequentially.
+        out.write_all(&[0u8; CELL_PACK_HEADER_LEN])?;
+        let zero_entry = [0u8; CELL_PACK_ENTRY_LEN];
+        for _ in 0..actual {
+            out.write_all(&zero_entry)?;
+        }
+
+        let mut offsets = Vec::with_capacity(actual as usize);
+        let mut lens = Vec::with_capacity(actual as usize);
+        let mut cursor = data_start;
+
+        if actual > 0 {
+            let raw_len = size as usize * size as usize * 4;
+            let mut cell_rgba = Vec::with_capacity(raw_len);
+            let mut compressed = vec![0u8; zstd::zstd_safe::compress_bound(raw_len)];
+            let mut compressor = zstd::bulk::Compressor::new(CELL_PACK_ZSTD_LEVEL)?;
+            for index in 0..actual {
+                fill_cell(index, &mut cell_rgba)?;
+                let written = compressor.compress_to_buffer(&cell_rgba, &mut compressed)?;
+                let clen = u32::try_from(written).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "compressed cell too large",
+                    )
+                })?;
+                out.write_all(&compressed[..written])?;
+                offsets.push(cursor);
+                lens.push(clen);
+                cursor += u64::from(clen);
+            }
+        }
+
+        out.seek(SeekFrom::Start(0))?;
+        write_pack_header_and_table(&mut out, size, size, &offsets, &lens)?;
+        out.flush()?;
+        Ok((
+            cursor,
+            CellPackTable {
+                cell_w: size,
+                cell_h: size,
+                file_len: cursor,
+                offsets,
+                lens,
+            },
+        ))
+    }
+
+    if let Some(mut rows) = SheetRows::new(sheet) {
+        let (width, height) = (rows.width, rows.height);
+        let size = sheet_cell_size(width, columns);
+        let actual = sheet_cell_count(width, height, count, columns, size);
+        let mut band = if actual > 0 {
+            Vec::with_capacity(width as usize * size as usize * 4)
+        } else {
+            Vec::new()
+        };
+        let mut loaded_row: Option<u32> = None;
+        return write_cells(size, actual, writer, |index, cell_rgba| {
+            let (column, row) = (index % columns, index / columns);
+            let x = column * size;
+            if loaded_row != Some(row) {
+                rows.fill_next_band(size, &mut band)?;
+                loaded_row = Some(row);
+            }
+            copy_cell_rgba(&band, width, x, 0, size, cell_rgba);
+            Ok(())
+        });
+    }
+
+    let decoded = image::load_from_memory_with_format(sheet, image::ImageFormat::Png)?.to_rgba8();
+    let (width, height) = (decoded.width(), decoded.height());
+    let size = sheet_cell_size(width, columns);
+    let actual = sheet_cell_count(width, height, count, columns, size);
+    write_cells(size, actual, writer, |index, cell_rgba| {
+        let (column, row) = (index % columns, index / columns);
+        copy_cell_rgba(
+            decoded.as_raw(),
+            width,
+            column * size,
+            row * size,
+            size,
+            cell_rgba,
+        );
+        Ok(())
+    })
+}
+
+/// Validates and reads the header and offset table of a `GVCELLS2` pack without reading cell data.
+fn read_cell_pack_table<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    file_len: u64,
+) -> Option<CellPackTable> {
+    if file_len < CELL_PACK_HEADER_LEN as u64 {
+        return None;
+    }
+    reader.seek(std::io::SeekFrom::Start(0)).ok()?;
+    let mut header = [0u8; CELL_PACK_HEADER_LEN];
+    reader.read_exact(&mut header).ok()?;
+    if &header[..8] != CELL_PACK_MAGIC {
+        return None;
+    }
+    let cell_w = u32::from_le_bytes(header[8..12].try_into().ok()?);
+    let cell_h = u32::from_le_bytes(header[12..16].try_into().ok()?);
+    let count = u32::from_le_bytes(header[16..20].try_into().ok()?);
+    if count > CELL_PACK_MAX_COUNT {
+        return None;
+    }
+    if count > 0 {
+        if cell_w == 0 || cell_h == 0 || cell_w > CELL_PACK_MAX_DIM || cell_h > CELL_PACK_MAX_DIM {
+            return None;
+        }
+        let raw_len = (cell_w as usize)
+            .checked_mul(cell_h as usize)?
+            .checked_mul(4)?;
+        if raw_len > CELL_PACK_MAX_RAW_BYTES {
+            return None;
+        }
+    }
+    let table_bytes = u64::from(count).checked_mul(CELL_PACK_ENTRY_LEN as u64)?;
+    let data_start = (CELL_PACK_HEADER_LEN as u64).checked_add(table_bytes)?;
+    if file_len < data_start {
+        return None;
+    }
+    let mut raw_table = vec![0u8; table_bytes as usize];
+    reader.read_exact(&mut raw_table).ok()?;
+    let mut offsets = Vec::with_capacity(count as usize);
+    let mut lens = Vec::with_capacity(count as usize);
+    let mut cursor = data_start;
+    for chunk in raw_table.as_chunks::<CELL_PACK_ENTRY_LEN>().0 {
+        let offset = u64::from_le_bytes(chunk[0..8].try_into().ok()?);
+        let clen = u32::from_le_bytes(chunk[8..12].try_into().ok()?);
+        if offset != cursor || clen == 0 {
+            return None;
+        }
+        cursor = offset.checked_add(u64::from(clen))?;
+        if cursor > file_len {
+            return None;
+        }
+        offsets.push(offset);
+        lens.push(clen);
+    }
+    if cursor != file_len {
+        return None;
+    }
+    Some(CellPackTable {
+        cell_w,
+        cell_h,
+        file_len,
+        offsets,
+        lens,
+    })
+}
+
+fn open_cell_pack_table(path: &std::path::Path) -> Option<CellPackTable> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    read_cell_pack_table(&mut file, meta.len())
+}
+
+/// Wraps row-major top-down `RGBA8` pixels in an uncompressed 32-bit `BITMAPV4HEADER` BGRA BMP
+/// with an exact-size allocation (zero encoder state, zero reallocation, full alpha preserved).
+fn encode_rgba_bmp(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let pixel_bytes = rgba.len();
+    debug_assert_eq!(pixel_bytes, width as usize * height as usize * 4);
+    let file_size = (BMP_HEADER_LEN + pixel_bytes) as u32;
+    let mut out = Vec::with_capacity(BMP_HEADER_LEN + pixel_bytes);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(BMP_HEADER_LEN as u32).to_le_bytes());
+    out.extend_from_slice(&(BMP_V4_HEADER_LEN as u32).to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(-(height as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0x00FF_0000u32.to_le_bytes()); // red
+    out.extend_from_slice(&0x0000_FF00u32.to_le_bytes()); // green
+    out.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // blue
+    out.extend_from_slice(&0xFF00_0000u32.to_le_bytes()); // alpha
+    out.extend_from_slice(&0x7352_4742u32.to_le_bytes()); // LCS_sRGB
+    out.extend_from_slice(&[0u8; 48]);
+    debug_assert_eq!(out.len(), BMP_HEADER_LEN);
+    for px in rgba.as_chunks::<4>().0 {
+        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackReadOutcome {
+    Ok,
+    Stale,
+    Corrupt,
+}
+
+/// Reads and decompresses only `indices` from an open `GVCELLS2` stream using a single reused
+/// zstd decompressor and scratch buffers, emitting exact-size 32-bit BGRA BMP payloads.
+fn read_pack_cells_from<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    table: &CellPackTable,
+    indices: &mut Vec<u32>,
+    prefix: &str,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> PackReadOutcome {
+    indices.sort_unstable();
+    indices.dedup();
+    if indices.is_empty() {
+        return PackReadOutcome::Ok;
+    }
+    let raw_len = table.raw_cell_len();
+    let Ok(mut decompressor) = zstd::bulk::Decompressor::new() else {
+        return PackReadOutcome::Stale;
+    };
+    let mut compressed = Vec::new();
+    let mut rgba = vec![0u8; raw_len];
+    let mut current_pos: Option<u64> = None;
+    for &idx in indices.iter() {
+        let Some((offset, clen)) = table.entry(idx) else {
+            continue;
+        };
+        if current_pos != Some(offset) && reader.seek(std::io::SeekFrom::Start(offset)).is_err() {
+            return PackReadOutcome::Stale;
+        }
+        compressed.resize(clen as usize, 0);
+        if reader.read_exact(&mut compressed).is_err() {
+            return PackReadOutcome::Corrupt;
+        }
+        current_pos = Some(offset + u64::from(clen));
+        match decompressor.decompress_to_buffer(&compressed, &mut rgba) {
+            Ok(n) if n == raw_len => {
+                out.push((
+                    format!("{prefix}:{idx}"),
+                    encode_rgba_bmp(&rgba, table.cell_w, table.cell_h),
+                ));
+            }
+            _ => return PackReadOutcome::Corrupt,
+        }
+    }
+    PackReadOutcome::Ok
+}
+
+fn read_pack_cells_batch(
+    diversity: bool,
+    prefix: &str,
+    indices: &mut Vec<u32>,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> bool {
+    if indices.is_empty() {
+        return false;
+    }
+    for _ in 0..2 {
+        let Some(index) = get_emoji_pack(diversity) else {
+            return keeps_cell_packs();
+        };
+        let outcome = match std::fs::File::open(&index.path) {
+            Ok(mut file) => match file.metadata() {
+                Ok(meta) if meta.is_file() && meta.len() == index.table.file_len => {
+                    read_pack_cells_from(&mut file, &index.table, indices, prefix, out)
+                }
+                _ => PackReadOutcome::Stale,
+            },
+            Err(_) => PackReadOutcome::Stale,
+        };
+        match outcome {
+            PackReadOutcome::Ok => return false,
+            PackReadOutcome::Corrupt => {
+                let _ = std::fs::remove_file(&index.path);
+                if invalidate_emoji_pack(diversity, index.generation) {
+                    return true;
+                }
+            }
+            PackReadOutcome::Stale => {
+                if invalidate_emoji_pack(diversity, index.generation) {
+                    return true;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether the sheets' cells are kept as a pack on disk, beside the disk cache the sheets themselves are read from (a
+/// perf run can measure without it: `RUSTYCORD_PERF_LEGACY=cells`).
+pub(crate) fn keeps_cell_packs() -> bool {
+    #[cfg(feature = "capture")]
+    if crate::perf::legacy("cells") {
+        return false;
+    }
+    crate::ui::start_cache::enabled()
+}
+
+/// The two emoji sheets of the picker: address, cells, cells to a row and key prefix.
+fn emoji_sheets() -> [(&'static str, u32, u32, &'static str); 2] {
+    let count = |diversity: bool| {
+        dc_tokens::emoji_data::EMOJIS
+            .iter()
+            .filter(|emoji| emoji.has_diversity == diversity)
+            .filter_map(|emoji| emoji.sprite)
+            .max()
+            .map_or(0, |last| u32::from(last) + 1)
+    };
+    [
+        (EMOJI_SHEET, count(false), SHEET_COLUMNS, "sprite"),
+        (DIVERSITY_SHEET, count(true), DIVERSITY_COLUMNS, "dsprite"),
+    ]
+}
+
+fn emoji_cell_packs_present_with(has_file: impl Fn(&str) -> bool) -> bool {
+    emoji_sheets()
+        .iter()
+        .all(|(url, count, columns, prefix)| has_file(&cell_pack_url(url, *count, *columns, prefix)))
+}
+
+/// Whether both emoji sheets' `GVCELLS2` packs are currently on disk, so loaded visible cells can be dropped after
+/// `CELLS_IDLE_MS` and read back on demand without the network. Checked live against disk (two `stat` calls when idle
+/// cells exist) so pruned packs are noticed immediately.
+pub(crate) fn emoji_cell_packs_kept() -> bool {
+    keeps_cell_packs() && emoji_cell_packs_present_with(crate::ui::shop::art_cache::has_raw)
 }
 
 /// The composer's emoji button is one cell of this mask sprite, at -180px -36px in a 360x72 layout, 18px square.
 const EMOJI_SPRITE: &str = "https://discordapp.com/assets/decf85f79e02d276.png";
 /// `spriteColored_SjG8Ug` (module 346089): the same 20 by 4 layout in color.
 const EMOJI_SPRITE_COLORED: &str = "https://discordapp.com/assets/1b05b930a77fbff9.png";
+
+/// A reaction's request (module 649963): `BB` puts the account's own on `REACTION` (`.../reactions/{emoji}/@me`)
+/// with `location` and `type`; `et` deletes on `REACTION_WITH_TYPE` (`.../reactions/{emoji}/{type}/{user}`, `@me` for
+/// the account's own) with `location` and `burst`.
+pub(crate) fn reaction_request(
+    channel: u64,
+    message: u64,
+    emoji: &str,
+    add: bool,
+    location: &str,
+    burst: bool,
+    user: Option<u64>,
+) -> (reqwest::Method, String) {
+    let base = format!(
+        "/channels/{channel}/messages/{message}/reactions/{}",
+        percent_encode(emoji)
+    );
+    if add {
+        (
+            reqwest::Method::PUT,
+            format!(
+                "{base}/@me?location={}&type={}",
+                percent_encode(location),
+                u8::from(burst)
+            ),
+        )
+    } else {
+        let user = user.map_or_else(|| "@me".to_owned(), |user| user.to_string());
+        (
+            reqwest::Method::DELETE,
+            format!(
+                "{base}/{}/{user}?location={}&burst={burst}",
+                u8::from(burst),
+                percent_encode(location)
+            ),
+        )
+    }
+}
+
+pub(crate) const BOOKMARKS_ROUTE: &str = "/users/@me/saved-messages/bookmarks?limit=25";
+
+fn bookmark_cursor(page: &Value) -> Option<String> {
+    if page["has_more"] != true {
+        return None;
+    }
+    let last = page["results"].as_array()?.last()?;
+    Some(percent_encode(last["save_data"]["saved_at"].as_str()?))
+}
 
 fn percent_encode(text: &str) -> String {
     let mut out = String::new();
@@ -1972,6 +2826,42 @@ async fn schedule_message(
 }
 
 /// The name a voice message's file goes by. The desktop client's native recorder names its file; the name is not in
+/// The type of a voice message's file: the desktop recorder's `.ogg` file is made a `File` of `audio/ogg`
+/// (module 198620).
+pub(crate) const VOICE_CONTENT_TYPE: &str = "audio/ogg";
+
+/// `POST /channels/{id}/attachments` of a voice message: `getUploadPayload` (module 122924) for the recording, a
+/// `File` named [`VOICE_FILENAME`] of type [`VOICE_CONTENT_TYPE`], no clip.
+pub(crate) fn voice_upload_request(file_size: usize) -> Value {
+    json!({"files": [{
+        "filename": VOICE_FILENAME,
+        "file_size": file_size,
+        "id": "1",
+        "is_clip": false,
+        "original_content_type": VOICE_CONTENT_TYPE,
+    }]})
+}
+
+/// The message of a voice message once its file is uploaded: `em` in module 841817 (`content: ""`,
+/// `flags: IS_VOICE_MESSAGE`) with the attachment entry of `OW` in module 292348, `duration_secs` and `waveform`
+/// included.
+pub(crate) fn voice_message_body(
+    channel: u64,
+    uploaded: &str,
+    duration_secs: f64,
+    waveform: &str,
+    reply: Option<(Option<u64>, u64, bool)>,
+    extra_flags: u64,
+) -> Value {
+    let mut entry = attachment_entry(0, VOICE_FILENAME, uploaded, None);
+    entry["duration_secs"] = json!(duration_secs);
+    entry["waveform"] = json!(waveform);
+    let mut body = send_body(channel, "", reply);
+    body["flags"] = json!(dc_state::VOICE_MESSAGE_FLAG | extra_flags);
+    body["attachments"] = json!([entry]);
+    body
+}
+
 /// the snapshot, this is the name the message list shows for the file.
 pub(crate) const VOICE_FILENAME: &str = "voice-message.ogg";
 
@@ -1987,12 +2877,7 @@ async fn send_voice(
     reply: Option<(Option<u64>, u64, bool)>,
     extra_flags: u64,
 ) -> Value {
-    let request = json!({"files": [{
-        "filename": VOICE_FILENAME,
-        "file_size": file.len(),
-        "id": "1",
-        "is_clip": false,
-    }]});
+    let request = voice_upload_request(file.len());
     let granted = match client
         .post(&format!("/channels/{channel}/attachments"), &request)
         .await
@@ -2014,12 +2899,14 @@ async fn send_voice(
         warn!("voice upload failed: {error}");
         return json!({"ok": false, "status": 0, "body": {"message": error.to_string()}});
     }
-    let mut entry = attachment_entry(0, VOICE_FILENAME, uploaded, None);
-    entry["duration_secs"] = json!(duration_secs);
-    entry["waveform"] = json!(waveform);
-    let mut body = send_body(channel, "", reply);
-    body["flags"] = json!(dc_state::VOICE_MESSAGE_FLAG | extra_flags);
-    body["attachments"] = json!([entry]);
+    let body = voice_message_body(
+        channel,
+        uploaded,
+        duration_secs,
+        waveform,
+        reply,
+        extra_flags,
+    );
     match client
         .post(&format!("/channels/{channel}/messages"), &body)
         .await
@@ -2036,14 +2923,73 @@ async fn send_voice(
     }
 }
 
+/// The clip fields of a shared clip's attachment, as module 762555 makes them for both the upload request
+/// (`getUploadPayload`, module 122924) and the message (`OW`, module 292348).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ClipUploadMeta {
+    /// The clip's own name; an unnamed clip sends none.
+    pub title: Option<String>,
+    pub application_id: Option<String>,
+    pub created_at_iso: Option<String>,
+    /// At most 100, muted speakers left out (`gD`).
+    pub participant_ids: Vec<String>,
+    pub remote_clip_id: Option<String>,
+    /// Already in the API's shape: `{timestamp_ms, speaking | game | emotion}` (`lz`).
+    pub events_timeline: Option<Vec<Value>>,
+    pub sync_timestamp_iso: Option<String>,
+}
+
+impl ClipUploadMeta {
+    /// The fields with a value; an unset one is left out, as `JSON.stringify` drops `undefined`.
+    pub(crate) fn fields(&self) -> serde_json::Map<String, Value> {
+        let mut fields = serde_json::Map::new();
+        fields.insert("is_clip".into(), json!(true));
+        let text = |value: &Option<String>| value.clone().filter(|text| !text.trim().is_empty());
+        if let Some(title) = text(&self.title) {
+            fields.insert("title".into(), json!(title));
+        }
+        if let Some(application) = text(&self.application_id) {
+            fields.insert("application_id".into(), json!(application));
+        }
+        if let Some(created) = text(&self.created_at_iso) {
+            fields.insert("clip_created_at".into(), json!(created));
+        }
+        let participants: Vec<&str> = self
+            .participant_ids
+            .iter()
+            .take(100)
+            .map(String::as_str)
+            .collect();
+        fields.insert("clip_participant_ids".into(), json!(participants));
+        if let Some(remote) = text(&self.remote_clip_id) {
+            fields.insert("clip_remote_id".into(), json!(remote));
+        }
+        if let Some(timeline) = self
+            .events_timeline
+            .as_ref()
+            .filter(|events| !events.is_empty())
+        {
+            fields.insert("clip_events_timeline".into(), json!(timeline));
+        }
+        if let Some(synced) = text(&self.sync_timestamp_iso) {
+            fields.insert("clip_sync_timestamp".into(), json!(synced));
+        }
+        fields
+    }
+}
+
 /// A file to upload with a message: where it is, the name it goes by (the composer's Modify and spoiler actions rename
 /// it) and its alt text.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Upload {
     pub path: std::path::PathBuf,
     /// The name the message shows; empty means the file's own.
     pub name: String,
     pub description: Option<String>,
+    /// True for Discord Clips uploads (`is_clip: true` in attachment reservation).
+    pub is_clip: bool,
+    /// Optional Discord Clips attachment metadata (`292348.OW`).
+    pub clip: Option<ClipUploadMeta>,
 }
 
 pub(crate) struct RejectedDraft {
@@ -2071,6 +3017,18 @@ pub(crate) fn attachment_entry(
     uploaded: &str,
     description: Option<&str>,
 ) -> Value {
+    attachment_entry_with_clip(index, filename, uploaded, description, false, None)
+}
+
+/// One entry of the message's `attachments` (`OW` in module 292348) with optional Discord Clips metadata.
+pub(crate) fn attachment_entry_with_clip(
+    index: usize,
+    filename: &str,
+    uploaded: &str,
+    description: Option<&str>,
+    is_clip: bool,
+    clip: Option<&ClipUploadMeta>,
+) -> Value {
     let mut entry = json!({
         "id": index.to_string(),
         "filename": filename,
@@ -2079,15 +3037,37 @@ pub(crate) fn attachment_entry(
     if let Some(description) = description.filter(|text| !text.trim().is_empty()) {
         entry["description"] = json!(description);
     }
+    if is_clip || clip.is_some() {
+        entry["is_clip"] = json!(true);
+    }
+    if let (Some(meta), Some(object)) = (clip, entry.as_object_mut()) {
+        object.extend(meta.fields());
+    }
     entry
 }
 
-/// A fresh nonce: the snowflake of now, as the client stamps outgoing messages and interactions.
+/// A fresh, strictly monotonic snowflake nonce (`195880.fromTimestampWithSequence`), so rapid multi-recipient
+/// forwards and batch clip shares in the same millisecond never collide on `nonce`.
 pub(crate) fn nonce() -> String {
+    static LAST_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64);
-    pin::nonce_at(now)
+    let base = now.saturating_sub(pin::SNOWFLAKE_EPOCH_MS) << 22;
+    let next = LAST_NONCE
+        .fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |prev| Some(if base > prev { base } else { prev.saturating_add(1) }),
+        )
+        .map_or(base, |prev| {
+            if base > prev {
+                base
+            } else {
+                prev.saturating_add(1)
+            }
+        });
+    next.to_string()
 }
 
 pub(crate) fn send_body(
@@ -2095,15 +3075,12 @@ pub(crate) fn send_body(
     content: &str,
     reply: Option<(Option<u64>, u64, bool)>,
 ) -> Value {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64);
     // A leading `@silent` is sent as the SUPPRESS_NOTIFICATIONS flag (module 339200's silentPrefix, 677413).
     let (silent, content) = dc_state::split_silent_prefix(content);
     let mut body = json!({
         "mobile_network_type": "unknown",
         "content": content,
-        "nonce": pin::nonce_at(now),
+        "nonce": nonce(),
         "tts": false,
     });
     if let Some((guild, message, ping)) = reply {
@@ -2218,8 +3195,9 @@ async fn send_local(
                 if retries > 0 && status_is_retried(status.as_u16()) {
                     Failure::from_response(status.as_u16(), &answer)
                 } else {
-                    warn!("sending failed: {status}");
-                    return Outcome::Failed(Failure::from_response(status.as_u16(), &answer));
+                    let failure = Failure::from_response(status.as_u16(), &answer);
+                    warn!(code = ?failure.code, "sending failed: {status}");
+                    return Outcome::Failed(failure);
                 }
             }
             Ok(Err(dc_http::Error::RateLimited { retry_after, .. })) => {
@@ -2406,6 +3384,125 @@ impl StartPage {
     }
 }
 
+/// The request an open sends for a channel's newest page (`GET /channels/{id}/messages?limit=50`) and when it was
+/// sent (Unix milliseconds). An open and a request ahead of it (`warm_pages`) send exactly this.
+pub(crate) async fn newest_page(
+    client: &Client,
+    channel: u64,
+) -> Result<(Value, u64), dc_http::Error> {
+    let started_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default();
+    let route = format!("/channels/{channel}/messages?limit={MESSAGE_PAGE}");
+    client
+        .get_hedged(&route, PAGE_HEDGE_AFTER)
+        .await
+        .map(|page| (page, started_ms))
+}
+
+/// The pages asked for ahead of their channels' opens.
+type SharedWarm = Arc<std::sync::Mutex<warm_pages::WarmPages>>;
+
+/// `Request::WarmMessages`: asks for `channel`'s newest page ahead of its open, unless it is on its way or held. The
+/// answer is held for the open, or delivered at once when the open already waits for it.
+fn warm_ahead(
+    warm: &SharedWarm,
+    client: Arc<Client>,
+    channel: u64,
+    updates: mpsc::UnboundedSender<Update>,
+) {
+    let start = warm
+        .lock()
+        .map(|mut warm| warm.warm(channel, std::time::Instant::now()));
+    let Ok(warm_pages::Warm::Start { seq }) = start else {
+        return;
+    };
+    let shared = warm.clone();
+    let task = tokio::spawn(async move {
+        match newest_page(&client, channel).await {
+            Ok((page, started_ms)) => {
+                let waited = shared.lock().ok().and_then(|mut warm| {
+                    warm.arrived(seq, page, started_ms, std::time::Instant::now())
+                });
+                if let Some(page) = waited {
+                    let _ = updates.send(Update::Messages {
+                        channel,
+                        page,
+                        started_ms,
+                    });
+                } else {
+                    // Held: dropped once `HELD_FOR` has passed, even when nothing is hovered or opened after it.
+                    drop((client, updates));
+                    let expiry = warm_pages::HELD_FOR + std::time::Duration::from_secs(1);
+                    tokio::time::sleep(expiry).await;
+                    if let Ok(mut warm) = shared.lock() {
+                        warm.drop_expired(std::time::Instant::now());
+                    }
+                }
+            }
+            Err(error) => {
+                debug!(
+                    rate_limited = matches!(error, dc_http::Error::RateLimited { .. }),
+                    "a page asked for ahead did not load"
+                );
+                let waited = shared.lock().is_ok_and(|mut warm| {
+                    warm.failed(
+                        seq,
+                        warm_pages::rate_limit_wait(&error),
+                        std::time::Instant::now(),
+                    )
+                });
+                if waited {
+                    load_messages(&client, channel, &updates).await;
+                }
+            }
+        }
+    });
+    if let Ok(mut warm) = warm.lock() {
+        warm.started(seq, task.abort_handle());
+    }
+}
+
+/// `Request::LoadMessages` of `channel` (its open) takes what was asked ahead: waits for the request on its way, or
+/// delivers the held page (and asks again behind one that may miss changes). Returns `false` when nothing was asked
+/// ahead and the load goes on as usual.
+fn claim_ahead(
+    warm: &SharedWarm,
+    client: &Arc<Client>,
+    channel: u64,
+    updates: &mpsc::UnboundedSender<Update>,
+) -> bool {
+    let claim = warm
+        .lock()
+        .map(|mut warm| warm.claim(channel, std::time::Instant::now()))
+        .unwrap_or(warm_pages::Claim::Fetch);
+    match claim {
+        warm_pages::Claim::Fetch => false,
+        warm_pages::Claim::Wait => true,
+        warm_pages::Claim::Deliver { page, started_ms } => {
+            let _ = updates.send(Update::Messages {
+                channel,
+                page,
+                started_ms,
+            });
+            true
+        }
+        warm_pages::Claim::DeliverThenFetch { page, started_ms } => {
+            let _ = updates.send(Update::Messages {
+                channel,
+                page,
+                started_ms,
+            });
+            let (client, updates) = (client.clone(), updates.clone());
+            tokio::spawn(async move {
+                load_messages(&client, channel, &updates).await;
+            });
+            true
+        }
+    }
+}
+
 /// `GET /channels/{id}/messages`, the newest page, delivered as `Update::Messages` (or `MessagesFailed`).
 async fn load_messages(
     client: &Client,
@@ -2413,13 +3510,8 @@ async fn load_messages(
     updates: &mpsc::UnboundedSender<Update>,
 ) -> bool {
     crate::start_trace::mark("msgs_req");
-    let started_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or_default();
-    let route = format!("/channels/{channel}/messages?limit={MESSAGE_PAGE}");
-    match client.get_hedged(&route, PAGE_HEDGE_AFTER).await {
-        Ok(page) => {
+    match newest_page(client, channel).await {
+        Ok((page, started_ms)) => {
             crate::start_trace::mark("msgs_recv");
             let _ = updates.send(Update::Messages {
                 channel,
@@ -2518,6 +3610,34 @@ async fn installation_id(identity: &Identity) -> Option<String> {
     Some(known)
 }
 
+/// First schema key path and error code inside Discord's `50035` `errors` tree (no user values).
+fn first_form_error_location(errors: &Value, prefix: &mut Vec<String>) -> Option<(String, String)> {
+    let obj = errors.as_object()?;
+    if let Some(first) = obj
+        .get("_errors")
+        .and_then(Value::as_array)
+        .and_then(|list| list.first())
+    {
+        let path = if prefix.is_empty() {
+            "_root".to_owned()
+        } else {
+            prefix.join(".")
+        };
+        let code = first["code"].as_str().unwrap_or("UNKNOWN").to_owned();
+        return Some((path, code));
+    }
+    for (key, value) in obj {
+        if key != "_errors" && value.is_object() {
+            prefix.push(key.clone());
+            if let Some(found) = first_form_error_location(value, prefix) {
+                return Some(found);
+            }
+            prefix.pop();
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_rest_request(
     client: &Arc<Client>,
@@ -2559,6 +3679,7 @@ fn dispatch_rest_request(
             None
         };
         let method_name = method.to_string();
+        let expected_method = method.clone();
         let outcome = match (captcha.as_ref(), context.as_ref()) {
             (Some(headers), Some(ctx)) => {
                 client
@@ -2592,25 +3713,44 @@ fn dispatch_rest_request(
                 json!({"ok": true, "status": 200, "body": value})
             }
             Err(dc_http::Error::Status { status, body, .. }) => {
-                if let Some(code) = body["code"].as_u64() {
-                    warn!(
-                        "{} failed: {status} (code {code})",
-                        dc_http::redact::url(&route)
-                    );
+                let safe_msg = body["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(160).collect::<String>());
+                let captcha_keys: Option<Vec<&str>> = body["captcha_key"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect());
+                if expected_empty_reply(&expected_method, &route, status.as_u16()) {
+                    debug!("{} found nothing: {status}", dc_http::redact::url(&route));
+                } else if let Some(code) = body["code"].as_u64() {
+                    if code == 50035
+                        && let Some((field, err_code)) =
+                            first_form_error_location(&body["errors"], &mut Vec::new())
+                    {
+                        warn!(
+                            "{} failed: {status} (code {code}, field={field}, err_code={err_code}, msg={safe_msg:?})",
+                            dc_http::redact::url(&route)
+                        );
+                    } else {
+                        warn!(
+                            "{} failed: {status} (code {code}, msg={safe_msg:?})",
+                            dc_http::redact::url(&route)
+                        );
+                    }
                 } else if body.get("captcha_key").is_some() {
                     let service = body["captcha_service"].as_str().unwrap_or("unknown");
                     let has_sitekey = body["captcha_sitekey"]
                         .as_str()
                         .is_some_and(|s| !s.is_empty());
                     warn!(
-                        "{} failed: {status} (captcha service={service} sitekey={has_sitekey})",
+                        "{} failed: {status} (captcha service={service} sitekey={has_sitekey} keys={captcha_keys:?} msg={safe_msg:?})",
                         dc_http::redact::url(&route)
                     );
                 } else if let Some(obj) = body.as_object() {
                     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
                     keys.sort_unstable();
                     warn!(
-                        "{} failed: {status} (keys={keys:?})",
+                        "{} failed: {status} (keys={keys:?} msg={safe_msg:?})",
                         dc_http::redact::url(&route)
                     );
                 } else {
@@ -2623,13 +3763,28 @@ fn dispatch_rest_request(
             }
             Err(error) => {
                 warn!("{} failed: {error}", dc_http::redact::url(&route));
-                json!({"ok": false, "status": 0, "body": null})
+                rest_failure_report(&error)
             }
         };
         if let Some(key) = key {
             let _ = updates.send(Update::Fetched { key, body: report });
         }
     });
+}
+
+/// The envelope of a request that got no usable answer: status 0, and `rate_limited` with the last wait asked for
+/// when every attempt (or the only one, for a request sent once) was answered 429.
+fn rest_failure_report(error: &dc_http::Error) -> Value {
+    match error {
+        dc_http::Error::RateLimited { retry_after, .. } => json!({
+            "ok": false,
+            "status": 0,
+            "body": null,
+            "rate_limited": true,
+            "retry_after": retry_after,
+        }),
+        _ => json!({"ok": false, "status": 0, "body": null}),
+    }
 }
 
 pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests: RequestQueue) {
@@ -2690,6 +3845,9 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
     let forward = updates.clone();
     let gw_client = client.clone();
     let start_page = Arc::new(std::sync::Mutex::new(StartPage::None));
+    let warm: SharedWarm = Arc::new(std::sync::Mutex::new(warm_pages::WarmPages::default()));
+    let gw_warm = warm.clone();
+    let in_flight_fetches = InFlightFetches::default();
     let ready_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saw_ready = ready_seen.clone();
     tokio::spawn(async move {
@@ -2714,6 +3872,17 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                         _ => {}
                     }
                     let connected = matches!(name.as_str(), "READY" | "RESUMED");
+                    if name == "READY" {
+                        if let Ok(mut warm) = gw_warm.lock() {
+                            warm.all_stale();
+                        }
+                    } else if warm_pages::makes_page_stale(&name)
+                        && let Some(channel) =
+                            data["channel_id"].as_str().and_then(|id| id.parse().ok())
+                        && let Ok(mut warm) = gw_warm.lock()
+                    {
+                        warm.stale(channel);
+                    }
                     if connected {
                         saw_ready.store(true, std::sync::atomic::Ordering::SeqCst);
                         if disconnected && ever_ready {
@@ -2722,8 +3891,10 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                         disconnected = false;
                         ever_ready = true;
                     }
+                    GATEWAY_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let _ = forward.send(Update::Dispatch { name, data });
                     if connected {
+                        GATEWAY_STATE.store(1, std::sync::atomic::Ordering::Relaxed);
                         let _ = forward.send(Update::GatewayConnected(true));
                     }
                 }
@@ -2735,7 +3906,14 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 Event::Reconnecting { delay } => {
                     warn!("gateway reconnecting in {delay:?}");
                     disconnected = true;
+                    if let Ok(mut warm) = gw_warm.lock() {
+                        warm.all_stale();
+                    }
+                    GATEWAY_STATE.store(2, std::sync::atomic::Ordering::Relaxed);
                     let _ = forward.send(Update::GatewayConnected(false));
+                    let _ = forward.send(Update::GatewayReconnecting {
+                        delay_ms: delay.as_millis() as u64,
+                    });
                 }
                 Event::Connected => crate::start_trace::mark("gw_hello"),
                 Event::Reset => {
@@ -2743,6 +3921,10 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 }
                 Event::Closed { .. } => {
                     disconnected = true;
+                    if let Ok(mut warm) = gw_warm.lock() {
+                        warm.all_stale();
+                    }
+                    GATEWAY_STATE.store(2, std::sync::atomic::Ordering::Relaxed);
                     let _ = forward.send(Update::GatewayConnected(false));
                 }
             }
@@ -2777,6 +3959,9 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 }
             }
             Request::LoadMessages { channel } => {
+                if claim_ahead(&warm, &client, channel, &updates) {
+                    continue;
+                }
                 let ready = ready_seen.load(std::sync::atomic::Ordering::SeqCst);
                 let used = start_page
                     .lock()
@@ -2850,6 +4035,12 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             }
                         }
                     });
+                }
+            }
+            Request::WarmMessages { channel } => {
+                // Before READY the start page (`StartPage`) owns the first loads.
+                if ready_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                    warm_ahead(&warm, client, channel, updates);
                 }
             }
             Request::FetchMessages { spec } => {
@@ -3286,23 +4477,21 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     let _ = updates.send(Update::Fetched { key, body: report });
                 });
             }
-            Request::Download {
-                url,
-                filename,
-                done,
-            } => {
+            Request::SaveTo { url, path, done } => {
                 let updates = updates.clone();
                 tokio::spawn(async move {
-                    let saved = save_download(&url, &filename).await;
-                    if let Some(key) = done {
-                        let _ = updates.send(Update::Fetched {
-                            key,
-                            body: json!({
-                                "ok": saved.is_some(),
-                                "filename": saved,
-                            }),
-                        });
+                    let fetched = dc_http::download::get(&url, dc_http::download::Fetch::default())
+                        .await
+                        .map(|file| file.bytes)
+                        .map_err(|error| error.to_string());
+                    let saved = write_saved(&path, fetched);
+                    if let Err(error) = &saved {
+                        warn!("save failed: {error}");
                     }
+                    let _ = updates.send(Update::Fetched {
+                        key: done,
+                        body: json!({"ok": saved.is_ok()}),
+                    });
                 });
             }
             Request::DownloadAll {
@@ -3371,19 +4560,11 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 add,
                 location,
                 burst,
+                user,
             } => {
                 tokio::spawn(async move {
-                    let route = format!(
-                        "/channels/{channel}/messages/{message}/reactions/{}/@me?location={}&type={}",
-                        percent_encode(&emoji),
-                        percent_encode(location),
-                        u8::from(burst),
-                    );
-                    let method = if add {
-                        reqwest::Method::PUT
-                    } else {
-                        reqwest::Method::DELETE
-                    };
+                    let (method, route) =
+                        reaction_request(channel, message, &emoji, add, location, burst, user);
                     if let Err(error) = client.request(method, &route, None).await {
                         warn!("reaction failed: {error}");
                         let _ = updates.send(Update::ReactFailed {
@@ -3391,6 +4572,8 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             message,
                             emoji,
                             add,
+                            burst,
+                            user,
                         });
                     }
                 });
@@ -3426,17 +4609,83 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 });
             }
             Request::Fetch { key, route } => {
+                let Some(fetch_guard) = in_flight_fetches.join(&route, key) else {
+                    continue;
+                };
                 let flight = InFlight::start();
                 tokio::spawn(async move {
                     let _flight = flight;
                     match client.get(&route).await {
-                        Ok(body) => {
-                            let _ = updates.send(Update::Fetched { key, body });
+                        Ok(mut body) => {
+                            if route == BOOKMARKS_ROUTE {
+                                let mut seen = std::collections::HashSet::new();
+                                let mut next = bookmark_cursor(&body);
+                                while let Some(before) = next {
+                                    if !seen.insert(before.clone()) {
+                                        break;
+                                    }
+                                    let Ok(page) = client
+                                        .get(&format!("{BOOKMARKS_ROUTE}&before={before}"))
+                                        .await
+                                    else {
+                                        break;
+                                    };
+                                    next = bookmark_cursor(&page);
+                                    if let (Some(rows), Some(more)) =
+                                        (body["results"].as_array_mut(), page["results"].as_array())
+                                    {
+                                        rows.extend_from_slice(more);
+                                    }
+                                }
+                            }
+                            let mut keys = fetch_guard.finish();
+                            let last = keys.pop();
+                            for waiter_key in keys {
+                                let _ = updates.send(Update::Fetched {
+                                    key: waiter_key,
+                                    body: body.clone(),
+                                });
+                            }
+                            if let Some(waiter_key) = last {
+                                let _ = updates.send(Update::Fetched {
+                                    key: waiter_key,
+                                    body,
+                                });
+                            }
                         }
                         Err(error) => {
-                            warn!("fetch failed: {error}");
-                            let body = fetch_failure(&key, &error);
-                            let _ = updates.send(Update::Fetched { key, body });
+                            let empty = matches!(
+                                &error,
+                                dc_http::Error::Status { status, .. }
+                                    if expected_empty_reply(
+                                        &reqwest::Method::GET,
+                                        &route,
+                                        status.as_u16(),
+                                    )
+                            );
+                            if empty {
+                                debug!("fetch found nothing: {error}");
+                            } else {
+                                warn!("fetch failed: {error}");
+                            }
+                            let (status, err_body) = fetch_error_parts(&error);
+                            let mut keys = fetch_guard.finish();
+                            let last = keys.pop();
+                            for waiter_key in keys {
+                                let body =
+                                    fetch_failure_from_parts(&waiter_key, status, err_body.clone());
+                                let _ = updates.send(Update::Fetched {
+                                    key: waiter_key,
+                                    body,
+                                });
+                            }
+                            if let Some(waiter_key) = last {
+                                let body = fetch_failure_from_parts(&waiter_key, status, err_body);
+                                let _ = updates.send(Update::Fetched {
+                                    key: waiter_key,
+                                    body,
+                                });
+                            }
                         }
                     }
                 });
@@ -3464,7 +4713,21 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
             }
             Request::FetchPublicJson { key, url } => {
                 tokio::spawn(async move {
+                    let streaming = crate::ui::is_streaming_public_dataset(&key);
                     let body = match client.fetch_public(&url).await {
+                        Ok(bytes) if streaming => {
+                            let key_bg = key.clone();
+                            let url_bg = url.clone();
+                            let ok = tokio::task::spawn_blocking(move || {
+                                let ok = crate::ui::ingest_public_dataset(&key_bg, &url_bg, &bytes);
+                                drop(bytes);
+                                crate::heap_trim::wake();
+                                ok
+                            })
+                            .await
+                            .unwrap_or(false);
+                            json!({ "streamed": ok })
+                        }
                         Ok(bytes) => {
                             serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|error| {
                                 warn!("public json not parsed: {error}");
@@ -3473,7 +4736,11 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                         }
                         Err(error) => {
                             warn!("public json fetch failed: {error}");
-                            Value::Null
+                            if streaming {
+                                json!({ "streamed": false })
+                            } else {
+                                Value::Null
+                            }
                         }
                     };
                     let _ = updates.send(Update::Fetched { key, body });
@@ -4134,37 +5401,146 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 });
             }
             Request::EmojiSheet => {
-                let count = |diversity: bool| {
-                    dc_tokens::emoji_data::EMOJIS
-                        .iter()
-                        .filter(|emoji| emoji.has_diversity == diversity)
-                        .filter_map(|emoji| emoji.sprite)
-                        .max()
-                        .map_or(0, |last| u32::from(last) + 1)
-                };
-                let sheets = [
-                    (EMOJI_SHEET, count(false), SHEET_COLUMNS, "sprite"),
-                    (DIVERSITY_SHEET, count(true), DIVERSITY_COLUMNS, "dsprite"),
-                ];
-                for (url, count, columns, prefix) in sheets {
-                    let client = client.clone();
-                    let updates = updates.clone();
-                    tokio::spawn(async move {
-                        match fetch_cached_sheet(&client, url).await {
-                            Ok(bytes) => {
-                                let cut = tokio::task::spawn_blocking(move || {
-                                    sheet_cells(&bytes, count, columns, prefix)
-                                })
-                                .await;
-                                match cut {
-                                    Ok(Ok(cells)) => {
-                                        let _ = updates.send(Update::Images(cells));
+                tokio::spawn(async move {
+                    let _build = EMOJI_SHEET_BUILD.lock().await;
+                    let fail = |updates: &mpsc::UnboundedSender<Update>| {
+                        let _ = updates.send(Update::ImageFailed {
+                            key: "emoji-sheet".to_owned(),
+                            failure: crate::ui::image_retry::Failure::Transient,
+                        });
+                    };
+                    // Process EMOJI_SHEET and DIVERSITY_SHEET sequentially so only one sheet PNG
+                    // and one streaming row band live on the heap at a time.
+                    for (url, count, columns, prefix) in emoji_sheets() {
+                        let diversity = prefix == "dsprite";
+                        if keeps_cell_packs() {
+                            let pack = cell_pack_url(url, count, columns, prefix);
+                            let legacy = legacy_cell_pack_url(url, count, columns, prefix);
+                            let pack_for_open = pack.clone();
+                            let indexed = disk_cache_io(move || {
+                                crate::ui::shop::art_cache::remove_raw(&legacy);
+                                if let Some(existing) = get_emoji_pack(diversity) {
+                                    let valid = std::fs::metadata(&existing.path).is_ok_and(|m| {
+                                        m.is_file() && m.len() == existing.table.file_len
+                                    });
+                                    if valid {
+                                        return true;
                                     }
-                                    Ok(Err(error)) => warn!("emoji sheet failed: {error}"),
-                                    Err(error) => warn!("emoji sheet failed: {error}"),
+                                    invalidate_emoji_pack(diversity, existing.generation);
+                                }
+                                let Some(path) =
+                                    crate::ui::shop::art_cache::raw_path(&pack_for_open)
+                                else {
+                                    return false;
+                                };
+                                let Some(table) = open_cell_pack_table(&path) else {
+                                    return false;
+                                };
+                                store_emoji_pack(diversity, path, table);
+                                true
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if indexed {
+                                continue;
+                            }
+                            let bytes = match fetch_cached_sheet(&client, url).await {
+                                Ok(bytes) => bytes,
+                                Err(error) => {
+                                    warn!("emoji sheet failed: {error}");
+                                    fail(&updates);
+                                    return;
+                                }
+                            };
+                            let built = disk_cache_io(move || {
+                                crate::ui::shop::art_cache::write_raw_stream(&pack, |file| {
+                                    write_sheet_cell_pack(&bytes, count, columns, file)
+                                })
+                            })
+                            .await;
+                            match built {
+                                Some(Ok(Ok((path, table)))) => {
+                                    store_emoji_pack(diversity, path, table);
+                                }
+                                Some(Ok(Err(error))) => {
+                                    warn!("emoji sheet pack failed: {error}");
+                                    fail(&updates);
+                                    return;
+                                }
+                                Some(Err(error)) => {
+                                    warn!("emoji sheet pack write failed: {error}");
+                                    fail(&updates);
+                                    return;
+                                }
+                                None => {
+                                    warn!("emoji sheet pack task cancelled");
+                                    fail(&updates);
+                                    return;
                                 }
                             }
-                            Err(error) => warn!("emoji sheet failed: {error}"),
+                        } else {
+                            let bytes = match fetch_cached_sheet(&client, url).await {
+                                Ok(bytes) => bytes,
+                                Err(error) => {
+                                    warn!("emoji sheet failed: {error}");
+                                    fail(&updates);
+                                    return;
+                                }
+                            };
+                            let cut = tokio::task::spawn_blocking(move || {
+                                sheet_cells(&bytes, count, columns, prefix)
+                            })
+                            .await;
+                            match cut {
+                                Ok(Ok(cells)) => {
+                                    let _ = updates.send(Update::Images(cells));
+                                }
+                                Ok(Err(error)) => {
+                                    warn!("emoji sheet failed: {error}");
+                                    fail(&updates);
+                                    return;
+                                }
+                                Err(error) => {
+                                    warn!("emoji sheet failed: {error}");
+                                    fail(&updates);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    let _ = updates.send(Update::EmojiSheetReady);
+                });
+            }
+            Request::EmojiCells(keys) => {
+                let mut sprite = Vec::new();
+                let mut dsprite = Vec::new();
+                for key in &keys {
+                    if let Some((diversity, index)) = parse_cell_key(key) {
+                        if diversity {
+                            dsprite.push(index);
+                        } else {
+                            sprite.push(index);
+                        }
+                    }
+                }
+                if !sprite.is_empty() || !dsprite.is_empty() {
+                    tokio::spawn(async move {
+                        let result = disk_cache_io(move || {
+                            let mut loaded = Vec::with_capacity(sprite.len() + dsprite.len());
+                            let stale_sprite =
+                                read_pack_cells_batch(false, "sprite", &mut sprite, &mut loaded);
+                            let stale_dsprite =
+                                read_pack_cells_batch(true, "dsprite", &mut dsprite, &mut loaded);
+                            (loaded, stale_sprite || stale_dsprite)
+                        })
+                        .await;
+                        if let Some((loaded, stale)) = result {
+                            if !loaded.is_empty() {
+                                let _ = updates.send(Update::Images(loaded));
+                            }
+                            if stale {
+                                let _ = updates.send(Update::EmojiSheetStale);
+                            }
                         }
                     });
                 }
@@ -4176,6 +5552,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     let _flight = flight;
                     // A `data:` picture (UserPFP's uploaded avatars) is decoded here, never fetched.
                     if let Some(bytes) = data_url_bytes(&url) {
+                        crate::latency::image_bytes(&key, crate::latency::Source::Inline);
                         let _ = updates.send(Update::Image { key, bytes });
                         return;
                     }
@@ -4183,6 +5560,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     if let Some(bytes) =
                         crate::plugins::message_logger_enhanced::saved_image_bytes(&url)
                     {
+                        crate::latency::image_bytes(&key, crate::latency::Source::Inline);
                         let _ = updates.send(Update::Image { key, bytes });
                         return;
                     }
@@ -4192,21 +5570,21 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                         !key.starts_with("shop:img:") && disk_cacheable_raw_image(&key, &url);
                     if key.starts_with("shop:img:") {
                         let (at, drawn_in) = (url.clone(), shop_box);
-                        let cached = tokio::task::spawn_blocking(move || {
+                        let cached = disk_cache_io(move || {
                             crate::ui::shop::art_cache::read(&at, drawn_in)
                         })
                         .await
-                        .ok()
                         .flatten();
                         if let Some(cached) = cached {
                             let flattened_anim = is_shop_animated_url(&url)
                                 && !crate::ui::gif_tiles::animated(&cached.bytes);
                             if !flattened_anim {
+                                crate::latency::image_bytes(&key, crate::latency::Source::Disk);
                                 let _ = updates.send(Update::Image {
                                     key: key.clone(),
                                     bytes: cached.bytes,
                                 });
-                                if !cached.stale || is_immutable_cdn_url(&url) {
+                                if disk_copy_is_final(&key, &url, cached.stale) {
                                     return;
                                 }
                             }
@@ -4214,16 +5592,36 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     } else if cache_raw {
                         let at = url.clone();
                         let lottie_still = is_lottie_still(&key, &at);
-                        let cached = tokio::task::spawn_blocking(move || {
-                            crate::ui::shop::art_cache::read_raw(&at)
-                        })
-                        .await
-                        .ok()
-                        .flatten();
+                        let mut served_lottie_still = false;
+                        if lottie_still {
+                            let still_at = at.clone();
+                            let still = disk_cache_io(move || {
+                                crate::ui::shop::art_cache::read_lottie_still(&still_at)
+                            })
+                            .await
+                            .flatten();
+                            if let Some(still) = still {
+                                crate::latency::image_bytes(&key, crate::latency::Source::Disk);
+                                let _ = updates.send(Update::Image {
+                                    key: key.clone(),
+                                    bytes: still.bytes,
+                                });
+                                if disk_copy_is_final(&key, &url, still.stale) {
+                                    return;
+                                }
+                                served_lottie_still = true;
+                            }
+                        }
+                        let cached = if served_lottie_still {
+                            None
+                        } else {
+                            disk_cache_io(move || crate::ui::shop::art_cache::read_raw(&at))
+                                .await
+                                .flatten()
+                        };
                         if let Some(cached) = cached {
-                            let needs_mp4_decode = (key.starts_with("gif:")
-                                || key.starts_with("gif-category:"))
-                                && cached.bytes.get(4..8) == Some(b"ftyp");
+                            let needs_mp4_decode =
+                                is_picker_image(&key) && cached.bytes.get(4..8) == Some(b"ftyp");
                             let decoded = if lottie_still || needs_mp4_decode {
                                 let image_key = key.clone();
                                 let pool = if lottie_still {
@@ -4242,11 +5640,22 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                                 cached_image_bytes(&key, false, cached.bytes)
                             };
                             if let Some(bytes) = decoded {
+                                if lottie_still {
+                                    let still_at = url.clone();
+                                    let png_for_cache = bytes.clone();
+                                    save_to_disk_cache(move || {
+                                        crate::ui::shop::art_cache::write_lottie_still(
+                                            &still_at,
+                                            &png_for_cache,
+                                        );
+                                    });
+                                }
+                                crate::latency::image_bytes(&key, crate::latency::Source::Disk);
                                 let _ = updates.send(Update::Image {
                                     key: key.clone(),
                                     bytes,
                                 });
-                                if !cached.stale || is_immutable_cdn_url(&url) {
+                                if disk_copy_is_final(&key, &url, cached.stale) {
                                     return;
                                 }
                             }
@@ -4267,6 +5676,10 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             None
                         } else if is_chrome_priority_image(&key) {
                             Some(IMAGE_FETCHES_CHROME.acquire().await)
+                        } else if is_picker_image(&key) {
+                            Some(IMAGE_FETCHES_PICKER.acquire().await)
+                        } else if key.starts_with("shop:img:") {
+                            Some(IMAGE_FETCHES_SHOP.acquire().await)
                         } else {
                             Some(IMAGE_FETCHES_BG.acquire().await)
                         };
@@ -4303,41 +5716,9 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             };
                             let _slot = IMAGE_FETCHES.acquire().await;
                             #[cfg(feature = "capture")]
-                            let started = std::time::Instant::now();
-                            // The client has no timeout of its own: a request that stalls would hold its slot for ever
-                            // and its picture would never arrive. It fails after `IMAGE_TIMEOUT` instead, and the UI
-                            // asks again.
-                            let answer = tokio::time::timeout(
-                                IMAGE_TIMEOUT,
-                                client.fetch_public_hedged(&url, IMAGE_HEADER_HEDGE),
-                            )
-                            .await;
-                            #[cfg(feature = "capture")]
-                            note_image_timing(&key, &url, asked, started, &answer);
-                            let raw_fetched = match answer {
-                                Ok(Ok(fetched)) => Ok(fetched.bytes),
-                                Ok(Err(error)) => {
-                                    let status = http_status(&error);
-                                    Err((error.to_string(), status))
-                                }
-                                Err(_) => {
-                                    if dc_http::plain::is_discord_url(&url) {
-                                        client.reset_host_pool(&url);
-                                    }
-                                    Err((format!("no answer in {} s", IMAGE_TIMEOUT.as_secs()), 0))
-                                }
-                            };
-                            // A body cut short (a connection dropped mid-transfer) would be stored and fail to decode for
-                            // good, on disk too: it is a failure to retry instead.
-                            let checked = raw_fetched.and_then(|bytes| {
-                                if crate::ui::image_retry::complete(&bytes)
-                                    || same_length_again(&url, bytes.len())
-                                {
-                                    Ok(bytes)
-                                } else {
-                                    Err((format!("body cut short at {} bytes", bytes.len()), 0))
-                                }
-                            });
+                            let checked = download_image(&client, &key, &url, asked).await;
+                            #[cfg(not(feature = "capture"))]
+                            let checked = download_image(&client, &key, &url).await;
                             let shared = checked
                                 .as_ref()
                                 .map(|b| Arc::new(b.clone()))
@@ -4346,6 +5727,9 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             checked
                         }
                     };
+                    if fetched.is_ok() {
+                        crate::latency::image_bytes(&key, crate::latency::Source::Network);
+                    }
                     match fetched {
                         // (`nitro-art:gift-box` is the Gift Inventory's PNG, a different picture.)
                         Ok(bytes)
@@ -4421,8 +5805,13 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                                 Ok(Some(bytes)) => {
                                     if let Some(raw) = raw_for_cache {
                                         let at = url.clone();
-                                        tokio::task::spawn_blocking(move || {
+                                        let png_for_cache = bytes.clone();
+                                        save_to_disk_cache(move || {
                                             crate::ui::shop::art_cache::write_raw(&at, &raw);
+                                            crate::ui::shop::art_cache::write_lottie_still(
+                                                &at,
+                                                &png_for_cache,
+                                            );
                                         });
                                     }
                                     let _ = updates.send(Update::Image { key, bytes });
@@ -4464,7 +5853,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             match fitted {
                                 Ok(bytes) => {
                                     let (at, written) = (url.clone(), bytes.clone());
-                                    tokio::task::spawn_blocking(move || {
+                                    save_to_disk_cache(move || {
                                         crate::ui::shop::art_cache::write(&at, shop_box, &written)
                                     });
                                     let _ = updates.send(Update::Image { key, bytes });
@@ -4478,13 +5867,13 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             }
                         }
                         Ok(bytes)
-                            if (key.starts_with("gif:") || key.starts_with("gif-category:"))
+                            if is_picker_image(&key)
                                 && bytes.len() >= 12
                                 && &bytes[4..8] == b"ftyp" =>
                         {
                             if cache_raw {
                                 let (at, written) = (url.clone(), bytes.clone());
-                                tokio::task::spawn_blocking(move || {
+                                save_to_disk_cache(move || {
                                     crate::ui::shop::art_cache::write_raw(&at, &written);
                                 });
                             }
@@ -4536,7 +5925,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                         Ok(bytes) => {
                             if cache_raw {
                                 let (at, written) = (url.clone(), bytes.clone());
-                                tokio::task::spawn_blocking(move || {
+                                save_to_disk_cache(move || {
                                     crate::ui::shop::art_cache::write_raw(&at, &written);
                                 });
                             }
@@ -4560,11 +5949,96 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
     }
 }
 
+/// Whether `url` is a Discord signed CDN attachment URL that `POST /attachments/refresh-urls` can re-sign
+/// when its `ex=` token expires during a long-running session.
+pub(crate) fn is_refreshable_discord_attachment_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("https://cdn.discordapp.com/attachments/")
+        || lower.starts_with("https://media.discordapp.net/attachments/")
+        || lower.starts_with("https://cdn.discordapp.com/ephemeral-attachments/")
+        || lower.starts_with("https://media.discordapp.net/ephemeral-attachments/")
+}
+
+/// Applies refreshed `ex`/`is`/`hm` signature params from `POST /attachments/refresh-urls` while preserving
+/// any `media.discordapp.net` proxy host and resize/format query parameters from `original`.
+pub(crate) fn apply_refreshed_attachment_url(original: &str, refreshed: &str) -> String {
+    let orig_no_frag = original.split('#').next().unwrap_or(original);
+    let orig_query = orig_no_frag.split('?').nth(1).unwrap_or("");
+    let extra_params: Vec<&str> = orig_query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("");
+            matches!(key, "width" | "height" | "format" | "quality" | "animated")
+        })
+        .collect();
+    let mut out = refreshed.trim_end_matches('&').to_owned();
+    if original
+        .to_ascii_lowercase()
+        .starts_with("https://media.discordapp.net/")
+        && !extra_params.is_empty()
+        && let Some(rest) = out.strip_prefix("https://cdn.discordapp.com/")
+    {
+        out = format!("https://media.discordapp.net/{rest}");
+    }
+    let existing_query = out.split('?').nth(1).unwrap_or("").to_owned();
+    for pair in extra_params {
+        let key = pair.split('=').next().unwrap_or("");
+        let has_key = existing_query
+            .split('&')
+            .any(|p| p.split('=').next() == Some(key));
+        if !has_key {
+            out.push(if out.contains('?') { '&' } else { '?' });
+            out.push_str(pair);
+        }
+    }
+    out
+}
+
+async fn refresh_discord_attachment_url(client: &dc_http::Client, url: &str) -> Option<String> {
+    let body = serde_json::json!({ "attachment_urls": [url] });
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.post("/attachments/refresh-urls", &body),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let refreshed = reply["refreshed_urls"]
+        .as_array()?
+        .iter()
+        .find_map(|entry| entry["refreshed"].as_str().filter(|s| !s.is_empty()))?;
+    Some(apply_refreshed_attachment_url(url, refreshed))
+}
+
 /// The body of an `Update::Fetched` for a failed `Request::Fetch`, one shape for every key: `fetch_failed` marks
 /// it, `status` is the HTTP status (0 for a transport error), `body` the response. The invite lookup and the two
 /// feeds that read their own flags keep them beside it.
-pub(crate) fn fetch_failure(key: &str, error: &dc_http::Error) -> Value {
-    let (status, body) = match error {
+/// A 404 the official client takes as an empty result and does not report: a user with no note
+/// (`USER_NOTE_UPDATE` with no note), a guild with no welcome screen, an application command index that is not
+/// there, and the saved messages of an account without them (`SAVED_MESSAGES_UPDATE` with nothing).
+pub(crate) fn expected_empty_reply(method: &reqwest::Method, route: &str, status: u16) -> bool {
+    if status != 404 || method != reqwest::Method::GET {
+        return false;
+    }
+    let path = route.split('?').next().unwrap_or(route);
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    matches!(
+        segments.as_slice(),
+        ["users", "@me", "notes", _]
+            | ["users", "@me", "saved-messages"]
+            | ["users", "@me", "application-command-index"]
+            | ["guilds", _, "welcome-screen"]
+            | [
+                "guilds" | "channels" | "applications",
+                _,
+                "application-command-index"
+            ]
+    )
+}
+
+fn fetch_error_parts(error: &dc_http::Error) -> (u16, Value) {
+    match error {
         dc_http::Error::Status { status, body, .. } => (status.as_u16(), body.clone()),
         // The wait the last 429 asked for stays where readers of a 429 body look (`body.retry_after`, seconds).
         dc_http::Error::RateLimited { retry_after, .. } => (
@@ -4572,7 +6046,10 @@ pub(crate) fn fetch_failure(key: &str, error: &dc_http::Error) -> Value {
             retry_after.map_or(Value::Null, |seconds| json!({"retry_after": seconds})),
         ),
         _ => (0, Value::Null),
-    };
+    }
+}
+
+fn fetch_failure_from_parts(key: &str, status: u16, body: Value) -> Value {
     let mut out = json!({"ok": false, "fetch_failed": true, "status": status, "body": body});
     if key.starts_with("invite:") {
         // 970163 resolves failures to an absent invite, with a separate USER_BANNED marker; the error body is not
@@ -4584,6 +6061,12 @@ pub(crate) fn fetch_failure(key: &str, error: &dc_http::Error) -> Value {
         out["error"] = json!(true);
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn fetch_failure(key: &str, error: &dc_http::Error) -> Value {
+    let (status, body) = fetch_error_parts(error);
+    fetch_failure_from_parts(key, status, body)
 }
 
 /// What a plugin service call sends (`Request::PluginService`).
@@ -4688,27 +6171,10 @@ pub fn is_fetch_failure(body: &Value) -> bool {
     body["fetch_failed"] == true
 }
 
-/// Fetches `url` and writes it into the Downloads folder under a free name; returns the saved file name on success.
-async fn save_download(url: &str, filename: &str) -> Option<String> {
-    if !valid_download_name(filename) {
-        warn!("download not saved: invalid file name");
-        return None;
-    }
-    let folder = crate::storage::home_dir().map(|home| home.join("Downloads"))?;
-    let bytes = match dc_http::download::get(url, dc_http::download::Fetch::default()).await {
-        Ok(file) => file.bytes,
-        Err(error) => {
-            warn!("download failed: {error}");
-            return None;
-        }
-    };
-    match save_download_file(&folder, filename, &bytes) {
-        Ok(name) => Some(name),
-        Err(error) => {
-            warn!("download not saved: {error}");
-            None
-        }
-    }
+/// Writes a fetched body at the path Save As returned, replacing what is there.
+fn write_saved(path: &std::path::Path, fetched: Result<Vec<u8>, String>) -> Result<(), String> {
+    let bytes = fetched?;
+    std::fs::write(path, bytes).map_err(|error| error.to_string())
 }
 
 /// The first source of a file that answers with success.
@@ -4806,23 +6272,20 @@ pub(crate) fn in_flight() -> usize {
 
 pub(crate) fn is_lottie_still(key: &str, url: &str) -> bool {
     !key.starts_with("stickeranim:")
+        && !key.starts_with("giftboxanim:")
         && url
             .split('?')
             .next()
             .is_some_and(|path| path.ends_with(".json"))
 }
 
+/// What a picture read from the disk cache is drawn from. The cache itself discards a copy cut short
+/// (`art_cache::read_from`).
 fn cached_image_bytes(key: &str, lottie_still: bool, bytes: Vec<u8>) -> Option<Vec<u8>> {
-    // A file cut short on disk (written by a build before the completeness check) is fetched again.
-    if !crate::ui::image_retry::complete(&bytes) {
-        return None;
-    }
     if lottie_still {
         return crate::lottie::first_frame_png(&bytes, 192);
     }
-    if (key.starts_with("gif:") || key.starts_with("gif-category:"))
-        && bytes.get(4..8) == Some(b"ftyp")
-    {
+    if is_picker_image(key) && bytes.get(4..8) == Some(b"ftyp") {
         // The raw disk cache keeps the source MP4, just as it arrived over HTTP. A cache hit must use the
         // same poster decoder as a download; feeding MP4 bytes to an image marks an undrawable tile as loaded.
         crate::video_clip::mp4_first_frame_png(&bytes)
@@ -5307,6 +6770,8 @@ async fn add_attachments(
             path,
             name: String::new(),
             description: None,
+            is_clip: false,
+            clip: None,
         })
         .collect();
     if uploads.is_empty() {
@@ -5827,7 +7292,360 @@ async fn song_spotlight_http(
 }
 
 #[cfg(test)]
+mod reaction_request_tests {
+    use super::reaction_request;
+
+    #[test]
+    fn adding_puts_the_account_s_own_reaction() {
+        let (method, route) = reaction_request(1, 2, "blob:9", true, "Message", false, None);
+        assert_eq!(method, reqwest::Method::PUT);
+        assert_eq!(
+            route,
+            "/channels/1/messages/2/reactions/blob:9/@me?location=Message&type=0"
+        );
+    }
+
+    #[test]
+    fn removing_deletes_on_the_typed_route() {
+        let (method, route) = reaction_request(1, 2, "\u{1f602}", false, "Message", true, None);
+        assert_eq!(method, reqwest::Method::DELETE);
+        assert_eq!(
+            route,
+            "/channels/1/messages/2/reactions/%F0%9F%98%82/1/@me?location=Message&burst=true"
+        );
+        let (_, route) = reaction_request(1, 2, "x", false, "Message", false, Some(77));
+        assert_eq!(
+            route,
+            "/channels/1/messages/2/reactions/x/0/77?location=Message&burst=false"
+        );
+    }
+
+    /// A moderator's removal of someone else's reaction reaches a local server as the official client sends it.
+    #[test]
+    fn a_removal_of_someone_else_s_reaction_reaches_a_mock_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let seen = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let host = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut seen = Vec::new();
+                let mut buffer = [0_u8; 2048];
+                while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => seen.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                    .await;
+                let _ = stream.shutdown().await;
+                String::from_utf8_lossy(&seen).into_owned()
+            });
+            let client = dc_http::Client::new(
+                dc_proto::secrets::Token::new("fixture"),
+                dc_proto::identity::Identity::new(),
+            )
+            .unwrap()
+            .with_api_base(format!("http://{address}/api/v9"));
+            let (method, route) =
+                reaction_request(10, 20, "blob:9", false, "Message", false, Some(30));
+            client
+                .request(method, &route, None)
+                .await
+                .expect("the mock server takes it");
+            host.await.unwrap()
+        });
+        let line = seen.lines().next().unwrap_or_default();
+        assert_eq!(
+            line,
+            "DELETE /api/v9/channels/10/messages/20/reactions/blob:9/0/30?location=Message&burst=false HTTP/1.1"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    /// A voice message goes out in the official shape: the upload request of `getUploadPayload` (module 122924) and
+    /// the message of `em` (module 841817) with the attachment entry of `OW` (module 292348).
+    #[test]
+    fn a_voice_message_is_uploaded_and_sent_in_the_official_shape() {
+        let request = super::voice_upload_request(12_345);
+        assert_eq!(
+            request,
+            serde_json::json!({"files": [{
+                "filename": "voice-message.ogg",
+                "file_size": 12_345,
+                "id": "1",
+                "is_clip": false,
+                "original_content_type": "audio/ogg",
+            }]})
+        );
+        let body = super::voice_message_body(7, "abc/voice-message.ogg", 27.5, "AAEC", None, 0);
+        assert_eq!(body["content"], "");
+        assert_eq!(body["flags"], 8192);
+        assert_eq!(
+            body["attachments"],
+            serde_json::json!([{
+                "id": "0",
+                "filename": "voice-message.ogg",
+                "uploaded_filename": "abc/voice-message.ogg",
+                "duration_secs": 27.5,
+                "waveform": "AAEC",
+            }])
+        );
+        assert!(body.get("message_reference").is_none());
+        // SilentMessageToggle's flag is added to the voice flag; a reply names its message.
+        let body = super::voice_message_body(7, "u", 1., "", Some((Some(3), 9, false)), 4096);
+        assert_eq!(body["flags"], 8192 | 4096);
+        assert_eq!(body["message_reference"]["message_id"], "9");
+    }
+
+    /// A picture host that misbehaves the way a very bad connection does, then recovers: by `phase`, it announces the
+    /// whole picture and drops the connection half-way, twice sends part of it as a body that ends with the connection
+    /// (no length announced, so only the picture's own segments tell), drops the connection before answering, answers
+    /// 503, and finally sends the picture. A JPEG cut short still decodes, as its top part.
+    #[test]
+    fn a_picture_cut_short_or_refused_is_a_failure_and_arrives_whole_once_the_host_recovers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut whole = Vec::new();
+        image::RgbImage::from_fn(120, 120, |x, y| {
+            image::Rgb([x as u8 * 2, y as u8 * 2, (x ^ y) as u8])
+        })
+        .write_to(
+            &mut std::io::Cursor::new(&mut whole),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        assert!(crate::ui::image_retry::complete(&whole));
+        let picture = std::sync::Arc::new(whole);
+        let phase = std::sync::Arc::new(AtomicUsize::new(0));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (served, picture_for_host) = (phase.clone(), picture.clone());
+            let host = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let (phase, picture) = (served.clone(), picture_for_host.clone());
+                    tokio::spawn(async move {
+                        let mut seen = Vec::new();
+                        let mut buffer = [0_u8; 2048];
+                        while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                            match stream.read(&mut buffer).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => seen.extend_from_slice(&buffer[..read]),
+                            }
+                        }
+                        let step = phase.load(Ordering::SeqCst);
+                        // Each cut falls somewhere else, as on a real connection.
+                        let half = &picture[..picture.len() / 2 + step * 97];
+                        match step {
+                            0 => {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: image/jpeg\r\ncontent-length: {}\r\n\r\n",
+                                    picture.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(half).await;
+                            }
+                            1 | 2 => {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\ncontent-type: image/jpeg\r\nconnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.write_all(half).await;
+                            }
+                            3 => {}
+                            4 => {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                            _ => {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: image/jpeg\r\ncontent-length: {}\r\n\r\n",
+                                    picture.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(&picture).await;
+                            }
+                        }
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            let client = std::sync::Arc::new(
+                dc_http::Client::new(
+                    dc_proto::secrets::Token::new("fixture"),
+                    dc_proto::identity::Identity::new(),
+                )
+                .unwrap(),
+            );
+            let url = format!("http://{address}/image/album-art.jpg");
+            let fetch = |url: String| {
+                let client = client.clone();
+                async move {
+                    #[cfg(feature = "capture")]
+                    let answer = super::download_image(
+                        &client,
+                        "spotify-art",
+                        &url,
+                        std::time::Instant::now(),
+                    )
+                    .await;
+                    #[cfg(not(feature = "capture"))]
+                    let answer = super::download_image(&client, "spotify-art", &url).await;
+                    answer
+                }
+            };
+            // Cut short with its length announced, cut short twice where the body ends with the connection, dropped,
+            // refused: all failures worth asking again, and never a body.
+            for expected in ["cut short", "cut short", "cut short elsewhere", "dropped", "refused"] {
+                let answer = fetch(url.clone()).await;
+                let failure = answer.as_ref().map(Vec::len).expect_err(expected);
+                assert_eq!(
+                    crate::ui::image_retry::Failure::of_status(failure.1),
+                    crate::ui::image_retry::Failure::Transient,
+                    "{expected}: {failure:?}"
+                );
+                phase.fetch_add(1, Ordering::SeqCst);
+            }
+            // The host recovered: the whole picture arrives.
+            let answer = fetch(url.clone()).await.expect("the picture after recovery");
+            assert_eq!(answer, *picture);
+            host.abort();
+        });
+    }
+
+    /// A JPEG without its end marker (decoders draw it whole) served with a `Content-Length` it meets is taken on the
+    /// first try, kept on disk, and read back from there by the next run.
+    #[test]
+    fn a_jpeg_without_its_end_marker_served_whole_is_taken_and_kept_across_a_restart() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut jpeg = Vec::new();
+        image::RgbImage::from_fn(64, 64, |x, y| image::Rgb([x as u8 * 4, y as u8 * 4, 5]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        jpeg.truncate(jpeg.len() - 2);
+        assert!(!crate::ui::image_retry::complete(&jpeg));
+        assert!(image::load_from_memory(&jpeg).is_ok());
+        let picture = std::sync::Arc::new(jpeg);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fetched = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let served = picture.clone();
+            let host = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let picture = served.clone();
+                    tokio::spawn(async move {
+                        let mut seen = Vec::new();
+                        let mut buffer = [0_u8; 2048];
+                        while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                            match stream.read(&mut buffer).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => seen.extend_from_slice(&buffer[..read]),
+                            }
+                        }
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: image/jpeg\r\ncontent-length: {}\r\n\r\n",
+                            picture.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&picture).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            let client = dc_http::Client::new(
+                dc_proto::secrets::Token::new("fixture"),
+                dc_proto::identity::Identity::new(),
+            )
+            .unwrap();
+            let url = format!("http://{address}/image/no-end-marker.jpg");
+            #[cfg(feature = "capture")]
+            let answer =
+                super::download_image(&client, "spotify-art", &url, std::time::Instant::now())
+                    .await;
+            #[cfg(not(feature = "capture"))]
+            let answer = super::download_image(&client, "spotify-art", &url).await;
+            host.abort();
+            answer.expect("taken on the first try")
+        });
+        assert_eq!(fetched, *picture);
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustycord-net-no-eoi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "https://i.scdn.co/image/no-end-marker";
+        // Written the way the image download writes what it took, then read as the next run reads it.
+        assert!(crate::ui::shop::art_cache::write_to(
+            &dir, url, None, &fetched, true
+        ));
+        let next_run = crate::ui::shop::art_cache::read_from(&dir, url, None).map(|hit| hit.bytes);
+        assert_eq!(next_run, Some(fetched));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_notes_screens_and_indexes_are_not_failures() {
+        use super::expected_empty_reply as empty;
+        let get = reqwest::Method::GET;
+        assert!(empty(&get, "/users/@me/notes/1", 404));
+        assert!(empty(&get, "/guilds/1/welcome-screen", 404));
+        assert!(empty(&get, "/channels/1/application-command-index", 404));
+        assert!(empty(&get, "/guilds/1/application-command-index", 404));
+        assert!(empty(
+            &get,
+            "/users/@me/saved-messages?bookmark_ids=true",
+            404
+        ));
+        assert!(!empty(&get, "/users/@me/notes/1", 500));
+        assert!(!empty(&get, "/users/@me/notes/1", 403));
+        assert!(!empty(&get, "/channels/1/messages", 404));
+        assert!(!empty(
+            &reqwest::Method::PATCH,
+            "/guilds/1/welcome-screen",
+            404
+        ));
+    }
+
+    /// Save As writes the body at the chosen path, replacing an older file, and writes nothing when the fetch failed.
+    #[test]
+    fn save_to_writes_the_chosen_path_only_after_a_fetch() {
+        let dir = std::env::temp_dir().join(format!("gv-save-to-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, b"old").unwrap();
+        super::write_saved(&path, Ok(b"new body".to_vec())).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new body");
+
+        let missing = dir.join("never.txt");
+        assert!(super::write_saved(&missing, Err("404".into())).is_err());
+        assert!(!missing.exists());
+
+        let unwritable = dir.join("no-such-folder").join("a.txt");
+        assert!(super::write_saved(&unwritable, Ok(vec![1])).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// DownloadAllAttachments' path: first source that answers, the stored ZIP of what came, one file alone.
     #[test]
     fn download_all_saves_what_answered_as_a_zip_or_one_file() {
@@ -5957,8 +7775,51 @@ Connection: close
             super::cached_image_bytes("gif:still", false, b"GIF89a;".to_vec()).unwrap(),
             b"GIF89a;"
         );
-        // A picture cut short on disk is fetched again instead of drawn.
-        assert!(super::cached_image_bytes("gif:cut", false, b"GIF89a".to_vec()).is_none());
+    }
+
+    #[test]
+    fn gif_picker_pictures_have_their_own_lane_and_stay_on_disk() {
+        for key in ["gif:abc", "gif-category:cats", "gif-col:Saved"] {
+            assert!(super::is_picker_image(key));
+            assert!(!super::is_high_priority_image(key));
+            assert!(!super::is_chrome_priority_image(key));
+            assert!(super::disk_cacheable_raw_image_kind(
+                key,
+                "https://static.klipy.com/ii/abc/def.webp"
+            ));
+        }
+        assert!(!super::is_picker_image("gifv:1"));
+        assert!(!super::is_picker_image("shop:img:1"));
+        // Provider files are content-addressed: a copy on disk is final, however old.
+        for url in [
+            "https://media.tenor.com/-Qe8uSRn7lUAAAAM/dance.gif",
+            "https://media1.tenor.com/m/a/meme.gif",
+            "https://c.tenor.com/x/y.gif",
+            "https://media1.giphy.com/media/v1.x/XYZ/200w.gif",
+            "https://media.giphy.com/media/1TOSaJsWtnhe0/giphy.gif",
+            "https://static.klipy.com/ii/abc/def/ghi.webp",
+            "https://images-ext-1.discordapp.net/external/sig/https/media.tenor.com/a/b.mp4",
+        ] {
+            assert!(super::is_immutable_gif_url(url), "{url}");
+            assert!(super::disk_copy_is_final("gif:1", url, true), "{url}");
+        }
+        for url in [
+            "https://klipy.com/gifs/life-saturday",
+            "https://giphy.com/gifs/abc",
+            "https://example.com/media/a.gif",
+            "not a url",
+        ] {
+            assert!(!super::is_immutable_gif_url(url), "{url}");
+        }
+        // Only the picker's own keys are trusted this way; a fresh copy is final for everything.
+        let tenor = "https://media.tenor.com/a/b.gif";
+        assert!(!super::disk_copy_is_final("embed:1", tenor, true));
+        assert!(super::disk_copy_is_final("embed:1", tenor, false));
+        assert!(!super::disk_copy_is_final(
+            "gif:1",
+            "https://example.com/a.gif",
+            true
+        ));
     }
 
     #[test]
@@ -5982,6 +7843,18 @@ Connection: close
         assert!(super::disk_cacheable_raw_image_kind(
             "guide-icon:7",
             "https://cdn.discordapp.com/home-headers/7/a.png"
+        ));
+        assert!(super::disk_cacheable_raw_image_kind(
+            "https://cdn.discordapp.com/promotions/premium-marketing/1/2.png",
+            "https://cdn.discordapp.com/promotions/premium-marketing/1/2.png"
+        ));
+        assert!(super::disk_cacheable_raw_image_kind(
+            "discover:img:splash",
+            "https://cdn.discordapp.com/discovery-splashes/1/abc.jpg?size=600"
+        ));
+        assert!(super::disk_cacheable_raw_image_kind(
+            "discover:img:icon",
+            "https://cdn.discordapp.com/icons/1/abc.webp?size=96"
         ));
         assert!(!super::disk_cacheable_raw_image_kind(
             "nitro-art:gift-box-lottie",
@@ -6092,6 +7965,17 @@ Connection: close
         );
         assert!(!is_fetch_failure(&json!([])));
         assert!(!is_fetch_failure(&json!({"ok": false})));
+    }
+
+    #[test]
+    fn a_rate_limited_request_says_so_in_its_envelope() {
+        let limited = crate::net::rest_failure_report(&dc_http::Error::RateLimited {
+            route: "/users/@me/relationships".to_owned(),
+            retry_after: Some(2.5),
+        });
+        assert_eq!(limited["status"], 0);
+        assert_eq!(limited["rate_limited"], true);
+        assert_eq!(limited["retry_after"], 2.5);
     }
 
     #[test]
@@ -6219,6 +8103,45 @@ Connection: close
         assert_eq!(plain["content"], "@silently");
         assert_eq!(plain["flags"], 0);
     }
+
+    #[test]
+    fn rapid_nonces_are_strictly_increasing_and_unique() {
+        let mut prev = 0u64;
+        for _ in 0..32 {
+            let n: u64 = super::nonce().parse().expect("numeric snowflake nonce");
+            assert!(n > prev, "nonces must never collide within the same ms");
+            prev = n;
+        }
+    }
+
+    #[test]
+    fn clip_attachment_entry_carries_official_clip_fields() {
+        let meta = super::ClipUploadMeta {
+            title: Some("Clutch".to_owned()),
+            application_id: Some("123456".to_owned()),
+            created_at_iso: Some("2026-12-09T14:00:00Z".to_owned()),
+            participant_ids: vec!["111".to_owned(), "222".to_owned()],
+            events_timeline: Some(vec![serde_json::json!({
+                "timestamp_ms": 0,
+                "speaking": {"user_id": "111", "speaking_flags": 1}
+            })]),
+            ..Default::default()
+        };
+        let entry = super::attachment_entry_with_clip(
+            0,
+            "Clutch.mp4",
+            "abc/Clutch.mp4",
+            None,
+            true,
+            Some(&meta),
+        );
+        assert_eq!(entry["is_clip"], true);
+        assert_eq!(entry["title"], "Clutch");
+        assert_eq!(entry["application_id"], "123456");
+        assert_eq!(entry["clip_created_at"], "2026-12-09T14:00:00Z");
+        assert_eq!(entry["clip_participant_ids"], serde_json::json!(["111", "222"]));
+        assert_eq!(entry["clip_events_timeline"].as_array().unwrap().len(), 1);
+    }
 }
 
 /// The preview upload's body: `{thumbnail: "data:image/jpeg;base64,..."}`.
@@ -6317,12 +8240,16 @@ mod preview_tests {
             path: "cat.png".into(),
             name: "SPOILER_cat.png".to_owned(),
             description: Some("a cat".to_owned()),
+            is_clip: false,
+            clip: None,
         };
         assert_eq!(upload.filename(), "SPOILER_cat.png");
         let plain = Upload {
             path: "cat.png".into(),
             name: String::new(),
             description: None,
+            is_clip: false,
+            clip: None,
         };
         assert_eq!(plain.filename(), "cat.png");
         let entry = attachment_entry(0, &upload.filename(), "up/1", upload.description.as_deref());
@@ -6333,6 +8260,108 @@ mod preview_tests {
                 .get("description")
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod send_local_tests {
+    use super::{Upload, send_local};
+    use crate::send_policy::{ChannelFacts, Followup, Outcome, clyde_notice, followup};
+    use crate::upload_flow::test_server::{Put, client, fixture, serve_with_messages};
+    use serde_json::{Value, json};
+
+    /// Sends `files` to channel 77 through a local server that answers the message create with `messages`, and
+    /// returns the outcome and the body of the create.
+    async fn send(files: &[Upload], messages: (u16, Value)) -> (Outcome, Value) {
+        let (origin, seen, server) = serve_with_messages(200, Put::Ok, messages).await;
+        let (updates, _keep) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = send_local(
+            &client(&origin),
+            77,
+            ("1450000000000000000", &updates),
+            "",
+            files,
+            None,
+            (&[], None, None),
+        )
+        .await;
+        server.abort();
+        let seen = seen.lock().unwrap().clone();
+        let created = seen
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/channels/77/messages")
+            .expect("the message create");
+        (outcome, serde_json::from_slice(&created.body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_plain_video_is_created_with_the_bare_attachment_entry() {
+        let path = fixture("send-plain.mp4", &[1; 512]);
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let file = Upload {
+            path: path.clone(),
+            ..Upload::default()
+        };
+        let (outcome, created) = send(&[file], (200, json!({"id": "9"}))).await;
+        assert!(matches!(outcome, Outcome::Sent(_)));
+        assert_eq!(
+            created["attachments"],
+            json!([{"id": "0", "filename": name, "uploaded_filename": "up/abc/notes.txt"}])
+        );
+        assert_eq!(created["nonce"], "1450000000000000000");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_shared_clip_is_created_with_its_clip_fields() {
+        let path = fixture("send-clip.mp4", &[2; 512]);
+        let file = Upload {
+            path: path.clone(),
+            name: "Clip from Jan 2, 3_04 PM.mp4".to_owned(),
+            description: None,
+            is_clip: true,
+            clip: Some(super::ClipUploadMeta {
+                created_at_iso: Some("2023-11-14T22:13:20.000Z".to_owned()),
+                participant_ids: vec!["1001".to_owned()],
+                ..Default::default()
+            }),
+        };
+        let (outcome, created) = send(&[file], (200, json!({"id": "9"}))).await;
+        assert!(matches!(outcome, Outcome::Sent(_)));
+        assert_eq!(
+            created["attachments"],
+            json!([{
+                "id": "0",
+                "filename": "Clip from Jan 2, 3_04 PM.mp4",
+                "uploaded_filename": "up/abc/notes.txt",
+                "is_clip": true,
+                "clip_created_at": "2023-11-14T22:13:20.000Z",
+                "clip_participant_ids": ["1001"],
+            }])
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_refused_create_keeps_the_code_and_gets_the_default_notice() {
+        let path = fixture("send-refused.mp4", &[3; 512]);
+        let file = Upload {
+            path: path.clone(),
+            ..Upload::default()
+        };
+        let refusal = json!({"code": 50035, "message": "Invalid Form Body"});
+        let (outcome, _) = send(&[file], (400, refusal)).await;
+        let Outcome::Failed(failure) = outcome else {
+            panic!("a refused create fails the message");
+        };
+        assert_eq!((failure.status, failure.code), (Some(400), Some(50035)));
+        // `sendClydeError` of module 138399 with a code its table lacks: the default text.
+        assert_eq!(followup(&failure, false), Followup::Clyde(50035));
+        assert_eq!(
+            clyde_notice(50035, ChannelFacts::default()).name,
+            "SEND_FAILED (50035)"
+        );
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -6552,7 +8581,174 @@ async fn resolve_redirect(url: &str) -> String {
 
 #[cfg(test)]
 mod sheet_tests {
-    use super::{SHEET_CELL, sheet_cells};
+    use super::{
+        PackReadOutcome, SHEET_CELL, encode_rgba_bmp, legacy_cell_pack_url, parse_cell_key,
+        read_cell_pack_table, read_pack_cells_from, sheet_cells, write_sheet_cell_pack,
+    };
+    use std::io::Cursor;
+
+    fn decoded_bmp(bmp: &[u8]) -> image::RgbaImage {
+        image::load_from_memory_with_format(bmp, image::ImageFormat::Bmp)
+            .expect("valid 32-bit BGRA BMP")
+            .to_rgba8()
+    }
+
+    #[test]
+    fn gvcells2_round_trips_random_access_cells_with_exact_rgba_and_alpha_parity() {
+        for (color, trns) in [
+            (png::ColorType::Indexed, true),
+            (png::ColorType::Indexed, false),
+            (png::ColorType::Rgb, false),
+            (png::ColorType::Rgba, false),
+        ] {
+            for cell in [80, 40] {
+                let bytes = sheet(3, 2, cell, color, trns);
+                let expected = cut_whole(&bytes, 8, 3);
+                assert_eq!(expected.len(), 6, "{color:?} {cell}");
+
+                let mut pack_bytes = Cursor::new(Vec::new());
+                let (written, written_table) =
+                    write_sheet_cell_pack(&bytes, 8, 3, &mut pack_bytes).unwrap();
+                let raw = pack_bytes.into_inner();
+                assert_eq!(written, raw.len() as u64);
+                assert_eq!(&raw[..8], b"GVCELLS2");
+                assert_eq!(written_table.cell_w, cell);
+                assert_eq!(written_table.cell_h, cell);
+                assert_eq!(written_table.offsets.len(), 6);
+                assert_eq!(written_table.lens.len(), 6);
+
+                let mut reader = Cursor::new(raw.as_slice());
+                let table = read_cell_pack_table(&mut reader, raw.len() as u64)
+                    .expect("valid GVCELLS2 table");
+                assert_eq!(table, written_table);
+
+                // Random-access unsorted + duplicated + out-of-range request.
+                let mut req = vec![5, 0, 3, 5, 99];
+                let mut loaded = Vec::new();
+                assert_eq!(
+                    read_pack_cells_from(&mut reader, &table, &mut req, "sprite", &mut loaded),
+                    PackReadOutcome::Ok
+                );
+                assert_eq!(
+                    loaded.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+                    vec!["sprite:0", "sprite:3", "sprite:5"]
+                );
+                for (ix, (_, bmp)) in [0usize, 3, 5].into_iter().zip(loaded.iter()) {
+                    assert_eq!(bmp.capacity(), bmp.len(), "exact-sized BMP allocation");
+                    assert_eq!(decoded_bmp(bmp), expected[ix], "{color:?} {cell} cell {ix}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gvcells2_rejects_wrong_magic_truncation_trailing_bytes_and_corrupt_payloads() {
+        let bytes = sheet(2, 1, 40, png::ColorType::Rgba, false);
+        let mut pack_bytes = Cursor::new(Vec::new());
+        write_sheet_cell_pack(&bytes, 2, 2, &mut pack_bytes).unwrap();
+        let raw = pack_bytes.into_inner();
+
+        // Wrong magic (including legacy GVCELLS1).
+        let mut bad_magic = raw.clone();
+        bad_magic[7] = b'1';
+        assert_eq!(
+            read_cell_pack_table(&mut Cursor::new(&bad_magic), bad_magic.len() as u64),
+            None
+        );
+
+        // Short header, truncated body, and trailing byte.
+        assert_eq!(read_cell_pack_table(&mut Cursor::new(&raw[..19]), 19), None);
+        assert_eq!(
+            read_cell_pack_table(&mut Cursor::new(&raw[..raw.len() - 1]), (raw.len() - 1) as u64),
+            None
+        );
+        let with_trailing = [raw.as_slice(), &[0]].concat();
+        assert_eq!(
+            read_cell_pack_table(&mut Cursor::new(&with_trailing), with_trailing.len() as u64),
+            None
+        );
+
+        // Tampered offset entry.
+        let mut bad_offset = raw.clone();
+        bad_offset[20] ^= 1;
+        assert_eq!(
+            read_cell_pack_table(&mut Cursor::new(&bad_offset), bad_offset.len() as u64),
+            None
+        );
+
+        // Zero compressed length entry.
+        let mut zero_len = raw.clone();
+        zero_len[28..32].fill(0);
+        assert_eq!(
+            read_cell_pack_table(&mut Cursor::new(&zero_len), zero_len.len() as u64),
+            None
+        );
+
+        // Corrupt zstd frame fails on random-access read with PackReadOutcome::Corrupt.
+        let mut bad_zstd = raw.clone();
+        let table = read_cell_pack_table(&mut Cursor::new(&bad_zstd), bad_zstd.len() as u64)
+            .expect("header still valid");
+        let (offset, _) = table.entry(1).unwrap();
+        bad_zstd[offset as usize] ^= 0xFF;
+        let mut req = vec![1];
+        let mut loaded = Vec::new();
+        assert_eq!(
+            read_pack_cells_from(
+                &mut Cursor::new(&bad_zstd),
+                &table,
+                &mut req,
+                "dsprite",
+                &mut loaded
+            ),
+            PackReadOutcome::Corrupt
+        );
+
+        // Empty pack round-trips cleanly.
+        let mut empty = Cursor::new(Vec::new());
+        let (len, empty_table) = write_sheet_cell_pack(&bytes, 0, 2, &mut empty).unwrap();
+        let empty_raw = empty.into_inner();
+        assert_eq!(len, 20);
+        assert_eq!(
+            read_cell_pack_table(&mut Cursor::new(&empty_raw), empty_raw.len() as u64),
+            Some(empty_table)
+        );
+    }
+
+    #[test]
+    fn bmp_cell_matches_gpui_png_render_image_byte_for_byte() {
+        let rgba: Vec<u8> = vec![
+            0, 0, 0, 0, // fully transparent
+            255, 10, 20, 1, // near-transparent, R != B
+            12, 128, 240, 127, // half-transparent
+            200, 100, 50, 255, // opaque
+        ];
+        let bmp = encode_rgba_bmp(&rgba, 2, 2);
+        let mut png = Cursor::new(Vec::new());
+        image::write_buffer_with_format(
+            &mut png,
+            &rgba,
+            2,
+            2,
+            image::ExtendedColorType::Rgba8,
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let bmp_decoded = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+            .unwrap()
+            .to_rgba8();
+        let png_decoded = image::load_from_memory_with_format(&png.into_inner(), image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(bmp_decoded.as_raw(), &rgba);
+        assert_eq!(bmp_decoded.as_raw(), png_decoded.as_raw());
+
+        // Key parser covers sprite/dsprite and rejects non-cell keys.
+        assert_eq!(parse_cell_key("sprite:42"), Some((false, 42)));
+        assert_eq!(parse_cell_key("dsprite:7"), Some((true, 7)));
+        assert_eq!(parse_cell_key("button-sprite:1"), None);
+        assert_eq!(parse_cell_key("emoji:😀"), None);
+        assert_eq!(parse_cell_key("sprite:bad"), None);
+    }
 
     /// The cells as they were cut before the sheets were read in bands: the whole sheet decoded, then cropped.
     fn cut_whole(sheet: &[u8], count: u32, columns: u32) -> Vec<image::RgbaImage> {
@@ -6656,6 +8852,28 @@ mod sheet_tests {
     }
 
     #[test]
+    fn emoji_cell_packs_check_requires_both_packs_and_reflects_removals() {
+        let mut legacy = std::collections::HashSet::new();
+        let mut present = std::collections::HashSet::new();
+        for (url, count, columns, prefix) in super::emoji_sheets() {
+            let v2 = super::cell_pack_url(url, count, columns, prefix);
+            let v1 = legacy_cell_pack_url(url, count, columns, prefix);
+            assert_ne!(v2, v1);
+            legacy.insert(v1);
+            present.insert(v2);
+        }
+        assert!(!super::emoji_cell_packs_present_with(|u| legacy.contains(u)));
+        assert_eq!(present.len(), 2);
+        assert!(super::emoji_cell_packs_present_with(|u| present.contains(u)));
+        let removed = present.iter().next().cloned().unwrap();
+        present.remove(&removed);
+        assert!(
+            !super::emoji_cell_packs_present_with(|u| present.contains(u)),
+            "pruning either pack must stop cell eviction immediately"
+        );
+    }
+
+    #[test]
     fn high_priority_and_immutable_cdn_classification_match_expected_assets() {
         use super::{
             disk_cacheable_raw_image_kind, is_chrome_priority_image, is_high_priority_image,
@@ -6719,5 +8937,200 @@ mod sheet_tests {
         assert!(!is_shop_animated_url(
             "https://cdn.discordapp.com/media/v1/collectibles-shop/12345/static"
         ));
+    }
+
+    #[test]
+    fn picker_images_use_shorter_timeout_and_stay_disk_cacheable() {
+        use crate::net::{
+            IMAGE_PICKER_TIMEOUT, IMAGE_TIMEOUT, disk_cacheable_raw_image_kind,
+            image_fetch_timeout, is_picker_image,
+        };
+        for key in ["gif:123", "gif-category:happy", "gif-col:Favorites"] {
+            assert!(is_picker_image(key));
+            assert_eq!(image_fetch_timeout(key), IMAGE_PICKER_TIMEOUT);
+            assert!(disk_cacheable_raw_image_kind(
+                key,
+                "https://static.klipy.com/ii/abc/tiny.webp"
+            ));
+        }
+        assert_eq!(image_fetch_timeout("attachment:1"), IMAGE_TIMEOUT);
+        assert_eq!(image_fetch_timeout("avatar:1"), IMAGE_TIMEOUT);
+        assert_eq!(image_fetch_timeout("shop:img:1"), IMAGE_TIMEOUT);
+    }
+
+    #[test]
+    fn in_flight_fetches_coalesce_identical_routes_and_clean_up_on_drop() {
+        let inflight = super::InFlightFetches::default();
+        let route = "/users/42/profile?with_mutual_guilds=true";
+        let owner = inflight
+            .join(route, "profile:42".to_owned())
+            .expect("first caller owns the GET");
+        assert!(inflight.join(route, "profile:42".to_owned()).is_none());
+        assert!(inflight.join(route, "shop:profile".to_owned()).is_none());
+        let other = inflight
+            .join("/games?game_ids=1", "game-profile-batch:1".to_owned())
+            .expect("distinct route starts immediately");
+        assert_eq!(
+            owner.finish(),
+            vec!["profile:42".to_owned(), "shop:profile".to_owned()]
+        );
+        // After completion, a new request for the same route owns a fresh GET.
+        assert!(inflight.join(route, "profile:42".to_owned()).is_some());
+        // Dropping without finish cleans up so aborted tasks never wedge a route.
+        drop(other);
+        assert!(
+            inflight
+                .join("/games?game_ids=1", "game-profile-batch:2".to_owned())
+                .is_some()
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod warm_page_replay_tests {
+    use super::{SharedWarm, Update, claim_ahead, newest_page, warm_ahead, warm_pages};
+    use dc_http::Client;
+    use dc_proto::identity::Identity;
+    use dc_proto::secrets::Token;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+
+    /// A server that answers every `GET /channels/<id>/messages?limit=50` with `page` after `delay`, as a recording is
+    /// replayed, and counts the requests (with the paths it saw).
+    pub(crate) async fn serve_page(
+        page: Value,
+        delay: Duration,
+    ) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (counted, seen) = (count.clone(), paths.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (page, counted, seen) = (page.clone(), counted.clone(), seen.clone());
+                tokio::spawn(async move {
+                    let mut buffer = [0_u8; 4096];
+                    loop {
+                        let mut head = Vec::new();
+                        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                            match stream.read(&mut buffer).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => head.extend_from_slice(&buffer[..read]),
+                            }
+                        }
+                        let line = String::from_utf8_lossy(&head)
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                        if path.contains("/messages") {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                        }
+                        seen.lock().unwrap().push(path);
+                        tokio::time::sleep(delay).await;
+                        let body = page.to_string();
+                        let answer = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(answer.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (origin, count, paths)
+    }
+
+    pub(crate) fn client(origin: &str) -> Arc<Client> {
+        Arc::new(
+            Client::new(Token::new("fixture"), Identity::new())
+                .unwrap()
+                .with_api_base(origin.to_owned()),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_press_and_the_open_after_it_send_one_request() {
+        let page = json!([{"id": "101", "channel_id": "10", "content": "newest"}]);
+        let (origin, count, paths) = serve_page(page.clone(), Duration::from_millis(250)).await;
+        let client = client(&origin);
+        let warm: SharedWarm = Arc::default();
+        let (updates, mut received) = mpsc::unbounded_channel();
+        // The row is pressed: the page is asked for.
+        warm_ahead(&warm, client.clone(), 10, updates.clone());
+        // A second press (or the pointer resting on the row) asks nothing more.
+        warm_ahead(&warm, client.clone(), 10, updates.clone());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // The click lands: the open's load waits for the answer on its way.
+        assert!(claim_ahead(&warm, &client, 10, &updates));
+        let update = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .expect("the page lands")
+            .unwrap();
+        let Update::Messages {
+            channel,
+            page: landed,
+            started_ms,
+        } = update
+        else {
+            panic!("a page of messages");
+        };
+        assert_eq!((channel, &landed), (10, &page));
+        assert!(started_ms > 0);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        // The same request an open sends.
+        assert_eq!(
+            paths.lock().unwrap().as_slice(),
+            ["/channels/10/messages?limit=50"]
+        );
+        // Delivered once: the next load of the channel asks the server.
+        assert!(!claim_ahead(&warm, &client, 10, &updates));
+    }
+
+    #[tokio::test]
+    async fn a_page_that_landed_before_the_click_is_drawn_without_a_request() {
+        let page = json!([{"id": "7", "channel_id": "20"}]);
+        let (origin, count, _) = serve_page(page.clone(), Duration::from_millis(10)).await;
+        let client = client(&origin);
+        let warm: SharedWarm = Arc::default();
+        let (updates, mut received) = mpsc::unbounded_channel();
+        warm_ahead(&warm, client.clone(), 20, updates.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Nothing reached the view while the channel was only hovered.
+        assert!(received.try_recv().is_err());
+        assert!(claim_ahead(&warm, &client, 20, &updates));
+        let Ok(Update::Messages { page: landed, .. }) = received.try_recv() else {
+            panic!("delivered at the click");
+        };
+        assert_eq!(landed, page);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_page_held_through_an_edit_is_not_drawn_and_the_open_asks_the_server() {
+        let page = json!([{"id": "7", "channel_id": "30"}]);
+        let (origin, count, _) = serve_page(page, Duration::from_millis(10)).await;
+        let client = client(&origin);
+        let warm: SharedWarm = Arc::default();
+        let (updates, mut received) = mpsc::unbounded_channel();
+        warm_ahead(&warm, client.clone(), 30, updates.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        warm.lock().unwrap().stale(30);
+        // The open's own request goes out (`LoadMessages`), and the held page is never delivered.
+        assert!(!claim_ahead(&warm, &client, 30, &updates));
+        assert!(received.try_recv().is_err());
+        let (page, _) = newest_page(&client, 30).await.expect("the open's page");
+        assert_eq!(page, json!([{"id": "7", "channel_id": "30"}]));
+        assert!(received.try_recv().is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(warm_pages::makes_page_stale("MESSAGE_UPDATE"));
     }
 }

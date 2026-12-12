@@ -207,6 +207,8 @@ pub(super) struct FullProfile {
     pub(super) bot_tab: super::profile_bot::BotTab,
     /// Restricted blocked/ignored profile gate dismissed for this open (`ip` of module 148540).
     pub(super) restricted_revealed: bool,
+    pub(super) body_scroll: gpui::ScrollHandle,
+    pub(super) panel_scroll: gpui::ScrollHandle,
     _events: Subscription,
 }
 
@@ -914,44 +916,6 @@ fn wishlist_is_private(profile_body: Option<&Value>, list: Option<&Value>) -> bo
         .is_some_and(check_val)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CustomStatus {
-    text: Option<String>,
-    emoji_name: Option<String>,
-    emoji_id: Option<String>,
-    emoji_animated: bool,
-}
-
-fn parse_custom_status(activities: &[Value]) -> Option<CustomStatus> {
-    let activity = activities
-        .iter()
-        .find(|entry| entry["type"].as_u64() == Some(4))?;
-    let text = activity["state"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let emoji = &activity["emoji"];
-    let emoji_id = emoji["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let emoji_name = emoji["name"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let emoji_animated = emoji["animated"] == true;
-    if text.is_none() && emoji_id.is_none() && emoji_name.is_none() {
-        return None;
-    }
-    Some(CustomStatus {
-        text,
-        emoji_name,
-        emoji_id,
-        emoji_animated,
-    })
-}
-
 impl Root {
     /// Module 927071 `onOpenAvatar` (`"read-only"` only) through module 718019: the 120px avatar is a button
     /// that shows the picture in the media viewer (module 305385: `getAvatarURL(guildId, 1024, !reducedMotion)` drawn
@@ -1272,10 +1236,10 @@ impl Root {
             let style = crate::editor::EditorStyle {
                 size: 14.,
                 line_height: 18.,
-                text: note_palette.text,
-                placeholder: note_palette.text,
+                text: note_palette.text.into(),
+                placeholder: note_palette.text.into(),
                 placeholder_italic: true,
-                caret: note_palette.text,
+                caret: note_palette.text.into(),
                 ..super::editor_style()
             };
             let mut editor = Editor::new(style, cx);
@@ -1310,6 +1274,8 @@ impl Root {
             board_expanded: std::collections::HashSet::new(),
             bot_tab: super::profile_bot::BotTab::Info,
             restricted_revealed: false,
+            body_scroll: gpui::ScrollHandle::new(),
+            panel_scroll: gpui::ScrollHandle::new(),
             _events: events,
         });
         // The bot modal (`e8` of module 148540) has no activity tab, so an app's outbox is not read.
@@ -1710,21 +1676,15 @@ impl Root {
             } else {
                 format!("custom-animated:{eid}")
             };
-            return Some(
-                if let Some(pic) = self
-                    .images
-                    .get(&key)
-                    .or_else(|| self.images.get(&fallback))
-                    .cloned()
-                {
-                    img(pic).size(px(size)).flex_none().into_any_element()
-                } else {
-                    self.images.want(key, url);
-                    div().size(px(size)).flex_none().into_any_element()
-                },
-            );
+            let pic = resolve_status_emoji(&self.images, key, url, &fallback);
+            return Some(if let Some(pic) = pic {
+                img(pic).size(px(size)).flex_none().into_any_element()
+            } else {
+                div().size(px(size)).flex_none().into_any_element()
+            });
         }
-        let ename = name?;
+        let name = name?;
+        let ename = dc_tokens::emoji_by_name(name).map_or(name, |emoji| emoji.surrogates);
         let Some(file) = dc_tokens::emoji_file(ename) else {
             return Some(characters(ename));
         };
@@ -1762,12 +1722,7 @@ impl Root {
         let strong: Hsla = palette.token("--text-strong").into();
         let default: Hsla = palette.token("--text-default").into();
         let subtle: Hsla = palette.token("--text-subtle").into();
-        let status = self
-            .stores
-            .presence
-            .get(user, guild)
-            .or_else(|| self.stores.presence.get(user, None))
-            .and_then(|presence| parse_custom_status(&presence.activities));
+        let status = self.resolve_custom_status_in(user, guild);
         if status.is_none() && !me {
             return None;
         }
@@ -1833,19 +1788,18 @@ impl Root {
                 }))
                 .into_any_element(),
             Some(status) => {
-                let emoji_only = status.text.is_none();
+                let emoji_only = status.text.is_empty();
+                // `statusEmoji_rmCN9_`: 32px alone, 16px and a 4px margin before the text.
                 let emoji_px = if emoji_only { 32. } else { 16. };
                 let emoji_el = self.status_emoji(
                     status.emoji_id.as_deref(),
                     status.emoji_name.as_deref(),
-                    status.emoji_animated,
+                    status.animated,
                     emoji_px,
                     cx,
                 );
                 let body = div()
-                    .id(SharedString::from(format!(
-                        "full-profile-status-bubble-{user}"
-                    )))
+                    .id(SharedString::from(format!("{parity}-{user}")))
                     .relative()
                     .rounded(px(16.))
                     .bg(bubble_bg)
@@ -1860,9 +1814,10 @@ impl Root {
                                 .justify_center()
                                 .children(emoji_el)
                         } else {
-                            let text = status.text.clone().unwrap_or_default();
+                            let text = status.text;
                             let line = || {
                                 div()
+                                    .cursor_text()
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_color(default)
@@ -1910,10 +1865,8 @@ impl Root {
                         }
                     })
                     .when(me, |d| {
-                        d.cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_custom_status(window, cx);
-                            }))
+                        d.group("profile-custom-status")
+                            .child(self.custom_status_actions("profile-custom-status", palette, cx))
                     });
                 body.into_any_element()
             }
@@ -1935,7 +1888,7 @@ impl Root {
 
     /// The Connections section's list (`t5` of module 927071, `container_O2KI4e` / `connectionList_O2KI4e`: a column,
     /// 16px apart): one `t2` row per connection.
-    fn full_profile_connections(
+    pub(in crate::ui) fn full_profile_connections(
         &self,
         user: Id,
         body: Option<&Value>,
@@ -2004,12 +1957,6 @@ impl Root {
                 let (account_kind, account_id) = (account.kind.clone(), account.id.clone());
                 let name: AnyElement = match account.url.clone() {
                     Some(url) => {
-                        let label = format!(
-                            "{}, {}, {}",
-                            account.platform_name,
-                            account.name,
-                            dc_intl::t!("q5jLJB")
-                        );
                         div()
                             .id(SharedString::from(format!(
                                 "full-profile-conn-name-{user}-{index}"
@@ -2034,7 +1981,7 @@ impl Root {
                                 if this.open_in_app_account(&account_kind, &account_id, cx) {
                                     return;
                                 }
-                                this.follow_link(&url, &label, cx);
+                                this.follow_untrusted_link(&url, cx);
                             }))
                             .into_any_element()
                     }
@@ -2670,7 +2617,7 @@ impl Root {
         }
 
         let is_private = me && wishlist_is_private(profile_body.as_ref(), list.as_ref());
-        let card_bg = palette.token("--user-profile-overlay-background");
+        let card_bg = palette.wishlist_tile_background("--background-surface-highest");
         let heart_bg = palette.token("--background-surface-highest");
         let shop_loaded = self.shop.wishlist_id.is_some() || !self.shop.wishlist.is_empty();
         let mut cards = Vec::with_capacity(entries.len());
@@ -2678,105 +2625,98 @@ impl Root {
             let sku = sku.clone();
             let is_owned = *is_owned;
             let preview = self.editor_wishlist_preview(&sku, 133., window, cx);
-            let wishlisted = if shop_loaded {
-                self.shop_is_wishlisted(&sku)
-            } else {
-                me
-            };
             let group_name = SharedString::from(format!("full-profile-wl-grp-{sku}"));
-            let heart_tip = if wishlisted {
-                dc_intl::t!("19b82d")
-            } else {
-                dc_intl::t!("Hcgz2S")
-            };
-            let sku_heart = sku.clone();
-            let heart_btn = self.with_tip(
-                format!("full-profile-wl-heart-tip-{sku}"),
-                super::tooltip::Tip::text(heart_tip, super::tooltip::Side::Top).after(300),
+            let heart_overlay = me.then(|| {
+                let wishlisted = if shop_loaded {
+                    self.shop_is_wishlisted(&sku)
+                } else {
+                    true
+                };
+                let heart_tip = if wishlisted {
+                    dc_intl::t!("19b82d")
+                } else {
+                    dc_intl::t!("Hcgz2S")
+                };
+                let sku_heart = sku.clone();
+                let heart_btn = self.with_tip(
+                    format!("full-profile-wl-heart-tip-{sku}"),
+                    super::tooltip::Tip::text(heart_tip, super::tooltip::Side::Top).after(300),
+                    div()
+                        .id(SharedString::from(format!("full-profile-wl-heart-{sku}")))
+                        .size(px(32.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(heart_bg)
+                        .hover(move |s| s.bg(secondary_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path(if wishlisted {
+                                    "icons/shop_heart_card.svg"
+                                } else {
+                                    "icons/shop_heart.svg"
+                                })
+                                .size(px(16.))
+                                .text_color(if wishlisted {
+                                    color("--status-danger")
+                                } else {
+                                    secondary_fg
+                                }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.shop_wishlist_toggle(&sku_heart, cx);
+                        })),
+                    cx,
+                );
                 div()
-                    .id(SharedString::from(format!("full-profile-wl-heart-{sku}")))
-                    .size(px(32.))
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .opacity(0.)
+                    .group_hover(group_name.clone(), |s| s.opacity(1.))
+                    .child(heart_btn)
+            });
+            let show_details_cta = me || is_owned;
+            let cta_btn = show_details_cta.then(|| {
+                let sku_cta = sku.clone();
+                div()
+                    .id(SharedString::from(format!("full-profile-wl-cta-{sku}")))
+                    .absolute()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .bottom(px(8.))
+                    .h(px(32.))
                     .rounded(px(8.))
-                    .border_1()
-                    .border_color(border)
-                    .bg(heart_bg)
-                    .hover(move |s| s.bg(secondary_hover))
+                    .bg(primary_bg)
+                    .hover(move |s| s.bg(primary_hover))
+                    .active(move |s| s.bg(primary_active))
                     .cursor_pointer()
+                    .opacity(0.)
+                    .group_hover(group_name.clone(), |s| s.opacity(1.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(
-                        svg()
-                            .path(if wishlisted {
-                                "icons/shop_heart_card.svg"
-                            } else {
-                                "icons/shop_heart.svg"
-                            })
-                            .size(px(16.))
-                            .text_color(if wishlisted {
-                                color("--status-danger")
-                            } else {
-                                secondary_fg
-                            }),
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(primary_fg)
+                            .child(dc_intl::t!("FdGl5A")),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.shop_wishlist_toggle(&sku_heart, cx);
-                    })),
-                cx,
-            );
-            let gift_cta = !me && !is_owned;
-            let sku_cta = sku.clone();
-            let cta_btn = div()
-                .id(SharedString::from(format!("full-profile-wl-cta-{sku}")))
-                .absolute()
-                .left(px(8.))
-                .right(px(8.))
-                .bottom(px(8.))
-                .h(px(32.))
-                .rounded(px(8.))
-                .bg(primary_bg)
-                .hover(move |s| s.bg(primary_hover))
-                .active(move |s| s.bg(primary_active))
-                .cursor_pointer()
-                .opacity(0.)
-                .group_hover(group_name.clone(), |s| s.opacity(1.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(4.))
-                .when(gift_cta, |d| {
-                    d.child(
-                        svg()
-                            .path("icons/shop_gift.svg")
-                            .size(px(14.))
-                            .flex_none()
-                            .text_color(primary_fg),
-                    )
-                })
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .font_weight(FontWeight(500.))
-                        .text_color(primary_fg)
-                        .child(if gift_cta {
-                            dc_intl::t!("ilhtIa")
-                        } else {
-                            dc_intl::t!("FdGl5A")
-                        }),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.full_profile = None;
-                    if gift_cta {
-                        this.shop_open_gift(&sku_cta, Some(user), cx);
-                    } else {
+                        this.full_profile = None;
                         this.shop_open_product(&sku_cta, cx);
-                    }
-                }));
+                    }))
+            });
             let sku_card = sku.clone();
             cards.push(
                 div()
@@ -2804,7 +2744,7 @@ impl Root {
                             div()
                                 .absolute()
                                 .inset_0()
-                                .group_hover(group_name.clone(), |s| s.opacity(0.))
+                                .group_hover(group_name, |s| s.opacity(0.))
                                 .flex()
                                 .flex_col()
                                 .items_center()
@@ -2835,18 +2775,15 @@ impl Root {
                                 ),
                         )
                     })
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(8.))
-                            .right(px(8.))
-                            .opacity(0.)
-                            .group_hover(group_name, |s| s.opacity(1.))
-                            .child(heart_btn),
-                    )
-                    .child(cta_btn)
+                    .children(heart_overlay)
+                    .children(cta_btn)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.shop_open_product(&sku_card, cx);
+                        if show_details_cta {
+                            this.shop_open_product(&sku_card, cx);
+                        } else {
+                            this.full_profile = None;
+                            this.shop_open_wishlist_gift(&sku_card, user, cx);
+                        }
                     }))
                     .into_any_element(),
             );
@@ -3028,6 +2965,35 @@ impl Root {
             )
     }
 
+    fn full_profile_user(&self, user: Id) -> dc_state::User {
+        if let Some(known) = self.stores.users.get(&user) {
+            return known.clone();
+        }
+        if let Some(body) = self.fetched.get(&format!("profile:{user}"))
+            && let Some(parsed) = dc_state::User::from_value(&body["user"])
+        {
+            return parsed;
+        }
+        for (key, body) in &self.fetched {
+            if key.starts_with("profile:")
+                && let Some(friends) = body["mutual_friends"].as_array()
+            {
+                for entry in friends {
+                    if let Some(parsed) = super::dm_profile::mutual_user(entry)
+                        && parsed.id == user
+                    {
+                        return parsed;
+                    }
+                }
+            }
+        }
+        dc_state::User {
+            id: user,
+            username: user.to_string(),
+            ..dc_state::User::default()
+        }
+    }
+
     pub(super) fn full_profile_modal(
         &mut self,
         window: &mut Window,
@@ -3035,8 +3001,10 @@ impl Root {
     ) -> Option<AnyElement> {
         // `iN` of module 148540: restricted blocked/ignored profile -> `ip`, non-user bot -> `is`, app bot -> `e8`,
         // regular user -> `ig` (`UserProfileModalV2`).
-        if let Some(open) = self.full_profile.as_ref() {
-            let open_user = open.user;
+        let open_user = self.full_profile.as_ref()?.user;
+        let resolved_user = self.full_profile_user(open_user);
+        {
+            let open = self.full_profile.as_ref()?;
             let revealed = open.restricted_revealed;
             let is_restricted = !revealed
                 && (self.is_blocked(open_user) || self.stores.is_ignored(open_user))
@@ -3044,13 +3012,11 @@ impl Root {
             if is_restricted {
                 return self.restricted_profile_modal(window, cx);
             }
-            if let Some(user) = self.stores.users.get(&open_user) {
-                if user.non_user_bot() {
-                    return self.non_user_bot_modal(window, cx);
-                }
-                if super::profile_bot::app_bot(user) {
-                    return self.bot_profile_modal(window, cx);
-                }
+            if resolved_user.non_user_bot() {
+                return self.non_user_bot_modal(window, cx);
+            }
+            if super::profile_bot::app_bot(&resolved_user) {
+                return self.bot_profile_modal(window, cx);
             }
         }
         let (open_user, open_guild, open_tab, explicit, note_entity) = {
@@ -3072,10 +3038,10 @@ impl Root {
             editor.set_style(EditorStyle {
                 size: 14.,
                 line_height: 18.,
-                text: default,
-                placeholder,
+                text: default.into(),
+                placeholder: placeholder.into(),
                 placeholder_italic: true,
-                caret: default,
+                caret: default.into(),
                 ..super::editor_style()
             });
         });
@@ -3119,7 +3085,9 @@ impl Root {
         let wishlist_panel = (tab == Tab::Wishlist)
             .then(|| self.full_profile_wishlist(open_user, me, &palette, window, cx));
         let open = self.full_profile.as_ref()?;
-        let user = self.stores.users.get(&open.user)?.clone();
+        let body_scroll = open.body_scroll.clone();
+        let panel_scroll = open.panel_scroll.clone();
+        let user = resolved_user;
         let id = user.id;
         let body = self.fetched.get(&format!("profile:{id}"));
         let light_theme = palette.theme.is_some_and(|t| t.light());
@@ -3267,8 +3235,6 @@ impl Root {
                     .child(self.modal_avatar_button(&user, open_guild, &presence, !me, cx)),
             )
             .children(status_bubble);
-        let platform = self.platform_icons(id, super::plugin_hooks::PlatformPlace::Profile, cx);
-        let has_platform = platform.is_some();
         let has_pronouns = pronouns.is_some();
         let has_tag = user.tag.is_some() && !super::plugin_hooks::declutter::hides_clan_tag();
         let names = div()
@@ -3304,11 +3270,7 @@ impl Root {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_x(px(if has_pronouns || has_platform || has_tag {
-                        6.
-                    } else {
-                        9.33
-                    }))
+                    .gap_x(px(if has_pronouns || has_tag { 6. } else { 9.33 }))
                     .gap_y(px(2.))
                     .text_size(px(14.))
                     .line_height(px(18.))
@@ -3322,10 +3284,6 @@ impl Root {
                             cx,
                         )
                     })
-                    .when_some(platform, |this, icons| {
-                        this.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                            .child(icons)
-                    })
                     .when_some(pronouns, |this, pronouns| {
                         let tip = super::tooltip::Tip::text(
                             dc_intl::t!("GI2A8C"),
@@ -3336,9 +3294,14 @@ impl Root {
                             .id(SharedString::from(format!("full-profile-pronouns-{id}")))
                             .mr(px(2.))
                             .child(pronouns);
-                        this.when(!has_platform, |row| {
-                            row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                        })
+                        this.child(
+                            div()
+                                .mx(px(1.))
+                                .flex_none()
+                                .size(px(4.))
+                                .rounded_full()
+                                .bg(default),
+                        )
                         .child(self.with_tip(
                             format!("full-profile-pronouns-tip-{id}"),
                             tip,
@@ -3427,7 +3390,7 @@ impl Root {
                             .child(dc_intl::t!("w5uwoI")),
                     )
                     .on_click(
-                        cx.listener(move |this, _, _, cx| this.set_relationship(id, Some(0), cx)),
+                        cx.listener(move |this, _, _, cx| this.add_friend(id, super::relationship_write::location::USER_PROFILE_MODAL_V2, cx)),
                     )
                     .into_any_element(),
             ),
@@ -3637,13 +3600,12 @@ impl Root {
             // 240,160 is the card's 208,80 plus 32 and 80).
             .bg(card_bg)
             .children(palette.card_backdrop(140.))
-            .shadow(vec![gpui::BoxShadow {
-                color: hsla(0., 0., 0., 0.16),
-                offset: gpui::point(px(0.), px(4.)),
-                blur_radius: px(8.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .shadow(vec![super::shadow_medium_in(
+                palette.theme.as_ref().map_or(
+                    super::theme() == dc_tokens::Theme::Light,
+                    super::profile_theme::ProfileTheme::light,
+                ),
+            )])
             .child(
                 div()
                     .relative()
@@ -3653,20 +3615,25 @@ impl Root {
                     .child(header)
                     .child(
                         div()
-                            .id("full-profile-body")
+                            .relative()
                             .flex_1()
                             .min_h(px(0.))
-                            .overflow_y_scroll()
                             .mt(px(-4.))
-                            .pt(px(4.))
-                            .pl(px(32.))
-                            // `profileBody` pads 24 and keeps a stable 8px gutter for its thin scrollbar.
-                            .pr(px(32.))
-                            .pb(px(32.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(24.))
-                            .child(names)
+                            .child(
+                                div()
+                                    .id("full-profile-body")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&body_scroll)
+                                    .pt(px(4.))
+                                    .pl(px(32.))
+                                    // `profileBody` pads 24 and keeps a stable 8px gutter for its thin scrollbar.
+                                    .pr(px(32.))
+                                    .pb(px(32.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(24.))
+                                    .child(names)
                             .when(private_profile, |this| {
                                 this.child(super::profile_board::private_notice(
                                     &private_name,
@@ -3728,6 +3695,9 @@ impl Root {
                                 strong.into(),
                                 cx,
                             )),
+                            )
+                            // `profileBody_s3DB6Y` (`95362.Ip` with `fade: true`, `thin_tqapBM fade_tqapBM`).
+                            .child(super::scrollbar::thin_vertical_fade(body_scroll)),
                     ),
             )
             .children(effect);
@@ -3760,6 +3730,7 @@ impl Root {
                     if let Some(open) = this.full_profile.as_mut() {
                         open.tab = which;
                         open.explicit = true;
+                        open.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
                     }
                     cx.notify();
                 }))
@@ -3880,8 +3851,7 @@ impl Root {
                     }
                     let status = self
                         .stores
-                        .presences
-                        .get(&friend.id)
+                        .known_status(friend.id)
                         .cloned()
                         .unwrap_or_else(|| "offline".to_owned());
                     let mobile = super::plugin_hooks::mobile_status(
@@ -3897,6 +3867,7 @@ impl Root {
                         .child(super::status_dot_40_mobile(&status, mobile, dot_cutout))
                         .into_any_element();
                     let friend_id = friend.id;
+                    let friend_user = friend.clone();
                     let tag = friend.tag.clone();
                     // Module 503062: "{name}, {presence}, view profile" (no presence for a bot that is not a user).
                     let label = mutual_friend_label(
@@ -3922,6 +3893,7 @@ impl Root {
                             .map(|tag| self.profile_server_tag_pill(tag, &palette)),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.stores.users.entry(friend_id).or_insert_with(|| friend_user.clone());
                         this.open_full_profile(friend_id, window, cx);
                     }))
                     .on_mouse_down(
@@ -4010,13 +3982,21 @@ impl Root {
             .child(
                 // `tabBarPanel_y4ZEM5` starts 2px above the tab line's bottom.
                 div()
-                    .id("full-profile-panel")
+                    .relative()
                     .mt(px(-2.))
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .pb(px(16.))
-                    .child(panel),
+                    .child(
+                        div()
+                            .id("full-profile-panel")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&panel_scroll)
+                            .pb(px(16.))
+                            .child(panel),
+                    )
+                    // `tabPanelScroller_y4ZEM5` (`95362.Ip` with `fade: true`, `thin_tqapBM fade_tqapBM`).
+                    .child(super::scrollbar::thin_vertical_fade(panel_scroll)),
             );
         let modal_bg = palette
             .theme
@@ -4271,13 +4251,29 @@ fn full_profile_modal_geometry(vw: f32, vh: f32) -> ModalGeometry {
     }
 }
 
+/// Returns the primary custom status emoji if cached; otherwise queues a `want` request for it and falls back to
+/// the alternate static/animated key while it loads (so a cached static `custom:{id}` never suppresses eviction
+/// recovery for `custom-animated:{id}`).
+pub(super) fn resolve_status_emoji(
+    images: &super::image_retry::Images,
+    key: String,
+    url: String,
+    fallback: &str,
+) -> Option<std::sync::Arc<gpui::Image>> {
+    if let Some(primary) = images.get(&key).cloned() {
+        return Some(primary);
+    }
+    images.want(key, url);
+    images.get(fallback).cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ConnectionMeta, STEAM_DOTA2_ICON, STEAM_TF2_ICON, Tab, activity_empty_text,
         connection_metadata, full_profile_modal_geometry, initial_tab, mutual_counts,
         mutual_empty_text, mutual_friend_label, mutual_friends_label, mutual_servers_label,
-        parse_connected_accounts, parse_custom_status, profile_date, profile_route, profile_tabs,
+        parse_connected_accounts, profile_date, profile_route, profile_tabs,
         should_apply_guild_member, status_label, wishlist_is_private,
     };
 
@@ -4560,21 +4556,6 @@ mod tests {
         assert_eq!(custom.len(), 3);
         assert_eq!(custom[1], tag("Pro Tier"));
         assert_eq!(custom[2], text("42 Wins"));
-    }
-
-    #[test]
-    fn custom_status_extracts_emoji_only_and_text_states() {
-        let activities = vec![
-            json!({"type": 0, "name": "Hades"}),
-            json!({"type": 4, "state": "shipping features", "emoji": {"name": "🚀"}}),
-        ];
-        let status = parse_custom_status(&activities).unwrap();
-        assert_eq!(status.text.as_deref(), Some("shipping features"));
-        assert_eq!(status.emoji_name.as_deref(), Some("🚀"));
-        assert_eq!(
-            parse_custom_status(&[json!({"type": 4, "state": "   "})]),
-            None
-        );
     }
 
     #[test]

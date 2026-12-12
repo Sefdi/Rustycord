@@ -1798,7 +1798,19 @@ pub(crate) fn connection_debug_from_rtc_stats(
                 outbound: outbound_streams_from_stats(&s.outbound, false, true, s.connected, false),
                 inbound: inbound_map_from_stats(&s.inbound, &[], fallback.me),
                 camera: None,
-                screenshare: None,
+                screenshare: s.screenshare.as_ref().map(|ss| {
+                    let mut map = BTreeMap::new();
+                    map.insert(
+                        "screenshareFrames".to_owned(),
+                        StatValue::Uint(ss.screenshare_frames),
+                    );
+                    map.insert("hdrFrames".to_owned(), StatValue::Uint(ss.hdr_frames));
+                    map.insert(
+                        "hdrFramesCapable".to_owned(),
+                        StatValue::Bool(ss.hdr_capable),
+                    );
+                    map
+                }),
                 clips: None,
             }
         })
@@ -2046,6 +2058,7 @@ impl Render for RtcDebugWindow {
 
         let sidebar = render_sidebar(&entries, &active_section);
         let content = root_entity.update(cx, |root, _| {
+            root.video.debug_preview.set(None);
             render_active_section(
                 root,
                 &data,
@@ -2679,10 +2692,13 @@ fn render_rtp_section(
                 ContextKind::Default => dc_voice::VideoSource::Camera,
                 ContextKind::Stream => dc_voice::VideoSource::Stream(uid),
             };
-            let image = root.video.images.image(&(uid, source)).cloned();
-            if image.is_none() && stream_id.is_none() {
+            let key = (uid, source);
+            let image = root.video.images.image(&key).cloned();
+            if image.is_none() && stream_id.is_none() && !root.video_has_picture(&key) {
                 return None;
             }
+            root.video.debug_preview.set(Some(key));
+            root.video_shown_unmasked(key, super::super::video_tiles::Shown::Whole);
             let inner: AnyElement = match image {
                 Some(render_img) => img(render_img).size_full().into_any_element(),
                 None => div()
@@ -3361,6 +3377,11 @@ mod tests {
                 owner_id: 42,
                 sending: true,
                 connected: true,
+                screenshare: Some(dc_voice::rtc_stats::ScreenshareStats {
+                    screenshare_frames: 120,
+                    hdr_frames: 90,
+                    hdr_capable: true,
+                }),
                 transport: dc_voice::rtc_stats::TransportStats {
                     hostname: Some("ams01.discord.media".into()),
                     local_address: Some("192.168.1.44:50001".into()),
@@ -3402,6 +3423,10 @@ mod tests {
                 .and_then(|st| st.local_address.as_deref()),
             Some("192.168.1.44:50001")
         );
+        let screen = streams[0].screenshare.as_ref().expect("screenshare stats");
+        assert_eq!(screen.get("screenshareFrames"), Some(&StatValue::Uint(120)));
+        assert_eq!(screen.get("hdrFrames"), Some(&StatValue::Uint(90)));
+        assert_eq!(screen.get("hdrFramesCapable"), Some(&StatValue::Bool(true)));
 
         let (safe_def, safe_streams) = connection_debug_from_rtc_stats(&snap, &fallback, true);
         assert_eq!(

@@ -112,6 +112,15 @@ impl Stickers {
     pub(crate) fn has_staged(&self) -> bool {
         self.staged.is_some()
     }
+
+    /// The sticker waiting in the composer, without taking it.
+    pub(crate) fn staged(&self) -> Option<Id> {
+        self.staged
+    }
+
+    pub(super) fn clear_picker(&mut self) {
+        self.picker = None;
+    }
 }
 
 /// Module 378058 `zg`: the picture's address for a sticker.
@@ -244,6 +253,12 @@ fn row_in_view(row: usize, visible: &std::ops::Range<usize>) -> bool {
     row + ROWS_BEYOND >= visible.start && row < visible.end + ROWS_BEYOND
 }
 
+/// Whether row `row` is strictly visible in the viewport (rows in the `ROWS_BEYOND` buffer show stills only so
+/// off-screen rows do not download or prepare Lottie animation ASTs).
+fn row_animates(row: usize, visible: &std::ops::Range<usize>) -> bool {
+    visible.contains(&row)
+}
+
 fn row_height(row: &StickerRow) -> f32 {
     match row {
         StickerRow::Heading(_) => HEADING,
@@ -289,7 +304,7 @@ impl Root {
         SendContext {
             signed_in: self.stores.me().is_some(),
             everywhere: self
-                .premium()
+                .account_premium()
                 .has(dc_state::premium::Feature::StickersEverywhere),
             channel_guild: self.guild,
             external,
@@ -302,7 +317,11 @@ impl Root {
     }
 
     fn sticker_sendability(&self, sticker: &Sticker) -> Sendability {
-        self.sticker_context().sendability(
+        // FakeNitro's sticker bypass: the picker stops locking other servers' stickers, and `preSend` fakes the ones
+        // the account may not really send (`plugin_hooks/fake_nitro.rs`).
+        super::plugin_hooks::fake_nitro::sticker_sendability(
+            super::plugin_hooks::fake_nitro::sticker_bypass(),
+            self.sticker_context(),
             sticker,
             |guild| {
                 self.stores
@@ -470,7 +489,7 @@ impl Root {
 
     /// The pack list arrived (`STICKER_PACKS_FETCH_SUCCESS`).
     pub(super) fn sticker_packs_fetched(&mut self, cx: &mut Context<Self>) {
-        if let Some(body) = self.fetched.get(PACKS_KEY).cloned() {
+        if let Some(body) = self.fetched.remove(PACKS_KEY) {
             self.stores.stickers.set_packs(&body);
         }
         if self.sticker_ui.picker.is_some() {
@@ -572,7 +591,7 @@ impl Root {
         picker.categories = categories;
         picker.list.reset(picker.rows.len());
         picker.visible = 0..VISIBLE_ROWS;
-        self.request_row_art(0..14);
+        self.request_row_art(0..7);
         cx.notify();
     }
 
@@ -758,11 +777,27 @@ impl Root {
         {
             self.sticker_ui.staged = Some(id);
         } else {
-            let reply = self
-                .replying
-                .take()
-                .map(|message| (self.guild, message.id, self.reply_ping));
-            self.start_local_sticker(channel, reply, id);
+            let reply = self.take_picker_reply(channel);
+            // FakeNitro's `preSend`: a sticker the account may not send goes out as its CDN link
+            // (`plugin_hooks/fake_nitro.rs`), which this click would otherwise skip.
+            match self.fake_nitro_sticker_link(id) {
+                // An animated (APNG) sticker goes out as a GIF upload, which needs `ATTACH_FILES`.
+                Some(_) if self.fake_nitro_apng(id) => {
+                    if self.fake_nitro_can_attach() {
+                        self.fake_nitro_send_apng(channel, id, String::new(), Vec::new(), reply);
+                    } else {
+                        self.destructive =
+                            Some(super::destructive::Pending::fake_nitro_no_attach());
+                    }
+                }
+                Some(link) if self.fake_nitro_embed_blocked() => {
+                    self.destructive = Some(super::destructive::Pending::fake_nitro_sticker(
+                        channel, link, reply,
+                    ));
+                }
+                Some(link) => self.start_local_send(channel, link, Vec::new(), reply, Vec::new()),
+                None => self.start_local_sticker(channel, reply, id),
+            }
             // `STICKER_TRACK_USAGE`.
             self.stores.stickers.track(&[id], super::picker::now_ms());
         }
@@ -1102,14 +1137,28 @@ impl Root {
                 let everywhere = crate::perf::legacy("picker");
                 #[cfg(not(feature = "capture"))]
                 let everywhere = false;
-                let in_view = everywhere
-                    || self
-                        .sticker_ui
+                let (in_view, strictly_visible) = if everywhere {
+                    (true, true)
+                } else {
+                    self.sticker_ui
                         .picker
                         .as_ref()
-                        .is_none_or(|picker| row_in_view(row, &picker.visible));
+                        .map_or((true, true), |picker| {
+                            (
+                                row_in_view(row, &picker.visible),
+                                row_animates(row, &picker.visible),
+                            )
+                        })
+                };
                 let picture = if in_view {
-                    self.sticker_art(sticker.id, sticker.format(), 96., inspected, false, cx)
+                    self.sticker_art(
+                        sticker.id,
+                        sticker.format(),
+                        96.,
+                        inspected,
+                        !strictly_visible,
+                        cx,
+                    )
                 } else {
                     None
                 };
@@ -1326,7 +1375,9 @@ impl Root {
             .w(px(48.))
             .h_full()
             .flex_none()
-            .bg(color("--background-base-lower"))
+            .bg(super::settings::client_theme::solid(
+                "--background-base-lower",
+            ))
             .overflow_y_scroll()
             .p(px(8.))
             .flex()
@@ -1359,7 +1410,9 @@ impl Root {
             .h(px(48.))
             .flex_none()
             .px(px(16.))
-            .bg(color("--background-base-lower"))
+            .bg(super::settings::client_theme::solid(
+                "--background-base-lower",
+            ))
             .border_t_1()
             .border_color(color("--border-normal"))
             .flex()
@@ -1542,6 +1595,21 @@ impl Root {
         let Some(picker) = self.sticker_ui.picker.as_ref() else {
             return div().into_any_element();
         };
+        // `t3` of module 1554: the tab is a spinner until the packs arrive (and the view once they have, or after a
+        // failed read, which draws its empty state).
+        if !self.stores.stickers.has_loaded_packs()
+            && !self.fetch_failures.contains_key(super::stickers::PACKS_KEY)
+        {
+            return div()
+                .parity("sticker-loading")
+                .flex()
+                .flex_1()
+                .min_h(px(0.))
+                .items_center()
+                .justify_center()
+                .child(super::login::wandering_cubes())
+                .into_any_element();
+        }
         let search = picker.search.clone();
         let focused = search.read(cx).focus_handle(cx).is_focused(window);
         let header = div().h(px(53.)).px(px(16.)).pb(px(12.)).flex().child(
@@ -1790,6 +1858,10 @@ mod tests {
         assert!(!row_in_view(15, &visible));
         assert!(!row_in_view(300, &visible));
         assert!(row_in_view(0, &(0..VISIBLE_ROWS)));
+        assert!(!row_animates(9, &visible));
+        assert!(row_animates(10, &visible));
+        assert!(row_animates(13, &visible));
+        assert!(!row_animates(14, &visible));
     }
 
     #[test]

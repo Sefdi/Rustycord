@@ -348,6 +348,8 @@ impl Root {
             // "Active Threads" opens the "All Active Threads" modal (module 400954).
             Entry::ActiveThreads => {
                 self.thread_modal = true;
+                self.thread_modal_scroll
+                    .set_offset(gpui::point(px(0.), px(0.)));
                 cx.notify();
             }
             Entry::Profile => self.open_profile_editor_for(Some(guild), None, cx),
@@ -543,15 +545,9 @@ impl Root {
                         .flex_col()
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(color("--border-subtle"))
+                        .border_color(color(super::settings::client_theme::menu_border()))
                         .bg(color("--background-surface-higher"))
-                        .shadow(vec![gpui::BoxShadow {
-                            color: gpui::hsla(0., 0., 0., 0.24),
-                            offset: gpui::point(px(0.), px(12.)),
-                            blur_radius: px(24.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
+                        .shadow(vec![super::shadow_high()])
                         .on_mouse_down_out(cx.listener(
                             |this, event: &gpui::MouseDownEvent, _, cx| {
                                 if this.press_outside(super::keyboard::Layer::GuildMenu, cx)

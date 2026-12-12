@@ -87,15 +87,17 @@ pub(super) struct Spec {
 }
 
 thread_local! {
-    /// The handles of dialog primary buttons, one per button id, kept across frames.
-    static PRIMARY_HANDLES: std::cell::RefCell<std::collections::HashMap<&'static str, gpui::FocusHandle>> =
+    /// The handles of dialog buttons, one per button id, kept across frames.
+    static BUTTON_HANDLES: std::cell::RefCell<std::collections::HashMap<&'static str, gpui::FocusHandle>> =
         std::cell::RefCell::default();
     /// The primary button of the dialog the current frame laid out.
     static PRIMARY_NOW: std::cell::RefCell<Option<gpui::FocusHandle>> = const { std::cell::RefCell::new(None) };
+    /// What had focus when the current frame started.
+    static FOCUSED_NOW: std::cell::RefCell<Option<gpui::FocusHandle>> = const { std::cell::RefCell::new(None) };
 }
 
-fn primary_handle(id: &'static str, cx: &mut Context<Root>) -> gpui::FocusHandle {
-    PRIMARY_HANDLES.with(|handles| {
+fn button_handle(id: &'static str, cx: &mut Context<Root>) -> gpui::FocusHandle {
+    BUTTON_HANDLES.with(|handles| {
         handles
             .borrow_mut()
             .entry(id)
@@ -110,9 +112,17 @@ fn note_primary(handle: &gpui::FocusHandle) {
     });
 }
 
-/// A frame starts: no dialog button has been laid out yet.
-pub(super) fn begin_frame() {
+/// A frame starts with `focused` having focus: no dialog button has been laid out yet.
+pub(super) fn begin_frame(focused: Option<&gpui::FocusHandle>) {
     PRIMARY_NOW.with(|now| *now.borrow_mut() = None);
+    FOCUSED_NOW.with(|now| *now.borrow_mut() = focused.cloned());
+}
+
+/// Whether a dialog button drawn with `handle` shows the focus ring: it has focus and the keyboard is in use. The ring
+/// is `hollow_ring`, 4px outside the button's border: a shadow would show through a translucent fill (Cancel's
+/// `--control-secondary-background-default`), where the official ring leaves the button as it is.
+fn ringed(handle: &gpui::FocusHandle, keyboard_mode: bool) -> bool {
+    keyboard_mode && FOCUSED_NOW.with(|now| now.borrow().as_ref() == Some(handle))
 }
 
 /// The first primary button the frame laid out in a dialog footer.
@@ -237,32 +247,34 @@ fn footer_button_shape(
         (
             half(background),
             half(border),
-            half_over(text, color("--background-surface-high")),
+            half_over(
+                text,
+                super::settings::client_theme::solid("--background-surface-high"),
+            ),
         )
     } else {
         (background, border, text)
     };
-    // The primary button of a dialog keeps a handle across frames: it is what a dialog takes focus on when it opens,
-    // so that Enter confirms it (the footer's submit button of the official confirm modals).
-    let spec_focus = spec.focus.clone().or_else(|| {
-        (matches!(spec.tone, Tone::Primary | Tone::Critical | Tone::Active)).then(|| {
-            let handle = primary_handle(spec.id, cx);
+    // Every button of a dialog keeps a handle across frames, so its ring can be drawn from it. The primary one is what
+    // a dialog takes focus on when it opens, so that Enter confirms it (the footer's submit button of the official
+    // confirm modals).
+    let handle = spec.focus.clone().unwrap_or_else(|| {
+        let handle = button_handle(spec.id, cx);
+        if matches!(spec.tone, Tone::Primary | Tone::Critical | Tone::Active) {
             note_primary(&handle);
-            handle
-        })
+        }
+        handle
     });
-    let focus = spec_focus.clone();
+    let ring = ringed(&handle, super::keyboard::keyboard_mode_on());
+    let focus = Some(handle.clone());
     let icon_only = spec.icon.is_some() && spec.label.is_empty();
-    super::keyboard::ring_when_focused(div().id(spec.id))
-        // A button of a dialog is a tab stop; Enter and Space click it (gpui turns them into the click below).
-        .when(spec_focus.is_none() && !disabled, |button| {
-            button.focusable().tab_index(0)
-        })
-        .when_some(
-            spec_focus.map(|handle| handle.tab_index(0).tab_stop(!disabled)),
-            |button, focus| button.track_focus(&focus),
-        )
-        .when(fill, |this| this.flex_1())
+    div()
+        .id(spec.id)
+        .relative()
+        // A button of a dialog is a tab stop; Enter and Space click it.
+        .track_focus(&handle.tab_index(0).tab_stop(!disabled))
+        .when(ring, |this| this.child(super::keyboard::hollow_ring(8.)))
+        .when(fill, |this| this.flex_1().min_w(px(0.)))
         .when(icon_only, |this| this.w(px(40.)).flex_none())
         .when(!fill && !icon_only, |this| {
             this.px(px(if small { 11. } else { 15. }))
@@ -304,8 +316,10 @@ fn footer_button_shape(
                     .text_color(color(token)),
             )
         })
+        // `buttonChildren_F7qvhY`: `overflow: hidden; white-space: nowrap; text-overflow: ellipsis`: a label longer
+        // than its button is cut, never wrapped onto a second line.
         .when(!loading && !icon_only, |this| {
-            this.child(spec.label.clone())
+            this.child(div().min_w(px(0.)).truncate().child(spec.label.clone()))
         })
         .when(loading, |this| {
             // `.buttonChildren.loading{opacity:0}` keeps the label's width; the dots sit centred over it
@@ -414,7 +428,32 @@ pub(super) fn render_small_stacked(spec: Spec, cx: &mut Context<Root>) -> AnyEle
 
 /// The dialog above a layer that is still open under it (User Settings).
 pub(super) fn render_over_layers(spec: Spec, cx: &mut Context<Root>) -> AnyElement {
-    render_sized_at(spec, 480., false, None, None, 4, cx)
+    render_sized_at(spec, 480., false, None, BodyLayout::Padded, 4, cx)
+}
+
+/// Centered edge-to-edge height-filled dialog above an open layer (`Select an Image` / `User Settings`,
+/// module 491981 `gifPickerContainer_-KEDVj`).
+pub(super) fn render_tall_over_layers(
+    spec: Spec,
+    viewport_height: f32,
+    cx: &mut Context<Root>,
+) -> AnyElement {
+    let height = tall_modal_height(viewport_height);
+    render_sized_at(spec, 480., false, None, BodyLayout::Tall { height }, 4, cx)
+}
+
+fn tall_modal_height(viewport_height: f32) -> f32 {
+    (viewport_height - 112.).clamp(320., 800.)
+}
+
+#[derive(Clone, Copy)]
+enum BodyLayout {
+    /// Standard padded scrollable body, centered with `56px` vertical margin.
+    Padded,
+    /// Pinned `top` pixels from the top edge with fixed `height` and edge-to-edge body.
+    Pinned { top: f32, height: f32 },
+    /// Centered with `56px` vertical margin, fixed `height`, `pb(16.)`, and edge-to-edge flex body.
+    Tall { height: f32 },
 }
 
 /// The dialog with an input in its action bar above a layer that is still open under it (Edit Image over the
@@ -424,12 +463,12 @@ pub(super) fn render_with_input_over_layers(
     input: AnyElement,
     cx: &mut Context<Root>,
 ) -> AnyElement {
-    render_sized_at(spec, 480., false, Some(input), None, 4, cx)
+    render_sized_at(spec, 480., false, Some(input), BodyLayout::Padded, 4, cx)
 }
 
 /// The small dialog above a popout that is still open under it (the inbox's Mark All as Read question).
 pub(super) fn render_small_over_popouts(spec: Spec, cx: &mut Context<Root>) -> AnyElement {
-    render_sized_at(spec, 400., false, None, None, 4, cx)
+    render_sized_at(spec, 400., false, None, BodyLayout::Padded, 4, cx)
 }
 
 fn render_sized(
@@ -440,7 +479,11 @@ fn render_sized(
     pinned: Option<(f32, f32)>,
     cx: &mut Context<Root>,
 ) -> AnyElement {
-    render_sized_at(spec, width, stacked, input, pinned, 1, cx)
+    let layout = match pinned {
+        Some((top, height)) => BodyLayout::Pinned { top, height },
+        None => BodyLayout::Padded,
+    };
+    render_sized_at(spec, width, stacked, input, layout, 1, cx)
 }
 
 fn render_sized_at(
@@ -448,13 +491,21 @@ fn render_sized_at(
     width: f32,
     stacked: bool,
     input: Option<AnyElement>,
-    pinned: Option<(f32, f32)>,
+    layout: BodyLayout,
     priority: usize,
     cx: &mut Context<Root>,
 ) -> AnyElement {
     let fill = input.is_none();
     let voice_switch = spec.id == "voice-switch-channel";
-    let pinned_bar = pinned.is_some() && input.is_some();
+    let pinned_bar = matches!(layout, BodyLayout::Pinned { .. }) && input.is_some();
+    let fixed_height = match layout {
+        BodyLayout::Padded => None,
+        BodyLayout::Pinned { height, .. } | BodyLayout::Tall { height } => Some(height),
+    };
+    let pinned_top = match layout {
+        BodyLayout::Pinned { top, .. } => Some(top),
+        BodyLayout::Padded | BodyLayout::Tall { .. } => None,
+    };
     let close: std::rc::Rc<Handler> = std::rc::Rc::new(spec.close);
     let close_button = close.clone();
     let close_scrim = close.clone();
@@ -485,18 +536,22 @@ fn render_sized_at(
         .max_w(px(width))
         .max_h_full()
         .pt(px(8.))
-        .pb(px(if pinned.is_some() && !pinned_bar {
-            0.
-        } else {
-            16.
-        }))
-        .when_some(pinned, |this, (_, height)| {
+        .pb(px(
+            if matches!(layout, BodyLayout::Pinned { .. }) && !pinned_bar {
+                0.
+            } else {
+                16.
+            },
+        ))
+        .when_some(fixed_height, |this, height| {
             this.h(px(height)).overflow_hidden()
         })
         .rounded(px(12.))
         .border_1()
         .border_color(color("--border-subtle"))
-        .bg(color("--background-surface-high"))
+        .bg(super::settings::client_theme::solid(
+            "--background-surface-high",
+        ))
         .shadow(vec![super::shadow_high()])
         .flex()
         .flex_col()
@@ -555,21 +610,29 @@ fn render_sized_at(
                         .child(subtitle)
                 })),
         )
-        .children(spec.body.map(|body| {
-            if pinned.is_some() {
+        .children(spec.body.map(|body| match layout {
+            BodyLayout::Pinned { .. } => {
                 div().flex_1().min_h(px(0.)).child(body).into_any_element()
-            } else {
-                div()
-                    .id(SharedString::from(format!("{}-body", spec.id)))
-                    .flex_shrink_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .pt(px(16.))
-                    .pl(px(24.))
-                    .pr(px(24.))
-                    .child(body)
-                    .into_any_element()
             }
+            BodyLayout::Tall { .. } => div()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(body)
+                .into_any_element(),
+            BodyLayout::Padded => div()
+                .id(SharedString::from(format!("{}-body", spec.id)))
+                .flex_shrink_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .pt(px(16.))
+                .pl(px(24.))
+                .pr(px(24.))
+                .child(body)
+                .into_any_element(),
         }))
         // A dialog without buttons (Invite) ends with its body.
         .when(!buttons.is_empty(), |this| {
@@ -622,8 +685,10 @@ fn render_sized_at(
             .bg(pose.dim(color("--background-scrim")))
             .px(px(24.))
             .flex()
-            .when(pinned.is_none(), |this| this.py(px(56.)).items_center())
-            .when_some(pinned, |this, (top, _)| {
+            .when(pinned_top.is_none(), |this| {
+                this.py(px(56.)).items_center()
+            })
+            .when_some(pinned_top, |this, top| {
                 this.pt(px(top)).pb(px(24.)).items_start()
             })
             .justify_center()
@@ -723,8 +788,9 @@ impl Root {
                     .window_control_area(gpui::WindowControlArea::Drag)
             })
             .child(super::window_controls());
-        // Above every dialog's scrim (priorities up to 4), under the motion driver.
-        Some(deferred(bar).with_priority(5).into_any_element())
+        // Above every dialog's scrim (including Leaving Discord / CAPTCHA / shop dialogs up to 120),
+        // under tooltips (200+) and the motion driver.
+        Some(deferred(bar).with_priority(125).into_any_element())
     }
 
     /// `message_LE5yVN`: a message as it appears in a confirmation, on `--background-base-low` with a 1px ring and a
@@ -736,7 +802,8 @@ impl Root {
         div()
             .py(px(10.))
             .rounded(px(3.))
-            .bg(color("--background-base-low"))
+            // A plain `background-color`: opaque under a colour theme, not the level's translucent layer.
+            .bg(super::settings::client_theme::solid("--background-base-low"))
             .shadow(vec![
                 gpui::BoxShadow {
                     color: gpui::Rgba {
@@ -794,7 +861,8 @@ impl Root {
                                 div()
                                     .line_height(px(22.))
                                     .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-strong"))
+                                    // The name keeps its role colour, as in the chat.
+                                    .text_color(self.guild_author_color(message.author.id, "--text-strong"))
                                     .child(message.author.display_name().to_owned()),
                             )
                             .child(
@@ -822,10 +890,7 @@ impl Root {
                 .find(|known| known.id == message.channel_id)
         });
         let subtitle = match channel {
-            Some(channel) => format!(
-                "Hey, just double checking that you want to pin this message to #{} for posterity and greatness?",
-                channel.name
-            ),
+            Some(channel) => dc_intl::t!("3IRluI", channelName = channel.name.as_str()),
             None => dc_intl::tr("Hey, just double checking that you want to pin this message to the current channel for posterity and greatness?").to_owned(),
         };
         let target = (message.channel_id, message.id);
@@ -878,5 +943,31 @@ mod tests {
         assert_eq!(system_bar_mode(3, false), SystemBar::Drag);
         assert_eq!(system_bar_mode(0, true), SystemBar::Hidden);
         assert_eq!(system_bar_mode(1, true), SystemBar::ButtonsOnly);
+    }
+
+    #[test]
+    fn tall_modal_height_clamps_between_320_and_800_with_56px_margins() {
+        assert_eq!(super::tall_modal_height(380.), 320.);
+        assert_eq!(super::tall_modal_height(720.), 608.);
+        assert_eq!(super::tall_modal_height(1080.), 800.);
+    }
+}
+
+// gpui's test context comes with the capture feature's `test-support`.
+#[cfg(all(test, feature = "capture"))]
+mod ring_tests {
+    use super::{begin_frame, ringed};
+
+    /// The ring is drawn on the dialog button that had focus when the frame started, with the keyboard in use only.
+    #[gpui::test]
+    fn the_focused_dialog_button_alone_is_ringed_in_keyboard_mode(cx: &mut gpui::TestAppContext) {
+        let (cancel, submit) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
+        begin_frame(Some(&cancel));
+        assert!(ringed(&cancel, true));
+        assert!(!ringed(&submit, true));
+        // A click gives focus without the keyboard: no ring, as the official `:focus-visible`.
+        assert!(!ringed(&cancel, false));
+        begin_frame(None);
+        assert!(!ringed(&cancel, true));
     }
 }

@@ -55,6 +55,8 @@ impl gpui::Asset for RailIcon {
 
 thread_local! {
     static HOME_SIDEBAR_SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
+    /// The conversations whose rows end the home sidebar's list, in the order they were last drawn.
+    static HOME_DM_ROWS: std::cell::RefCell<Vec<Id>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The scroll handle of the home sidebar's list, shared with the code that asks which DM rows are in view.
@@ -62,14 +64,94 @@ pub(super) fn home_sidebar_scroll() -> gpui::ScrollHandle {
     HOME_SIDEBAR_SCROLL.with(Clone::clone)
 }
 
+/// The rows of the DM list in `ids` that are far from view, each with the height it took when last laid out.
+///
+/// A row is far when both its own last place and the last place of the slot it now takes lie more than a viewport
+/// above or below the visible part of the list. Such rows are drawn as empty boxes of the same height, so the list
+/// keeps its height and scroll position while a long list builds only the rows near the view.
+fn far_dm_rows(ids: &[Id]) -> std::collections::HashMap<Id, gpui::Pixels> {
+    let previous = HOME_DM_ROWS.with(|rows| rows.replace(ids.to_vec()));
+    let scroll = home_sidebar_scroll();
+    let viewport = scroll.bounds();
+    let count = scroll.children_count();
+    // The rows are the children before the list's bottom padding.
+    if previous.is_empty() || count < previous.len() + 1 || viewport.size.height <= px(1.) {
+        return std::collections::HashMap::new();
+    }
+    let start = count - 1 - previous.len();
+    let slots: Vec<gpui::Bounds<gpui::Pixels>> = (0..previous.len())
+        .filter_map(|index| scroll.bounds_for_item(start + index))
+        .collect();
+    if slots.len() != previous.len() {
+        return std::collections::HashMap::new();
+    }
+    far_rows(
+        &previous,
+        &slots,
+        ids,
+        viewport.top() - scroll.offset().y,
+        viewport.size.height,
+    )
+}
+
+/// [`far_dm_rows`] once the last layout is known: `previous` rows were laid out at `slots` (unscrolled), and the
+/// visible part of the list starts at `top` and is `height` tall.
+fn far_rows(
+    previous: &[Id],
+    slots: &[gpui::Bounds<gpui::Pixels>],
+    ids: &[Id],
+    top: gpui::Pixels,
+    height: gpui::Pixels,
+) -> std::collections::HashMap<Id, gpui::Pixels> {
+    let near = |bounds: &gpui::Bounds<gpui::Pixels>| {
+        bounds.bottom() >= top - height && bounds.top() <= top + height + height
+    };
+    let last: std::collections::HashMap<Id, &gpui::Bounds<gpui::Pixels>> =
+        previous.iter().copied().zip(slots).collect();
+    let mut far = std::collections::HashMap::new();
+    for (index, id) in ids.iter().enumerate() {
+        let Some(own) = last.get(id) else {
+            continue;
+        };
+        let slot_near = slots.get(index).is_none_or(near);
+        if !slot_near && !near(own) {
+            far.insert(*id, own.size.height);
+        }
+    }
+    far
+}
+
+/// An empty stand-in for a DM row far from view. Should it come into view before the list is drawn again (a jump
+/// that moves the list without drawing it), it asks for the list to be drawn again at once.
+fn far_dm_row(height: gpui::Pixels) -> AnyElement {
+    gpui::canvas(
+        move |bounds, window, _| {
+            let viewport = home_sidebar_scroll().bounds();
+            if bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom() {
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .flex_none()
+    .w_full()
+    .h(height)
+    .into_any_element()
+}
+
 impl Root {
     pub(super) fn select_home(&mut self, channel: Option<Id>) {
         let same_channel = channel == self.channel;
+        let timed = crate::latency::enabled()
+            && channel.is_some_and(|channel| channel != 0)
+            && (!same_channel || self.guild.is_some());
+        if timed && let Some(channel) = channel {
+            crate::latency::nav_begin(channel, true);
+        }
         self.gift_menu_open = false;
         self.better_backreading_save_current();
         // `CHANNEL_SELECT` of module 578818: opening the system DM clears the urgent message flag.
         self.urgent_message_channel_selected(channel);
-        super::last_channel::remember_home();
         self.keep_current_channel_record_home(channel);
         self.recent_dm_record(channel);
         let from = self.route();
@@ -89,6 +171,11 @@ impl Root {
                 library: false,
             },
         );
+        let was_elsewhere = self.guild.is_some()
+            || self.shop_active()
+            || self.discover_active()
+            || self.quests_active()
+            || self.nitro_open;
         self.favorites_view = false;
         self.discover.open = false;
         self.shop.open = false;
@@ -98,7 +185,8 @@ impl Root {
         self.nitro_open = false;
         self.guild_guide_open = false;
         self.channel_browser_open = false;
-        if channel != self.channel {
+        let channel_changed = channel != self.channel;
+        if channel_changed {
             super::motion::arrival::clear();
             super::motion::reactions::clear();
             self.picker = None;
@@ -106,6 +194,10 @@ impl Root {
         }
         self.guild = None;
         self.channel = channel;
+        let cached = timed && self.open_channel_has_messages();
+        if channel_changed || was_elsewhere {
+            self.trim_offscreen_encoded_on_route_change();
+        }
         if channel.is_some() {
             self.keys.pending_composer_focus = true;
         }
@@ -120,6 +212,7 @@ impl Root {
         self.selection.borrow_mut().clear_all();
         self.note_activity();
         self.unread_from = None;
+        self.clear_navigation_overlays();
         if let Some(channel) = channel {
             self.remember_channel(channel);
         }
@@ -154,6 +247,46 @@ impl Root {
         self.stop_lurking_elsewhere();
         self.rebuild_rows();
         self.request_images();
+        if timed {
+            crate::latency::nav_routed(cached);
+        }
+    }
+
+    /// Opens a Home page by the same paths its own rows and links take.
+    pub(super) fn open_home_page(
+        &mut self,
+        page: super::last_channel::HomePage,
+        cx: &mut Context<Self>,
+    ) {
+        use super::last_channel::HomePage;
+        match page {
+            HomePage::Friends => self.select_home(None),
+            HomePage::Dm(channel) => self.select_home(Some(channel)),
+            HomePage::Nitro => self.open_nitro(cx),
+            HomePage::Shop => self.open_shop(cx),
+            HomePage::Quests => self.open_quests(cx),
+            HomePage::MessageRequests => self.open_message_requests(cx),
+            HomePage::Library => self.open_library(self.library.tab, cx),
+        }
+    }
+
+    /// The Direct Messages button and the server step past the list's end: `AppViewStore.getHomeLink()` (module
+    /// 619921), the Home page last shown, or Friends when that was a DM that has since been closed.
+    pub(super) fn open_last_home(&mut self, cx: &mut Context<Self>) {
+        let page = super::last_channel::home_target(|channel| {
+            self.stores
+                .private_channels
+                .iter()
+                .any(|dm| dm.id == channel)
+        });
+        self.open_home_page(page, cx);
+        self.request_images();
+        cx.notify();
+    }
+
+    /// Every frame: the Home page on screen becomes the home link, however it was reached.
+    pub(super) fn home_link_frame(&self) {
+        super::last_channel::record_route(&self.route());
     }
 
     pub(super) fn home_tile(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -229,8 +362,7 @@ impl Root {
                         if offers > 0 && other == 0 {
                             this.open_nitro(cx);
                         } else {
-                            this.select_home(None);
-                            cx.notify();
+                            this.open_last_home(cx);
                         }
                     }))
                     .child(glyph),
@@ -356,7 +488,8 @@ impl Root {
             && !self.quests_active()
             && !self.message_requests_active()
             && !self.library_active();
-        let hovered = self.hovered_dm == Some(id);
+        let hovered =
+            self.hovered_dm == Some(id) || self.hover_popout.shown_for_dm_user(recipient.id);
         let context_menu_open = self
             .context
             .open
@@ -410,10 +543,10 @@ impl Root {
             row_selected,
             timer.is_some() || marked || pinned,
         ) {
-                Some((time, true)) => (None, Some(time)),
-                Some((time, false)) => (Some(time), None),
-                None => (None, None),
-            };
+            Some((time, true)) => (None, Some(time)),
+            Some((time, false)) => (Some(time), None),
+            None => (None, None),
+        };
         Some(
             div()
                 .id(SharedString::from(format!("dm-{id}")))
@@ -435,8 +568,13 @@ impl Root {
                     } else if this.hovered_dm == Some(id) {
                         this.hovered_dm = None;
                     }
+                    this.hover_channel(Some(id), *inside, cx);
                     cx.notify();
                 }))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, _| this.press_channel(Some(id))),
+                )
                 .flex_none()
                 .relative()
                 .h(px(44.))
@@ -462,6 +600,7 @@ impl Root {
                         .h(px(42.))
                         .w(px(self.sidebar_row_width()))
                         .pl(px(8.))
+                        .pr(px(8.))
                         .rounded(px(8.))
                         .flex()
                         .items_center()
@@ -471,6 +610,9 @@ impl Root {
                         // 181254): hover overrides the selected fill and active restores it.
                         .when(row_selected, |this| {
                             this.bg(color("--interactive-background-selected"))
+                        })
+                        .when(hovered && !row_selected, |this| {
+                            this.bg(color("--interactive-background-hover"))
                         })
                         .hover(|style| style.bg(color("--interactive-background-hover")))
                         .active(|style| style.bg(color("--interactive-background-selected")))
@@ -515,6 +657,7 @@ impl Root {
                                 .relative()
                                 .flex_1()
                                 .min_w(px(0.))
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
                                 .items_start()
@@ -563,11 +706,17 @@ impl Root {
                                                         }
                                                         .as_ref(),
                                                         self.smyn_dm_display_mode(
-                                                            dm_name_display(
-                                                                selected,
-                                                                hovered,
-                                                                context_menu_open,
-                                                            ),
+                                                            if super::plugin_hooks::always_animate(
+                                                                super::plugin_hooks::AnimatePart::ChatAndMemberGradients,
+                                                            ) {
+                                                                super::name_styles::Display::Animated
+                                                            } else {
+                                                                dm_name_display(
+                                                                    selected,
+                                                                    hovered,
+                                                                    context_menu_open,
+                                                                )
+                                                            },
                                                             hovered,
                                                             selected,
                                                         ),
@@ -637,10 +786,17 @@ impl Root {
                                     (!system)
                                         .then(|| {
                                             // Module 181254 draws module 342312's `ActivityStatus` here
-                                            // (BetterActivities).
+                                            // (BetterActivities). While the recipient is actively in a DM call,
+                                            // keep the live call status (`In a call` / screen share) visible even
+                                            // when `MessagePeek` is enabled.
+                                            let in_call = self.voice_activity(recipient.id, None)
+                                                == Some(super::presence::VoiceStatus::Call);
                                             let presence = self.activity_status_line(
                                                 &recipient, None, 16., look.text, "dm", cx,
                                             );
+                                            if in_call && presence.is_some() {
+                                                return presence;
+                                            }
                                             match self.message_peek(
                                                 channel,
                                                 Some(&recipient),
@@ -657,43 +813,38 @@ impl Root {
                                         .flatten(),
                                 ),
                         )
-                        // `callDuration_zln_tS` in `iconsContainer_zln_tS` (4px before, 8px after): the running call's
-                        // time, `body-xs/normal` 12px / 16px in the code font, `--text-feedback-positive`.
+                        // `callDuration_zln_tS` in `iconsContainer_zln_tS` (4px before, 8px after via row `.pr(px(8.))`):
+                        // the running call's time, `body-xs/normal` 12px / 16px in the code font, `--text-feedback-positive`.
                         .children(timer.filter(|_| !hovered).map(|start| {
                             div()
                                 .flex_none()
                                 .pl(px(4.))
-                                .pr(px(8.))
                                 .child(self.elapsed_timer(start, cx).parity("dm-call-timer"))
                         }))
                         .children(match accessory {
-                            // `favoriteIcon_zln_tS`: blocked / ignored / pinned mark, 16px with 8px after it (`181254` `ez`/`eF`/`eH`).
+                            // `favoriteIcon_zln_tS`: blocked / ignored / pinned mark, 16px (8px right inset via row `.pr(px(8.))`).
                             DmRightAccessory::Blocked => Some(
                                 div()
-                                    .mr(px(8.))
                                     .flex_none()
                                     .child(icon("blocked", 16., tint))
                                     .into_any_element(),
                             ),
                             DmRightAccessory::Ignored => Some(
                                 div()
-                                    .mr(px(8.))
                                     .flex_none()
                                     .child(icon("eye_slash", 16., tint))
                                     .into_any_element(),
                             ),
                             DmRightAccessory::Pinned => Some(
                                 div()
-                                    .mr(px(8.))
                                     .flex_none()
                                     .child(icon("pin", 16., tint))
                                     .into_any_element(),
                             ),
                             DmRightAccessory::Close => Some(
-                                // `closeButton_zln_tS` "Close DM": 18px (24px plated), 8px from the right, only visible on row hover.
+                                // `closeButton_zln_tS` "Close DM": 18px (24px plated), 8px from the right via row `.pr(px(8.))`, only visible on row hover.
                                 div()
                                     .id(SharedString::from(format!("dm-close-{id}")))
-                                    .mr(px(8.))
                                     .size(px(if show_nameplate { 24. } else { 18. }))
                                     .flex_none()
                                     .rounded_full()
@@ -770,6 +921,7 @@ impl Root {
         self.stores
             .private_channels
             .retain(|known| known.id != channel);
+        super::last_channel::forget_dm(channel);
         if self.channel == Some(channel) && self.guild.is_none() {
             self.select_home(None);
         }
@@ -827,12 +979,23 @@ impl Root {
                 }
             }
         }
-        let rows: Vec<AnyElement> = listed
+        // Only conversations that have a row (a group, or a DM whose recipient is known).
+        let listed: Vec<_> = listed
             .into_iter()
             .filter(|channel| {
-                !dm_collapsed && !super::plugin_hooks::hide_messages::is_channel_hidden(channel.id)
+                !dm_collapsed
+                    && !super::plugin_hooks::hide_messages::is_channel_hidden(channel.id)
+                    && (channel.kind == 3 || self.stores.dm_recipient(channel).is_some())
             })
-            .filter_map(|channel| self.dm_row(channel, cx))
+            .collect();
+        let ids: Vec<Id> = listed.iter().map(|channel| channel.id).collect();
+        let far = far_dm_rows(&ids);
+        let rows: Vec<AnyElement> = listed
+            .into_iter()
+            .filter_map(|channel| match far.get(&channel.id) {
+                Some(height) => Some(far_dm_row(*height)),
+                None => self.dm_row(channel, cx),
+            })
             .collect();
         div()
             .parity("sidebar")
@@ -841,15 +1004,18 @@ impl Root {
             .h_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .border_l_1()
-                    .border_t_1()
-                    .rounded_tl(px(12.))
-                    .border_color(color("--background-mod-subtle")),
-            )
+            // A floating-panel theme draws the list's border round its panel (`crate::ui::theme_panel`).
+            .when(super::theme_layout().is_none(), |sidebar| {
+                sidebar.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_l_1()
+                        .border_t_1()
+                        .rounded_tl(px(12.))
+                        .border_color(color("--background-mod-subtle")),
+                )
+            })
             .child(div().flex_none().h(px(1.)))
             .child(
                 div()
@@ -956,7 +1122,12 @@ impl Root {
                                     .home_link(
                                         "nitro",
                                         "home_nitro",
-                                        dc_intl::tr("Nitro"),
+                                        // "Nitro Home" on full Nitro (`YE(user, TIER_2)`, an exact match).
+                                        if self.premium() == dc_state::premium::PremiumType::Nitro {
+                                            dc_intl::t("4gwVVn")
+                                        } else {
+                                            dc_intl::t("Ipxkog")
+                                        },
                                         nitro_selected,
                                     )
                                     .cursor_pointer()
@@ -1104,10 +1275,11 @@ impl Root {
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| this.open_shop(cx)))
                                         .relative()
-                                        // The NEW pill is gone once the page is open (the Shop capture has none).
-                                        .when(
-                                            !shop_selected && !quests_selected,
-                                            |row| {
+                                        // `fN` of module 596339: the marketing's badge, until the Shop is
+                                        // selected or its version is dismissed (module 352373).
+                                        .when_some(
+                                            self.shop_button_badge(),
+                                            |row, label| {
                                                 row.child(
                                                     div()
                                                         .parity("shop-new-badge")
@@ -1127,7 +1299,7 @@ impl Root {
                                                         .text_color(color(
                                                             "--badge-expressive-text",
                                                         ))
-                                                        .child(dc_intl::tr("NEW")),
+                                                        .child(label),
                                                 )
                                             },
                                         )
@@ -1264,7 +1436,8 @@ impl Root {
                             // `scroller_Bce46W`: padding-bottom so the last DM row clears the floating `user_panel`.
                             .child(div().flex_none().h(px(24.))),
                     )
-                    .child(self.dm_scroll.bar()),
+                    // `scroller_Bce46W::-webkit-scrollbar-track { margin-bottom: 16px }` (+4px clear above user panel).
+                    .child(self.dm_scroll.bar_with_bottom(20.)),
             )
             .child(
                 div()
@@ -1322,7 +1495,9 @@ impl Root {
             .w_full()
             .min_w(px(0.))
             .h_full()
-            .pt(px(1.))
+            .child(super::settings::client_theme::frame_border_row(
+                super::settings::client_theme::BorderOver::Chat,
+            ))
             .child(self.friends_header(cx))
             .child(
                 div()
@@ -1542,16 +1717,82 @@ mod tests {
         rail_icon_crop, row_look, row_look_with_menu,
     };
 
+    /// `count` rows of 44px from y 0.
+    fn column(count: u64) -> (Vec<dc_state::Id>, Vec<gpui::Bounds<gpui::Pixels>>) {
+        let ids = (0..count).collect();
+        let slots = (0..count)
+            .map(|index| {
+                gpui::Bounds::new(
+                    gpui::point(gpui::px(0.), gpui::px(index as f32 * 44.)),
+                    gpui::size(gpui::px(300.), gpui::px(44.)),
+                )
+            })
+            .collect();
+        (ids, slots)
+    }
+
+    #[test]
+    fn only_rows_a_viewport_away_from_view_are_left_out() {
+        let (ids, slots) = column(100);
+        // Scrolled to 2200 (row 50, showing 2200..2640): rows touching 1760..3080, a view above and below, stay.
+        let far = super::far_rows(&ids, &slots, &ids, gpui::px(2200.), gpui::px(440.));
+        assert!(!far.contains_key(&50));
+        assert!(!far.contains_key(&40), "a view above is kept");
+        assert!(!far.contains_key(&70), "a view below is kept");
+        assert!(far.contains_key(&38));
+        assert!(far.contains_key(&71));
+        assert_eq!(far.get(&0), Some(&gpui::px(44.)));
+        assert_eq!(far.len(), 100 - (70 - 39 + 1));
+    }
+
+    #[test]
+    fn a_row_that_moves_into_view_is_built() {
+        let (previous, slots) = column(100);
+        // Row 99 got a message and moved to the top while the list shows its top: it is built where it now is,
+        // and a row never measured before is built too.
+        let mut ids: Vec<dc_state::Id> = vec![99];
+        ids.extend(0..99);
+        ids.insert(1, 500);
+        let far = super::far_rows(&previous, &slots, &ids, gpui::px(0.), gpui::px(440.));
+        assert!(!far.contains_key(&99));
+        assert!(!far.contains_key(&500));
+        assert!(far.contains_key(&60));
+    }
+
     #[test]
     fn dm_right_accessory_matches_hover_blocked_ignored_pinned_precedence() {
-        assert_eq!(dm_right_accessory(false, false, false, false), DmRightAccessory::None);
-        assert_eq!(dm_right_accessory(true, false, false, false), DmRightAccessory::Close);
-        assert_eq!(dm_right_accessory(false, false, false, true), DmRightAccessory::Pinned);
-        assert_eq!(dm_right_accessory(true, false, false, true), DmRightAccessory::Close);
-        assert_eq!(dm_right_accessory(false, true, false, true), DmRightAccessory::Blocked);
-        assert_eq!(dm_right_accessory(false, false, true, true), DmRightAccessory::Ignored);
-        assert_eq!(dm_right_accessory(false, true, true, false), DmRightAccessory::Blocked);
-        assert_eq!(dm_right_accessory(true, true, true, true), DmRightAccessory::Close);
+        assert_eq!(
+            dm_right_accessory(false, false, false, false),
+            DmRightAccessory::None
+        );
+        assert_eq!(
+            dm_right_accessory(true, false, false, false),
+            DmRightAccessory::Close
+        );
+        assert_eq!(
+            dm_right_accessory(false, false, false, true),
+            DmRightAccessory::Pinned
+        );
+        assert_eq!(
+            dm_right_accessory(true, false, false, true),
+            DmRightAccessory::Close
+        );
+        assert_eq!(
+            dm_right_accessory(false, true, false, true),
+            DmRightAccessory::Blocked
+        );
+        assert_eq!(
+            dm_right_accessory(false, false, true, true),
+            DmRightAccessory::Ignored
+        );
+        assert_eq!(
+            dm_right_accessory(false, true, true, false),
+            DmRightAccessory::Blocked
+        );
+        assert_eq!(
+            dm_right_accessory(true, true, true, true),
+            DmRightAccessory::Close
+        );
     }
 
     #[test]

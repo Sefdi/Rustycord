@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 # Camera and screen capture, H.264 encoding and decoding, and system-audio capture. No network and no Discord code.
 # Adapted from Serein's discord-voice and platform crates (MIT OR Apache-2.0). The OS calls live
-# in the `#![allow(unsafe_code)]` modules under camera/, screen/, encode/ and decode/, so everything else stays safe.
+# in the `#![allow(unsafe_code)]` modules under camera/, screen/, encode/, decode/ and gpu.rs, so everything else stays safe.
 
 [features]
 # Simulated devices for the call simulator (crates/dc-callsim): test pictures instead of cameras and screens.
@@ -15,6 +15,7 @@ sim = []
 [dependencies]
 openh264.workspace = true
 rav1d.workspace = true
+rtrb.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zune-jpeg = "0.5"
@@ -29,8 +30,11 @@ windows = { version = "0.62", features = [
     "Graphics_DirectX_Direct3D11",
     "Security_Authorization_AppCapabilityAccess",
     "System",
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
+    "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
@@ -43,7 +47,11 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
     "Win32_System_Ole",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT",

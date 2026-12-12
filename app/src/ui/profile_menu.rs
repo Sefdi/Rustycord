@@ -240,6 +240,33 @@ impl Root {
             })
     }
 
+    /// Whether [`Self::profile_menu_layer`] has a valid anchor and at least one menu row to paint.
+    pub(in crate::ui) fn profile_menu_can_render(&self) -> bool {
+        let Some(menu) = self.profile_menu.as_ref() else {
+            return false;
+        };
+        let user = menu.user;
+        if menu.anchor.starts_with("dm-profile")
+            && self.full_profile.is_none()
+            && self.dm_profile_width(self.viewport.0) <= 0.
+        {
+            return false;
+        }
+        let has_rows = match self.profile_menu_which {
+            Which::Friend => matches!(
+                self.stores.relationships.get(&user).copied(),
+                Some(RELATIONSHIP_FRIEND | RELATIONSHIP_INCOMING)
+            ),
+            Which::Bot => {
+                // `bot_menu_groups` always includes Profile / Mention / Message / Copy User ID rows.
+                self.stores.users.contains_key(&user)
+                    || self.stores.current_user.as_ref().is_some_and(|me| me.id == user)
+            }
+            Which::AddApp | Which::Overflow => true,
+        };
+        has_rows && self.tip_anchors.borrow().contains_key(menu.anchor)
+    }
+
     /// The overflow menu, or the friend button's menu, beside the button that opened it.
     pub(super) fn profile_menu_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.profile_menu.as_ref()?;
@@ -273,6 +300,7 @@ impl Root {
             Which::AddApp => (menu.anchor, self.add_app_menu_rows(user, cx)),
             Which::Friend => {
                 // `x` in module 508882: Remove Friend for a friend, Accept Friend Request for an incoming one.
+                let anchor = menu.anchor;
                 let row = match relationship {
                     Some(RELATIONSHIP_FRIEND) => Some(
                         self.profile_row(
@@ -298,9 +326,10 @@ impl Root {
                             false,
                             cx,
                         )
+                        // Module 803664's item: `addRelationship` from the profile's place, without the stranger check.
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.profile_menu = None;
-                            this.set_relationship(user, Some(RELATIONSHIP_FRIEND), cx);
+                            this.put_relationship(user, super::relationship_write::location::profile(anchor));
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -533,7 +562,7 @@ impl Root {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.profile_menu = None;
-                            this.set_relationship(user, None, cx);
+                            this.set_relationship(user, false, cx);
                         }))
                         .into_any_element(),
                     );
@@ -571,15 +600,9 @@ impl Root {
                         .p(px(8.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(color("--border-subtle"))
+                        .border_color(color(super::settings::client_theme::menu_border()))
                         .bg(color("--background-surface-higher"))
-                        .shadow(vec![gpui::BoxShadow {
-                            color: gpui::hsla(0., 0., 0., 0.24),
-                            offset: gpui::point(px(0.), px(12.)),
-                            blur_radius: px(24.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
+                        .shadow(vec![super::shadow_high()])
                         .on_mouse_down_out(cx.listener(
                             |this, event: &gpui::MouseDownEvent, _, cx| {
                                 let anchors = this.tip_anchors.borrow();
@@ -707,10 +730,12 @@ impl Root {
             .when(disabled, |this| this.opacity(0.5))
             .when(!disabled, |this| this.cursor_pointer())
             .on_click(cx.listener(move |this, _, _, cx| match relationship {
-                Some(RELATIONSHIP_OUTGOING) if cancel => this.set_relationship(user, None, cx),
-                None => this.set_relationship(user, Some(0), cx),
-                Some(RELATIONSHIP_OUTGOING | super::blocked::RELATIONSHIP_BLOCKED) => {}
-                Some(_) => this.open_profile_menu(user, Which::Friend, cx),
+                Some(RELATIONSHIP_OUTGOING) if cancel => this.set_relationship(user, false, cx),
+                None | Some(0) => this.add_friend(user, super::relationship_write::location::USER_PROFILE_SIDEBAR, cx),
+                Some(RELATIONSHIP_FRIEND | RELATIONSHIP_INCOMING) => {
+                    this.open_profile_menu(user, Which::Friend, cx)
+                }
+                Some(_) => {}
             }));
         self.with_tip(
             "dm-profile-friend-tip",

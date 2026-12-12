@@ -11,6 +11,7 @@ use super::chat_notices::upload_errors_alert;
 use super::{Root, avatar_source, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, User};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, PathPromptOptions, SharedString,
@@ -474,7 +475,7 @@ impl Root {
         div()
             .p(px(16.))
             .rounded(px(4.))
-            .bg(color("--background-base-lower"))
+            .bg(solid("--background-base-lower"))
             .flex()
             .items_center()
             .justify_center()
@@ -549,6 +550,17 @@ impl Root {
         };
         let target = id.clone();
         let edit = id.clone();
+        let animated = emoji["animated"] == true;
+        let original = id.parse::<Id>().ok().filter(|_| {
+            let Some(me) = self.stores.me() else { return false };
+            let Some(server) = self.stores.guild(guild) else { return false };
+            use dc_state::permissions::{can_in_guild, CREATE_GUILD_EXPRESSIONS, MANAGE_GUILD_EXPRESSIONS};
+            emoji["managed"] != true && emoji["available"] != false
+                && can_in_guild(server, me, CREATE_GUILD_EXPRESSIONS)
+                && (can_in_guild(server, me, MANAGE_GUILD_EXPRESSIONS)
+                    || user.as_ref().is_some_and(|u| u.id == me.id))
+        });
+        let original_name = name.clone();
         // `emojiAliasInputContainer`: colons 2px inside the field, the name 7px in; the field hugs the name.
         let name_field = if editing {
             div()
@@ -645,6 +657,21 @@ impl Root {
                     .justify_end()
                     .opacity(0.)
                     .group_hover(group, |style| style.opacity(1.))
+                    .children(original.map(|original| {
+                        div()
+                            .id(SharedString::from(format!("server-emoji-edit-{id}")))
+                            .size(px(32.))
+                            .mr(px(4.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("settings_edit_pencil", 16., "--text-strong"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.edit_server_emoji(guild, original, original_name.clone(), animated, cx);
+                            }))
+                    }))
                     .child(
                         div()
                             .id(SharedString::from(format!("server-emoji-delete-{id}")))
@@ -888,7 +915,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .p(px(24.))
             .flex()
             .flex_col()

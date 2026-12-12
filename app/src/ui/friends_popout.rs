@@ -27,6 +27,7 @@ pub(super) enum FriendsPopoutTab {
 pub(super) struct FriendsPopoutState {
     pub open: bool,
     pub tab: FriendsPopoutTab,
+    pub scroll: gpui::ScrollHandle,
 }
 
 /// Module 824042 (`SEND_GAME_INVITE_MESSAGE`): formats `"Want to play {gameName}?"` (`UVBA9g`) when a
@@ -51,6 +52,9 @@ impl Root {
         self.friends_popout.open = !self.friends_popout.open;
         if self.friends_popout.open {
             self.inbox = None;
+            self.friends_popout
+                .scroll
+                .set_offset(gpui::point(px(0.), px(0.)));
         }
         cx.notify();
     }
@@ -124,8 +128,7 @@ impl Root {
             .filter_map(|(&uid, &kind)| {
                 let status = self
                     .stores
-                    .presences
-                    .get(&uid)
+                    .known_status(uid)
                     .map(String::as_str)
                     .unwrap_or("offline");
                 let keep = match tab {
@@ -182,6 +185,9 @@ impl Root {
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.friends_popout.tab = target;
+                    this.friends_popout
+                        .scroll
+                        .set_offset(gpui::point(px(0.), px(0.)));
                     cx.notify();
                 }))
         };
@@ -211,15 +217,21 @@ impl Root {
                 .into_any_element()
         } else {
             div()
-                .id("friends-popout-list")
+                .relative()
                 .flex_1()
-                .overflow_y_scroll()
-                .px(px(8.))
-                .py(px(6.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .children(rows_data.into_iter().map(
+                .min_h(px(0.))
+                .child(
+                    div()
+                        .id("friends-popout-list")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.friends_popout.scroll)
+                        .px(px(8.))
+                        .py(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(rows_data.into_iter().map(
                     |(uid, name, status, game_name, kind, avatar)| {
                         let initial = name
                             .chars()
@@ -361,14 +373,9 @@ impl Root {
                                             .child(icon("friend_accept", 16., "--text-strong"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                let _ = this.requests.send(Request::Rest {
-                                                    key: Some(format!("friend-accept:{uid}")),
-                                                    method: reqwest::Method::PUT,
-                                                    route: format!(
-                                                        "/users/@me/relationships/{uid}"
-                                                    ),
-                                                    body: Some(serde_json::json!({})),
-                                                });
+                                                // `ACCEPT_FRIEND_REQUEST` of module 824042: `addRelationship`.
+                                                this.put_relationship(uid, super::relationship_write::location::FRIENDS_POPOUT);
+                                                cx.notify();
                                             })),
                                     )
                                     .child(
@@ -441,6 +448,11 @@ impl Root {
                                     )
                             })
                     },
+                )),
+                )
+                // Module 824042 -> 119173 `y.OZ` (`475825.OZ`, `thin_tqapBM`).
+                .child(super::scrollbar::thin_vertical(
+                    self.friends_popout.scroll.clone(),
                 ))
                 .into_any_element()
         };

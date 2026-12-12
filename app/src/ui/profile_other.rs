@@ -11,14 +11,29 @@ use crate::editor::{Editor, EditorEvent};
 use crate::parity::Parity;
 use dc_state::Id;
 use gpui::{
-    AnyElement, BoxShadow, Context, Entity, FontWeight, Hsla, IntoElement, Pixels, Point,
-    Subscription, anchored, deferred, div, hsla, img, linear_color_stop, linear_gradient, point,
-    prelude::*, px, rgb,
+    AnyElement, BoxShadow, Context, Entity, FontWeight, Hsla, IntoElement, MouseButton,
+    MouseDownEvent, Pixels, Point, ScrollHandle, Subscription, anchored, deferred, div, hsla, img,
+    linear_color_stop, linear_gradient, point, prelude::*, px, rgb,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 
-/// The popout's message field and its subscription.
+/// Minimum height of the profile popout quick-DM box (`--custom-channel-textarea-text-area-height`,
+/// Phoenix `profile-message-input` `0x1421bff68`).
+const POPOUT_MESSAGE_MIN_HEIGHT: f32 = 44.;
+
+/// Maximum height of the profile popout quick-DM scroller: `50vh` (`--custom-channel-textarea-text-area-max-height`,
+/// Phoenix `0x1421c00e9` `height * 0.5`), clamped to stay at least one line tall and leave banner room on short windows.
+fn popout_message_max_height(viewport_height: f32) -> f32 {
+    let room = (viewport_height - 220.).max(POPOUT_MESSAGE_MIN_HEIGHT);
+    (viewport_height * 0.5).clamp(POPOUT_MESSAGE_MIN_HEIGHT, room)
+}
+
+/// The popout's message field, its vertical scroll handle, caret-follow memory, and subscription.
 pub(crate) struct PopoutMessage {
     pub editor: Entity<Editor>,
+    scroll: ScrollHandle,
+    caret_seen: Rc<Cell<Option<(usize, usize)>>>,
     _events: Subscription,
 }
 
@@ -285,6 +300,7 @@ impl Root {
             .map(|known| known.display_name().to_owned())
             .unwrap_or_default();
         let palette = self.profile_palette(user, self.guild, false);
+        let max_len = self.account_premium().max_message_length();
         let editor = cx.new(|cx| {
             // `editor_q6l9qz`: 14px on 22px lines on the profile's own tokens.
             let style = crate::editor::EditorStyle {
@@ -296,14 +312,19 @@ impl Root {
                 ..super::editor_style()
             };
             let mut editor = Editor::new(style, cx);
+            editor.set_max_utf16(max_len);
             editor.set_placeholder(dc_intl::format("0ZQw/X", &[("name", name.clone().into())]));
+            editor.set_ellipsis_placeholder(true);
             editor
         });
         let events = cx.subscribe(&editor, move |this, _, event: &EditorEvent, cx| {
             match event {
                 EditorEvent::Submit(text) => {
                     let content = text.trim().to_owned();
-                    if !content.is_empty() {
+                    if !content.is_empty()
+                        && content.encode_utf16().count()
+                            <= this.account_premium().max_message_length()
+                    {
                         this.message_from_popout(user, content, cx);
                     }
                 }
@@ -314,6 +335,8 @@ impl Root {
         });
         PopoutMessage {
             editor,
+            scroll: ScrollHandle::new(),
+            caret_seen: Rc::new(Cell::new(None)),
             _events: events,
         }
     }
@@ -347,10 +370,10 @@ impl Root {
         // Module 589022: an app (a bot that is a user) gets the bot popout of module 476897.
         let bot = super::profile_bot::app_bot(&user);
         let palette = self.profile_palette(id, self.guild, false);
-        let light = palette
-            .theme
-            .as_ref()
-            .is_some_and(super::profile_theme::ProfileTheme::light);
+        let light = palette.theme.as_ref().map_or(
+            super::theme() == dc_tokens::Theme::Light,
+            super::profile_theme::ProfileTheme::light,
+        );
         let strong: Hsla = palette.text;
         let body = self.fetched.get(&format!("profile:{id}"));
         let private = !bot && body.is_some_and(|body| body["private"] == true);
@@ -459,9 +482,12 @@ impl Root {
                                             this.profile = None;
                                             this.open_full_profile(id, window, cx);
                                         }))
-                                        .child(self.profile_avatar(&user, &presence, cx))
-                                        .child(super::profile::popout_avatar_hover_overlay(
+                                        .child(self.profile_avatar_hoverable(
+                                            &user,
+                                            self.guild,
+                                            &presence,
                                             "other-popout-avatar",
+                                            cx,
                                         )),
                                     cx,
                                 ),
@@ -531,8 +557,6 @@ impl Root {
             )
             .into_any_element()
         } else {
-            let platform = self.platform_icons(id, super::plugin_hooks::PlatformPlace::Profile, cx);
-            let has_platform = platform.is_some();
             let has_pronouns = pronouns.is_some();
             let has_tag = user.tag.is_some() && !super::plugin_hooks::declutter::hides_clan_tag();
             div()
@@ -575,11 +599,7 @@ impl Root {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap_x(px(if has_pronouns || has_platform || has_tag {
-                            6.
-                        } else {
-                            9.33
-                        }))
+                        .gap_x(px(if has_pronouns || has_tag { 6. } else { 9.33 }))
                         .gap_y(px(2.))
                         .text_size(px(14.))
                         .line_height(px(18.))
@@ -611,10 +631,6 @@ impl Root {
                                 line.into_any_element()
                             }
                         })
-                        .when_some(platform, |row, icons| {
-                            row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                                .child(icons)
-                        })
                         .when_some(pronouns, |this, pronouns| {
                             let tip = super::tooltip::Tip::text(
                                 dc_intl::t!("GI2A8C"),
@@ -625,9 +641,14 @@ impl Root {
                                 .id(gpui::SharedString::from(format!("popout-pronouns-{id}")))
                                 .mr(px(2.))
                                 .child(pronouns);
-                            this.when(!has_platform, |row| {
-                                row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
-                            })
+                            this.child(
+                                div()
+                                    .mx(px(1.))
+                                    .flex_none()
+                                    .size(px(4.))
+                                    .rounded_full()
+                                    .bg(default),
+                            )
                             .child(self.with_tip(
                                 format!("popout-pronouns-tip-{id}"),
                                 tip,
@@ -719,6 +740,13 @@ impl Root {
                     cx,
                 ))
             })
+            .children(self.game_collection(
+                "popout",
+                super::dm_profile::BreadcrumbSurface::Popout,
+                id,
+                &palette,
+                cx,
+            ))
             .children(self.live_activity_cards(
                 id,
                 super::live_activity::Surface::Popout,
@@ -726,7 +754,7 @@ impl Root {
                 subtle,
                 cx,
             ))
-            .children(self.popout_voice_card(id, cx))
+            .children(self.profile_voice_card(id, &palette, false, cx))
             .when(bot, |this| {
                 this.children(self.profile_commands_section(id, &palette, cx))
                     .children(self.bot_roles_section(id, &palette, cx))
@@ -739,6 +767,8 @@ impl Root {
             .children(self.github_repos_popout_card(id, cx))
             .children(self.song_spotlight_profile_section(id, false, cx))
             .into_any_element();
+        let window_height = f32::from(window.viewport_size().height);
+        let message_max_h = popout_message_max_height(window_height);
         // 848674: a bot's popout has the field only when the account may write to it (module 570287).
         let message_shown = !bot || self.bot_can_message(id);
         let message: Option<AnyElement> =
@@ -747,49 +777,94 @@ impl Root {
                 .as_ref()
                 .filter(|_| message_shown)
                 .map(|message| {
+                    let focus_editor = message.editor.clone();
+                    let scroll = message.scroll.clone();
                     div()
                         .px(px(16.))
                         .pb(px(12.))
                         .child(
+                            // `scrollableContainer_2x8-Qn` / Phoenix `profile-message-input`: grows from 44px up to
+                            // 50vh with `overflow-x: hidden; overflow-y: scroll`, sticky top-right 44px emoji slot.
                             div()
-                                .h(px(44.))
+                                .relative()
+                                .min_h(px(POPOUT_MESSAGE_MIN_HEIGHT))
+                                .max_h(px(message_max_h))
                                 .rounded(px(8.))
                                 .bg(palette.token("--background-mod-subtle"))
-                                .pl(px(15.))
+                                .overflow_hidden()
                                 .flex()
-                                .items_center()
-                                .child(div().flex_1().min_w(px(0.)).child(message.editor.clone()))
+                                .items_start()
+                                .child(
+                                    div()
+                                        .id("profile-message-scroll")
+                                        .relative()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .min_h(px(POPOUT_MESSAGE_MIN_HEIGHT))
+                                        .max_h(px(message_max_h))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&scroll)
+                                        .pl(px(15.))
+                                        .py(px(11.))
+                                        .cursor(gpui::CursorStyle::IBeam)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            move |event: &MouseDownEvent, window, cx| {
+                                                focus_editor.update(cx, |editor, cx| {
+                                                    editor.on_mouse_down(event, window, cx);
+                                                });
+                                            },
+                                        )
+                                        .child(message.editor.clone())
+                                        .child(super::caret_follow(
+                                            message.editor.clone(),
+                                            scroll.clone(),
+                                            message.caret_seen.clone(),
+                                        )),
+                                )
                                 .child({
                                     let field = message.editor.clone();
                                     div()
-                                        .id("popout-emoji")
-                                        .size(px(32.))
+                                        .h(px(POPOUT_MESSAGE_MIN_HEIGHT))
+                                        .flex_none()
                                         .mr(px(4.))
                                         .flex()
                                         .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(
-                                            move |this, event: &gpui::ClickEvent, window, cx| {
-                                                let at = event.position();
-                                                this.picker_field = Some(field.clone());
-                                                this.open_picker(
-                                                    super::picker::Target::Field,
-                                                    gpui::point(at.x, at.y - px(24.)),
-                                                    window,
-                                                    cx,
-                                                );
-                                            },
-                                        ))
-                                        .children(self.images.get("emoji_button").cloned().map(
-                                            |picture| img(picture).size(px(18.)).grayscale(true),
-                                        ))
-                                }),
+                                        .child(
+                                            div()
+                                                .id("popout-emoji")
+                                                .size(px(32.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(
+                                                    move |this,
+                                                          event: &gpui::ClickEvent,
+                                                          window,
+                                                          cx| {
+                                                        let at = event.position();
+                                                        this.picker_field = Some(field.clone());
+                                                        this.open_picker(
+                                                            super::picker::Target::Field,
+                                                            gpui::point(at.x, at.y - px(24.)),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .children(self.images.get("emoji_button").cloned().map(
+                                                    |picture| {
+                                                        img(picture).size(px(18.)).grayscale(true)
+                                                    },
+                                                )),
+                                        )
+                                })
+                                .child(super::scrollbar::thin_vertical_fade(scroll)),
                         )
                         .into_any_element()
                 });
         // The frame of module 744808 over the popout (`user-profile-popout`), when the window is taller than 480px.
-        let window_height = f32::from(window.viewport_size().height);
         let (frame_back, frame_front) = if bot {
             (Vec::new(), Vec::new())
         } else {
@@ -833,22 +908,7 @@ impl Root {
                 inset: false,
             }]
         } else {
-            vec![
-                BoxShadow {
-                    color: hsla(0., 0., if light { 0. } else { 1. }, 0.08),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hsla(0., 0., 0., 0.24),
-                    offset: point(px(0.), px(12.)),
-                    blur_radius: px(24.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-            ]
+            vec![super::shadow_border_in(light), super::shadow_high_in(light)]
         };
         let card = div()
             .parity("user-popout")
@@ -930,10 +990,20 @@ impl Root {
                     .child(header)
                     .child(
                         div()
-                            .id("profile-body-scroll")
+                            .relative()
                             .min_h(px(0.))
-                            .overflow_y_scroll()
-                            .child(content),
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id("profile-body-scroll")
+                                    .min_h(px(0.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&popout.scroll)
+                                    .child(content),
+                            )
+                            // `body_NOlkhE` (`95362.Ip` with `fade: true`, `thin_tqapBM fade_tqapBM`).
+                            .child(super::scrollbar::thin_vertical_fade(popout.scroll.clone())),
                     )
                     .children(message.map(|message| div().flex_none().child(message)))
                     .when(bot, |c| {
@@ -949,6 +1019,10 @@ impl Root {
             point(popout.anchor.right() + px(popout.gap), popout.anchor.top())
         };
         let card = card.child(self.popout_card_probe(super::keyboard::Layer::Profile));
+        // A user popout opened from the activity popout's header is one of its portals.
+        let card = card.when(self.inventory_profile_child(), |card| {
+            card.child(self.inventory_child_probe(cx))
+        });
         let card = super::keyboard::outside(card, super::keyboard::Layer::Profile, cx);
         Some(
             deferred(
@@ -1016,9 +1090,9 @@ impl Root {
             .when(!outgoing, |this| this.cursor_pointer())
             .on_click(cx.listener(move |this, _, _, cx| match relationship {
                 Some(super::friends::RELATIONSHIP_OUTGOING) if cancel => {
-                    this.set_relationship(user, None, cx)
+                    this.set_relationship(user, false, cx)
                 }
-                None | Some(0) => this.set_relationship(user, Some(0), cx),
+                None | Some(0) => this.add_friend(user, super::relationship_write::location::profile(probe), cx),
                 Some(
                     super::friends::RELATIONSHIP_OUTGOING | super::blocked::RELATIONSHIP_BLOCKED,
                 ) => {}
@@ -1276,5 +1350,14 @@ mod bio_tests {
         assert!(should_show_clamped_bio(false, "Hello world"));
         assert!(!should_show_clamped_bio(true, "Hello world"));
         assert!(!should_show_clamped_bio(false, "   "));
+    }
+
+    #[test]
+    fn popout_message_max_height_matches_half_viewport_with_floor() {
+        assert_eq!(popout_message_max_height(1080.), 540.);
+        assert_eq!(popout_message_max_height(720.), 360.);
+        assert_eq!(popout_message_max_height(440.), 220.);
+        assert_eq!(popout_message_max_height(300.), 80.);
+        assert_eq!(popout_message_max_height(100.), 44.);
     }
 }

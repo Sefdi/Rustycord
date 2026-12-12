@@ -45,15 +45,23 @@ impl Render for Popout {
         let area = window.viewport_size();
         let (width, height) = (f32::from(area.width), f32::from(area.height));
         let id = window.window_handle().window_id();
+        // The reads of this window's animations belong to its own view: an entrance (a menu's fade) counts as shown
+        // when this window drew it last time, however often the main window was drawn in between. Counted against
+        // the main window's draws instead, an open menu here was taken for a new one and faded in again (it blinked).
+        let view = cx.entity_id();
         let (body, modal, tips) = self
             .root
             .upgrade()
             .map(|root| {
+                super::image_cache::start(cx);
                 root.update(cx, |root, cx| {
+                    super::motion::begin_view(view);
                     let body = root.call_popout_body(width, height, cx);
                     let modal = root.popout_voice_alert_modal(cx);
                     root.flush_image_demands(cx);
-                    (body, modal, root.tip_layer_in(Some(id)))
+                    let tips = root.tip_layer_in(Some(id));
+                    super::motion::leave_view();
+                    (body, modal, tips)
                 })
             })
             .unwrap_or_default();
@@ -102,6 +110,9 @@ impl Render for Popout {
             .children(body)
             .children(modal)
             .children(tips)
+            // Its own driver, as every view that reads its animations under `begin_view`: one moving here (a menu
+            // fading in) asks for this window's next frame, which the main window's draws no longer bring.
+            .child(super::motion::region_driver())
     }
 }
 
@@ -143,6 +154,8 @@ impl Root {
             }
         }
         self.vv.menu = None;
+        // The call leaves this window's tree with the Pop Out button the pointer was on.
+        self.call_controls_moved();
         let root = cx.entity().downgrade();
         // The window draws its first frame as it opens, and that frame reads this view: it opens once this update
         // is over.
@@ -190,6 +203,7 @@ impl Root {
                                 root.drop_tips_of(id);
                                 root.vv.popout_on_top = false;
                                 root.vv.popout = None;
+                                root.call_controls_moved();
                                 cx.notify();
                                 true
                             })
@@ -233,6 +247,7 @@ impl Root {
     pub(super) fn close_call_popout(&mut self, cx: &mut Context<Self>) {
         self.vv.popout_on_top = false;
         if let Some(handle) = self.vv.popout.take() {
+            self.call_controls_moved();
             self.drop_tips_of(gpui::AnyWindowHandle::from(handle).window_id());
             // The window may be the one handling the press that closes it: it goes once this update is over.
             cx.defer(move |cx| {

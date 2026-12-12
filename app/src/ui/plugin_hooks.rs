@@ -39,12 +39,13 @@ pub(in crate::ui) use custom_timestamps::{custom_header_time, custom_tooltip_tim
 pub(in crate::ui) mod banners_everywhere;
 pub(in crate::ui) mod client_theme;
 pub(in crate::ui) mod custom_user_colors;
+mod dataset_cache;
 pub(in crate::ui) mod dearrow;
 pub(in crate::ui) mod declutter;
 pub(in crate::ui) mod decode_base64;
 pub(in crate::ui) mod discord_dev_banner;
-pub(in crate::ui) mod draft_navigator;
 pub(in crate::ui) mod drag_favorite_emotes;
+pub(in crate::ui) mod draft_navigator;
 pub(in crate::ui) mod dragify;
 pub(in crate::ui) mod duplicate_category;
 pub(in crate::ui) mod equi_tweaks;
@@ -133,7 +134,7 @@ pub(in crate::ui) mod save_favorite_gifs;
 pub(in crate::ui) mod scheduled_messages;
 pub(in crate::ui) mod sekai_stickers;
 pub(in crate::ui) mod shiki_codeblocks;
-mod show_badges_in_chat;
+pub(in crate::ui) mod show_badges_in_chat;
 pub(in crate::ui) mod show_me_your_name;
 pub(in crate::ui) mod show_message_embeds;
 pub(in crate::ui) mod show_timeout_duration;
@@ -212,11 +213,13 @@ mod download_all;
 mod equibop_stream_fixes;
 pub(in crate::ui) mod friend_tags;
 pub(in crate::ui) mod friendship_ranks;
-pub(in crate::ui) use equibop_stream_fixes::equibop_screen_settings;
+pub(in crate::ui) use equibop_stream_fixes::{equibop_can_stream, equibop_screen_settings};
 mod experiments;
 pub(in crate::ui) use experiments::experiments_on;
 mod expression_manager;
+pub(in crate::ui) mod fake_nitro;
 pub(crate) use expression_manager::sticker_url as expression_sticker_url;
+pub(in crate::ui) use fake_nitro::fake_nitro_stream_quality;
 mod fix_youtube_embeds;
 pub(in crate::ui) use fix_youtube_embeds::{
     VideoDescription, toggle_video_description, video_description, youtube_embed_policy,
@@ -229,7 +232,8 @@ mod gif_maker;
 pub(in crate::ui) use gif_maker::gif_maker_picker;
 mod gif_provider_switcher;
 pub(in crate::ui) use gif_provider_switcher::{
-    gif_provider, gif_provider_badge, gif_provider_placeholder,
+    PROVIDER_OPTIONS as GIF_PROVIDER_OPTIONS, gif_provider, gif_provider_badge, gif_provider_key,
+    gif_provider_label, gif_provider_placeholder, gif_provider_switcher_on, set_gif_provider,
 };
 mod global_badges;
 mod greet_sticker_picker;
@@ -249,8 +253,8 @@ mod keyword_notify;
 pub(in crate::ui) use keyword_notify::TAB_LABEL as KEYWORD_TAB_LABEL;
 mod limitless_screenshare;
 pub(in crate::ui) use limitless_screenshare::{
-    limitless_fpss, limitless_resolutions, limitless_stored_fps, limitless_stored_resolution,
-    limitless_tile_slider,
+    limitless_fpss, limitless_resolutions, limitless_settings, limitless_stored_fps,
+    limitless_stored_resolution, limitless_tile_slider, limitless_unlocked,
 };
 mod member_count;
 mod message_clicks;
@@ -258,15 +262,15 @@ pub(in crate::ui) mod message_colors;
 mod message_logger;
 pub(in crate::ui) use message_logger::{
     message_logger_attachment_gray, message_logger_deleted, message_logger_highlight,
-    message_logger_history, message_logger_menu, message_logger_on, message_logger_scope,
-    scoped_token,
+    message_logger_history, message_logger_logged, message_logger_menu, message_logger_on,
+    message_logger_scope, scoped_token,
 };
 mod message_logger_enhanced;
 pub(in crate::ui) use message_logger_enhanced::{
     IMAGE_PREFIX as MLE_IMAGE_PREFIX, message_logger_enhanced_on, message_logger_enhanced_view_open,
 };
 mod message_peek;
-mod message_pronouns;
+pub(in crate::ui) mod message_pronouns;
 mod message_tags;
 mod more_quick_reactions;
 pub(in crate::ui) use more_quick_reactions::{
@@ -334,6 +338,7 @@ pub(in crate::ui) mod status_while_active;
 pub(in crate::ui) use silent_typing::{silent_typing_hides_chat_bar, silent_typing_hides_dm_list};
 mod split_large_messages;
 mod spotify_crack;
+pub(in crate::ui) use spotify_crack::spotify_keep_activity_on_idle;
 pub(in crate::ui) use spotify_crack::spotify_no_auto_pause;
 pub(crate) use spotify_crack::spotify_premium_forced;
 mod steam_status_sync;
@@ -355,6 +360,23 @@ pub(in crate::ui) use user_voice_show::Place as VoicePlace;
 mod userpfp;
 pub(in crate::ui) use userpfp::{userpfp_avatar, userpfp_live_avatar, userpfp_server_avatar};
 mod usrbg;
+
+pub(crate) fn is_streaming_public_dataset(key: &str) -> bool {
+    key == usrbg::KEY || key == userpfp::KEY || key == global_badges::KEY
+}
+
+pub(crate) fn ingest_public_dataset(key: &str, url: &str, bytes: &[u8]) -> bool {
+    if key == usrbg::KEY {
+        return usrbg::ingest_bytes(bytes);
+    }
+    if key == userpfp::KEY {
+        return userpfp::ingest_bytes(url, bytes);
+    }
+    if key == global_badges::KEY {
+        return global_badges::ingest_bytes(url, bytes);
+    }
+    false
+}
 pub(in crate::ui) use usrbg::{usrbg_banner, usrbg_voice_background};
 mod unlocked_avatar_zoom;
 pub(in crate::ui) use unlocked_avatar_zoom::crop_max_zoom;
@@ -376,7 +398,9 @@ mod who_reacted;
 mod zip_preview;
 
 pub(in crate::ui) use account_panel::ANCHOR as ACCOUNT_PANEL_ANCHOR;
-pub(in crate::ui) use always_animate::{Part as AnimatePart, always_animate};
+pub(in crate::ui) use always_animate::{
+    Part as AnimatePart, always_animate, always_animate_enabled,
+};
 pub(in crate::ui) use download_all::{DOWNLOAD_ALL, download_all};
 
 pub(super) use message_clicks::follow as follow_message_clicks;
@@ -898,8 +922,10 @@ impl super::Root {
     }
 }
 
-/// NoNitroUpsell (Equicord `src/equicordplugins/noNitroUpsell`): `premiumTypeOverride = 2` while it is on, so every
-/// place that reads the account's tier takes it as Nitro and leaves its upsell out, as the original tricks the client.
+/// NoNitroUpsell (Equicord `src/equicordplugins/noNitroUpsell`): `premiumTypeOverride = 2` while it is on, so the
+/// upsells, labels and hints read the account as Nitro and are left out (`Root::premium`). What may really be sent,
+/// used or saved keeps the account's own tier (`Root::account_premium`, the original's `premiumTypeActual`), as
+/// FakeNitro's `canUseEmotes` and `canUseStickers` read it.
 pub(super) fn premium_type_override() -> Option<u64> {
     if crate::plugins::bypassed() {
         return None;
@@ -907,7 +933,7 @@ pub(super) fn premium_type_override() -> Option<u64> {
     crate::plugins::with(premium_type_override_in)
 }
 
-fn premium_type_override_in(state: &State) -> Option<u64> {
+pub(in crate::ui) fn premium_type_override_in(state: &State) -> Option<u64> {
     state.is_on("NoNitroUpsell").then_some(2)
 }
 
@@ -1771,6 +1797,14 @@ mod tests {
             assert!(more_user_tags::read(&state).is_none());
             assert!(!more_user_tags::hides_bot_tag_in(&state));
             assert_eq!(more_user_tags::app_tag_text_in(&state), "APP");
+            assert_eq!(
+                equibop_stream_fixes::equibop_can_stream_in(
+                    &state,
+                    dc_media::screen::Resolution::P1440,
+                    60
+                ),
+                None
+            );
             assert!(instant_screenshare::read(&state).is_none());
             assert!(!instant_screenshare::keybind_on_in(&state));
             assert_eq!(screen_recorder::plus_label_in(&state, false), None);

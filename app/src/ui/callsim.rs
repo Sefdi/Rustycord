@@ -187,7 +187,8 @@ impl Root {
     /// `golive <quality> motion|static|text`, `golive stop`, `camera`, `volume <peer> <percent>`,
     /// `peer add <name> [same-account]`, `peer <name> camera on|off`, `peer <name> stream start <quality> <content>`,
     /// `peer <name> stream stop`, `peer <name> watch me|<other>`, `peer <name> unwatch me|<other>`,
-    /// `peer <name> leave`, `peer <name> shot <owner> camera|stream <png>`, `link <name> ...` (see [`shape`]),
+    /// `peer <name> leave`, `peer <name> shot <owner> camera|stream <png>`, `viewers <owner> [name...]`,
+    /// `link <name> ...` (see [`shape`]),
     /// `sfu twcc on|off remb on|off rr on|off`, `server move`, `kick [stay|moved|gone]`, `stats [seconds]`,
     /// `reset`, `state`, `log`.
     pub(crate) fn script_callsim(&mut self, words: &[&str], cx: &mut Context<Self>) -> String {
@@ -220,6 +221,11 @@ impl Root {
                 self.leave_voice(cx);
                 "left".to_owned()
             }
+            // The latest decoded picture of a stream we watch, raw, for colour comparisons made outside the app.
+            ["picture", name, path] => match user_of(name) {
+                Some(owner) => self.video_write_picture(owner, std::path::Path::new(path)),
+                None => format!("no participant {name}"),
+            },
             ["watch", name] => match user_of(name) {
                 Some(owner) => {
                     sim.my_board().arm(owner, "stream");
@@ -246,6 +252,20 @@ impl Root {
                 }
                 None => format!("no participant {name}"),
             },
+            // The focus on a stream tile without watching it (the tile's Focus): its preview and Watch Stream, large.
+            ["focus", name] => match user_of(name) {
+                Some(owner) => {
+                    self.vv.focus.tile = Some((owner, super::video_tiles::TileKind::Stream));
+                    cx.notify();
+                    format!("focused the stream of {name}")
+                }
+                None => format!("no participant {name}"),
+            },
+            // Where the stream tile of a participant stands: preview, connecting, loading or picture.
+            ["tile", name] => match user_of(name) {
+                Some(owner) => format!("stream tile of {name}: {}", self.stream_tile_phase_name(owner)),
+                None => format!("no participant {name}"),
+            },
             ["unwatch", name] => match user_of(name) {
                 Some(owner) => {
                     self.unwatch_stream_of(owner, cx);
@@ -253,6 +273,21 @@ impl Root {
                 }
                 None => format!("no participant {name}"),
             },
+            // `viewers <owner> [name...]`: the stream of `owner` is watched by those peers as far as `STREAM_UPDATE`
+            // says; nobody connects to it.
+            ["viewers", owner, names @ ..] => {
+                let Some(owner) = user_of(owner) else {
+                    return format!("no participant {owner}");
+                };
+                let mut viewers = Vec::new();
+                for name in names {
+                    match user_of(name) {
+                        Some(user) => viewers.push(user),
+                        None => return format!("no participant {name}"),
+                    }
+                }
+                sim.stream_viewers(owner, viewers)
+            }
             ["golive", "stop"] => {
                 self.stream_stop(cx);
                 "our stream stops".to_owned()
@@ -351,7 +386,7 @@ impl Root {
                     (Some((width, height, fps)), Some(content)) => {
                         sim.peer_stream_start(name, width, height, fps, content)
                     }
-                    _ => "usage: callsim peer <name> stream start 1440p60 motion|static|text".to_owned(),
+                    _ => "usage: callsim peer <name> stream start 1440p60 motion|static|text|bars".to_owned(),
                 }
             }
             ["peer", name, "stream", "stop"] => sim.peer_stream_stop(name),

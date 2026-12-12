@@ -27,6 +27,7 @@ mod hitch;
 pub(crate) mod native;
 mod pace;
 mod settle;
+mod stream;
 mod ticks;
 
 const STEP_GAP: Duration = Duration::from_millis(60);
@@ -140,6 +141,7 @@ pub async fn run(
         .filter(|step| !step.is_empty())
     {
         let words: Vec<&str> = step.split_whitespace().collect();
+        let step_started = std::time::Instant::now();
         match words.as_slice() {
             ["crawl", rest @ ..] => {
                 let report = crawl::run(rest, window, &root, cx).await;
@@ -195,30 +197,50 @@ pub async fn run(
                     )
                 });
             }
-            // `window size <w> <h>`: sets the content size of the window (the harness cannot drag an edge), as a
-            // resize by hand does. `window size` alone prints the current one.
-            ["window", "size", rest @ ..] => {
-                let want = match rest {
-                    [w, h] => w.parse::<f32>().ok().zip(h.parse::<f32>().ok()),
-                    _ => None,
-                };
-                let now = cx.update(|cx| {
-                    window
-                        .update(cx, |_, window, _| {
-                            if let Some((w, h)) = want {
-                                window.resize(gpui::size(gpui::px(w), gpui::px(h)));
-                            }
-                            let size = window.viewport_size();
-                            (f32::from(size.width), f32::from(size.height))
-                        })
-                        .unwrap_or_default()
-                });
-                let _ = writeln!(output, "window size: {} x {}", now.0, now.1);
-            }
+            words if window_step(words, window, cx, &mut output) => {}
             ["native", "move", x, y] => {
                 if let Some(position) = at(x, y) {
                     let result = native::move_pointer(window, position, cx).await;
                     let _ = writeln!(output, "native move: {result}");
+                }
+            }
+            // `native flood <x> <y> <dy> <ms>`: posts pointer moves once a millisecond for `ms` milliseconds, going
+            // down from the point `dy` pixels and back a pixel at a time (a high-rate mouse moving along a column).
+            ["native", "flood", x, y, dy, ms] => {
+                if let Some(position) = at(x, y)
+                    && let (Ok(dy), Ok(ms)) = (dy.parse::<u32>(), ms.parse::<u64>())
+                {
+                    let result =
+                        native::flood_pointer(window, position, dy, ms.min(30_000), cx).await;
+                    let _ = writeln!(output, "native flood: {result}");
+                }
+            }
+            // `pulse <hz> <ms>`: for `ms` milliseconds a background thread finishes a piece of work `hz` times a second
+            // and each result redraws the main view, as a stream's decoded frames do; each is timed as `wait.pulse`.
+            ["pulse", hz, ms] => {
+                if let (Ok(hz), Ok(ms)) = (hz.parse::<u32>(), ms.parse::<u64>()) {
+                    let period = Duration::from_secs_f64(1. / f64::from(hz.clamp(1, 240)));
+                    let started = std::time::Instant::now();
+                    let end = started + Duration::from_millis(ms.min(30_000));
+                    let mut due = started + period;
+                    let mut pulses = 0u32;
+                    while due < end {
+                        cx.background_executor()
+                            .spawn(async move {
+                                let now = std::time::Instant::now();
+                                if due > now {
+                                    std::thread::sleep(due - now);
+                                }
+                            })
+                            .await;
+                        due += period;
+                        cx.update(|cx| {
+                            crate::latency::pulse();
+                            crate::ui::regions::wake_main(cx);
+                        });
+                        pulses += 1;
+                    }
+                    let _ = writeln!(output, "pulse: {pulses}");
                 }
             }
             ["native", "leave"] => {
@@ -494,10 +516,16 @@ pub async fn run(
                 });
                 let _ = writeln!(output, "{note:?}");
             }
-            // Capture only: `profile-popout <user id>` opens that person's popout as if their name at 400,80 was pressed.
-            ["profile-popout", user] => {
+            // Capture only: `profile-popout <user id> [x y width height]` opens that person's popout as if their name
+            // at those bounds (400,80 40x20 when left out) was pressed.
+            ["profile-popout", user, rest @ ..] => {
                 let user = user.parse::<u64>().unwrap_or(0);
-                let note = root.update(cx, |root, cx| root.script_profile_popout(user, cx));
+                let bounds: Vec<f32> = rest.iter().filter_map(|value| value.parse().ok()).collect();
+                let anchor = match bounds.as_slice() {
+                    [x, y, width, height] => Some((*x, *y, *width, *height)),
+                    _ => None,
+                };
+                let note = root.update(cx, |root, cx| root.script_profile_popout(user, anchor, cx));
                 let _ = writeln!(output, "{note}");
             }
             // Capture only: `menu-run <row label with _ for spaces>` runs a row of the open message menu.
@@ -588,6 +616,42 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_view_as_role(rest, cx));
                 let _ = writeln!(output, "{line}");
             }
+            // Capture only: `friend-request <answer json>` presses Add Friend's Send and answers it locally;
+            // `friend-add <user id> <answer json>` does the same for a context menu's Add Friend. Nothing is sent.
+            ["friend-request", json @ ..] => {
+                let text = json.join(" ");
+                let line = root.update(cx, |root, cx| root.script_friend_request(&text, cx));
+                let _ = writeln!(output, "friend-request: {line}");
+            }
+            ["friend-add", user, json @ ..] => {
+                let text = json.join(" ");
+                let line = root.update(cx, |root, cx| root.script_friend_add(user, &text, cx));
+                let _ = writeln!(output, "friend-add: {line}");
+            }
+            // Capture only: `group-dm-picker <ids,>` opens New Message with those people picked.
+            ["group-dm-picker", picked] => {
+                let result = cx.update(|cx| {
+                    window.update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| {
+                            root.script_group_dm_picker(picked, window, cx)
+                        })
+                    })
+                });
+                let _ = writeln!(output, "group-dm-picker: {result:?}");
+            }
+            // Capture only: `group-dm-create <picked ids,> <channel id|-> <answer json>...` runs the group DM picker's
+            // Create with those people and answers each request it makes with the next answer. Nothing is sent.
+            ["group-dm-create", picked, channel, json @ ..] => {
+                let text = json.join(" ");
+                let answers: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&text)
+                    .into_iter::<serde_json::Value>()
+                    .filter_map(Result::ok)
+                    .collect();
+                let line = root.update(cx, |root, cx| {
+                    root.script_group_dm_create(picked, channel, &answers, cx)
+                });
+                let _ = writeln!(output, "group-dm-create: {line}");
+            }
             // `limited-access`: a request refused for limited access, as `net` reports it (module 218642).
             ["limited-access"] => {
                 cx.update(|cx| {
@@ -677,6 +741,12 @@ pub async fn run(
                 root.update(cx, |root, cx| root.script_frames_announcement(cx));
                 let _ = writeln!(output, "frames-announcement: shown");
             }
+            // Capture only: `invite-join <card|dialog|join-guild|lurker|lurk> <code|guild id> <answer json>`: that place's
+            // join answered locally with the answer (a captcha opens the captcha modal). The join is never sent.
+            ["invite-join", rest @ ..] => {
+                let line = root.update(cx, |root, cx| root.script_invite_join(rest, cx));
+                let _ = writeln!(output, "invite-join: {line}");
+            }
             ["invite-error", code] => {
                 let line = root.update(cx, |root, cx| root.script_invite_error(code, cx));
                 let _ = writeln!(output, "invite-error: {line}");
@@ -688,6 +758,11 @@ pub async fn run(
                     })
                 });
                 let _ = writeln!(output, "{note:?}");
+            }
+            // `inbox state`: the open tab, the account's `inbox.current_tab`, the Mentions list and the page's scroll.
+            ["inbox", "state"] => {
+                let note = cx.update(|cx| root.read(cx).script_inbox_state());
+                let _ = writeln!(output, "{note}");
             }
             // Positive `dy` scrolls the content up, as a wheel turned toward the user does.
             ["scroll", x, y, dy] => {
@@ -1248,6 +1323,11 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_overlay(rest, cx));
                 let _ = writeln!(output, "{line}");
             }
+            // The Voice & Video camera preview: `camera-test synthetic|stop|state`.
+            ["camera-test", arg] => {
+                let line = root.update(cx, |root, cx| root.script_camera_test(arg, cx));
+                let _ = writeln!(output, "camera-test: {line}");
+            }
             // Opens a settings page by its label in lower case with dashes, as the captures are named.
             ["settings", page] => {
                 let page = (*page).to_owned();
@@ -1309,6 +1389,22 @@ pub async fn run(
                 let line = root.read_with(cx, |root, _| root.script_connect_state());
                 let _ = writeln!(output, "{line}");
             }
+            // `call fullscreen`: Full Screen of the call bar on or off. `call idle`: whether the call view is idle and
+            // what holds it off.
+            #[cfg(feature = "capture")]
+            ["call", "fullscreen"] => {
+                let line = window
+                    .update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| root.script_call_fullscreen(window, cx))
+                    })
+                    .unwrap_or_else(|error| format!("call fullscreen: {error}"));
+                let _ = writeln!(output, "{line}");
+            }
+            #[cfg(feature = "capture")]
+            ["call", "idle"] => {
+                let line = root.read_with(cx, |root, _| root.script_call_idle());
+                let _ = writeln!(output, "call idle: {line}");
+            }
             ["dmcall", rest @ ..] => {
                 let line = root.update(cx, |root, cx| root.script_dmcall(rest, cx));
                 let _ = writeln!(output, "dmcall: {line}");
@@ -1340,6 +1436,14 @@ pub async fn run(
                     line
                 });
                 let _ = writeln!(output, "ch: {line}");
+            }
+            // Capture only: `fakenitro probe` logs what FakeNitro would send for another server's emoji and sticker in
+            // the open channel, and `fakenitro composer` what the composer's text would go out as; nothing is sent
+            // (`ui/plugin_hooks/fake_nitro.rs`).
+            #[cfg(feature = "capture")]
+            ["fakenitro", rest @ ..] => {
+                let line = root.update(cx, |root, cx| root.script_fake_nitro(rest, cx));
+                let _ = writeln!(output, "{line}");
             }
             // Capture only: the call, stream and report surveys (`ui::feedback`).
             #[cfg(feature = "capture")]
@@ -1441,6 +1545,16 @@ pub async fn run(
                     if *state == "published" { 2 } else { 1 },
                     std::sync::atomic::Ordering::Relaxed,
                 );
+            }
+            // A colour theme on screen for this run only, as the Appearance page would draw it (nothing is saved).
+            ["client-theme", rest @ ..] => {
+                let line = root.update(cx, |root, cx| {
+                    let line = root.script_client_theme(rest);
+                    cx.refresh_windows();
+                    cx.notify();
+                    line
+                });
+                let _ = writeln!(output, "client-theme: {line}");
             }
             // A preference of the proto settings, read as the account holds it, or changed as its row would.
             ["pref", rest @ ..] => {
@@ -1716,11 +1830,16 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_server_shop(&arg, cx));
                 let _ = writeln!(output, "{line}");
             }
-            // `onboarding-flow [cover|connections|prompt|rules]`: Member-facing Server Onboarding flow (215764).
+            // `onboarding-flow [cover|connections|prompt|dropdown|dropdown-open|rules]`: the member onboarding flow
+            // (215764) of the open server on that step (`ui/member_onboarding.rs`), in memory.
             ["onboarding-flow", rest @ ..] => {
                 let arg = rest.join(" ");
-                let line = root.update(cx, |root, cx| root.script_onboarding_flow(&arg, cx));
-                let _ = writeln!(output, "{line}");
+                let line = cx.update(|cx| {
+                    window.update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| root.script_onboarding_flow(&arg, window, cx))
+                    })
+                });
+                let _ = writeln!(output, "{line:?}");
             }
             // `nitro-referral [select|remind|sent|error|rowerr|bannererr]`: Share Nitro Trial Friend Picker (581846).
             ["nitro-referral", rest @ ..] => {
@@ -2345,7 +2464,7 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| {
                     let line = match rest {
                         ["page", page] => root.script_search_page(page.parse().unwrap_or(1), cx),
-                        _ => root.script_search(rest),
+                        _ => root.script_search(rest, cx),
                     };
                     cx.notify();
                     line
@@ -2489,17 +2608,8 @@ pub async fn run(
             }
             // Capture only: `window restore` restores the window after `window minimize`; `window move <x> <y>` puts
             // its top-left corner at a screen point, as a drag of the title bar does.
-            ["window", "iconic"] => {
-                let result =
-                    window.update(cx, |_, window, _| native::minimize_or_restore(window, true));
-                let _ = writeln!(output, "window: iconic {result:?}");
-            }
-            ["window", "restore"] => {
-                let result = window.update(cx, |_, window, _| {
-                    native::minimize_or_restore(window, false)
-                });
-                let _ = writeln!(output, "window: restore {result:?}");
-            }
+            // `window minimized-size` posts a second `WM_SIZE` with `SIZE_MINIMIZED` to the window, as Windows can send
+            // one more while it is minimized: the window must still draw after `window restore`.
             ["window", "move", x, y] => {
                 let result = match (x.parse::<i32>(), y.parse::<i32>()) {
                     (Ok(x), Ok(y)) => window
@@ -2694,6 +2804,15 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_content(rest, cx));
                 let _ = writeln!(output, "{line}");
             }
+            // Capture only: `members sim <guild id> <member count>` (see `ui/member_subscriptions.rs`).
+            ["members", rest @ ..] => {
+                let line = root.update(cx, |root, cx| {
+                    let line = root.script_members(rest);
+                    cx.notify();
+                    line
+                });
+                let _ = writeln!(output, "{line}");
+            }
             // Capture only: `jump <message id>`, `jump reply` (the first reply whose original is not loaded),
             // `jump present`, `jump state` (see `ui/jump.rs`).
             ["jump", rest @ ..] => {
@@ -2781,6 +2900,23 @@ pub async fn run(
             }
             // Measurements, see `perf.rs`: `perf sample <label>` (process counters), `perf caches` (sizes of the app's
             // own caches), `perf start` (when the content and the loading screen's end showed).
+            // The latency spans (`latency.rs`, on with `RUSTYCORD_LATENCY=1`): `latency report <label>` prints a line
+            // per measure, `latency dump` one per finished span, `latency reset` forgets the finished spans.
+            ["latency", "report", label @ ..] => {
+                let prefix = match label.join("_") {
+                    label if label.is_empty() => "latency ".to_owned(),
+                    label => format!("latency {label}."),
+                };
+                for line in crate::latency::report() {
+                    let _ = writeln!(output, "{}", line.replacen("latency ", &prefix, 1));
+                }
+            }
+            ["latency", "dump"] => {
+                for line in crate::latency::dump() {
+                    let _ = writeln!(output, "{line}");
+                }
+            }
+            ["latency", "reset"] => crate::latency::reset(),
             ["perf", "watch", "begin"] => crate::perf::watch_begin(),
             ["perf", "watch", "end", label @ ..] => {
                 let _ = writeln!(
@@ -2795,15 +2931,54 @@ pub async fn run(
                 let (working, private, private_peak) = crate::perf::memory();
                 let (heap, heap_peak) = crate::perf::heap();
                 let (image, mapped, committed_private) = crate::perf::committed();
+                let private_ws = crate::perf::private_working_set();
                 let _ = writeln!(
                     output,
-                    "perf sample {}: wall_ms={} cpu_ms={} ui_thread_cpu_ms={} working_set={working} private={private} private_peak={private_peak} heap={heap} heap_peak={heap_peak} commit_image={image} commit_mapped={mapped} commit_private={committed_private} threads={} renders={renders}",
+                    "perf sample {}: wall_ms={} cpu_ms={} ui_thread_cpu_ms={} working_set={working} private={private} private_peak={private_peak} private_ws={private_ws} heap={heap} heap_peak={heap_peak} commit_image={image} commit_mapped={mapped} commit_private={committed_private} threads={} renders={renders}",
                     label.join(" "),
                     crate::perf::since_process_start_ms(),
                     crate::perf::cpu_ms(),
                     crate::perf::thread_cpu_ms(),
                     crate::perf::threads(),
                 );
+            }
+            // `perf release <reason>`: what the window leaving sight or memory pressure releases
+            // (`ui::memory_release`), as if that had happened.
+            ["perf", "release", reason] => {
+                let reason = match *reason {
+                    "unfocused" => Some(crate::ui::memory_release::Reason::Unfocused),
+                    "hidden" => Some(crate::ui::memory_release::Reason::Hidden),
+                    "hidden-again" => Some(crate::ui::memory_release::Reason::HiddenAgain),
+                    "moderate" => Some(crate::ui::memory_release::Reason::Moderate),
+                    "critical" => Some(crate::ui::memory_release::Reason::Critical),
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    root.update(cx, |root, cx| root.release_memory(reason, cx));
+                }
+                let _ = writeln!(output, "perf release: {reason:?}");
+            }
+            // `perf heaptrim`: the heap-return thread's calls so far and the time they took.
+            ["perf", "heaptrim"] => {
+                let _ = writeln!(output, "perf heaptrim: {}", crate::heap_trim::stats());
+            }
+            // `perf power`: the process's EcoQoS state as Windows reports it.
+            ["perf", "power"] => {
+                let _ = writeln!(output, "perf power: {}", crate::power::describe());
+            }
+            // `perf memreport <label>`: the memory report (`--mem-report`) now, labelled.
+            ["perf", "memreport", label @ ..] => {
+                let label = label.join(" ");
+                let written = match crate::mem_report::requested_path() {
+                    Some(path) => {
+                        let rows = root.read_with(cx, |root, cx| root.mem_report_rows(cx));
+                        let unfocused = cx.update(|cx| cx.active_window().is_none());
+                        crate::mem_report::write(&path, &rows, unfocused, &label);
+                        path.display().to_string()
+                    }
+                    None => "not asked for".to_owned(),
+                };
+                let _ = writeln!(output, "perf memreport {label}: {written}");
             }
             // `perf ticks <ms> <label>`: what the window does by itself for `ms` (see `ticks.rs`).
             // `perf pace <ms> <view> <label>`: frames the window paces itself, against its monitor's rate (see `pace.rs`).
@@ -2813,6 +2988,17 @@ pub async fn run(
                     view,
                     &label.join(" "),
                     window,
+                    cx,
+                )
+                .await;
+                let _ = writeln!(output, "{line}");
+            }
+            // `perf stream <ms> <fps> <label>`: a watched stream's pictures from decoder to screen (see `stream.rs`).
+            ["perf", "stream", ms, fps, label @ ..] => {
+                let line = stream::run(
+                    ms.parse().unwrap_or(5000),
+                    fps.parse().unwrap_or(30.),
+                    &label.join(" "),
                     cx,
                 )
                 .await;
@@ -2863,6 +3049,24 @@ pub async fn run(
             ["perf", "threads", which] => {
                 let line = crate::perf::threads_report(*which == "begin");
                 let _ = writeln!(output, "perf {line}");
+            }
+            // `perf prof begin [thread id]` samples the UI thread (or that thread) every millisecond; `perf prof end
+            // [top]` names the functions it was in (`perf/prof.rs`).
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            ["perf", "prof", "begin", rest @ ..] => {
+                // `waker`: the thread woken most often over two seconds.
+                let thread = match rest.first() {
+                    Some(&"waker") => crate::perf::busiest_waker(std::time::Duration::from_secs(2)),
+                    other => other.and_then(|id| id.parse::<u32>().ok()),
+                };
+                let _ = writeln!(output, "perf {}", crate::perf::prof::begin(thread));
+            }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            ["perf", "prof", "end", rest @ ..] => {
+                let top = rest.first().and_then(|n| n.parse().ok()).unwrap_or(25);
+                for line in crate::perf::prof::end(top) {
+                    let _ = writeln!(output, "perf {line}");
+                }
             }
             ["perf", "ws"] => {
                 for line in crate::perf::working_set_report() {
@@ -3240,6 +3444,14 @@ pub async fn run(
                 let report = root.read_with(cx, |root, _| root.gif_favorites_report());
                 let _ = writeln!(output, "gif favorites: {report}");
             }
+            // `gif losses`: why tiles lost their pictures so far, and how many posters and streams started.
+            ["gif", "losses"] => {
+                let _ = writeln!(
+                    output,
+                    "gif losses: {}",
+                    crate::ui::gif_tiles::losses::report()
+                );
+            }
             ["gif", "state"] => {
                 let report = root.read_with(cx, |root, _| root.gif_report());
                 let _ = writeln!(output, "gif state: {report}");
@@ -3377,6 +3589,10 @@ pub async fn run(
                         root.update(cx, |root, cx| root.script_template_accept(&arg, window, cx))
                     })
                     .unwrap_or_else(|_| "template-accept: window closed".to_owned());
+                let _ = writeln!(output, "{msg}");
+            }
+            ["shop-countdown", seconds] => {
+                let msg = root.update(cx, |root, cx| root.script_shop_countdown(seconds, cx));
                 let _ = writeln!(output, "{msg}");
             }
             ["shop-error", rest @ ..] => {
@@ -3606,6 +3822,14 @@ pub async fn run(
                     .unwrap_or_else(|_| "share-moment: window closed".to_owned());
                 let _ = writeln!(output, "{msg}");
             }
+            ["new-thread"] => {
+                let msg = window
+                    .update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| root.script_new_thread(window, cx))
+                    })
+                    .unwrap_or_else(|_| "new-thread: window closed".to_owned());
+                let _ = writeln!(output, "{msg}");
+            }
             ["share-custom-theme", rest @ ..] => {
                 let arg = rest.join(" ");
                 let msg = window
@@ -3627,6 +3851,136 @@ pub async fn run(
         }
         let _ = std::fs::write(&log, &output);
         cx.background_executor().timer(STEP_GAP).await;
+        // A step that came back far later than it asked for: a timer answered late, or the script's task waited.
+        let asked = Duration::from_millis(match words.as_slice() {
+            ["wait", ms] | ["pulse", _, ms] | ["native", "flood", _, _, _, ms] => {
+                ms.parse().unwrap_or(0)
+            }
+            _ => 0,
+        }) + STEP_GAP;
+        let overran = step_started.elapsed().saturating_sub(asked);
+        if overran >= SLOW_STEP {
+            let _ = writeln!(
+                output,
+                "slow step: {} came back {} ms late",
+                words.first().unwrap_or(&""),
+                overran.as_millis()
+            );
+        }
     }
     let _ = std::fs::write(log, output);
+}
+
+/// How much later than asked a step may come back before the log says so.
+const SLOW_STEP: Duration = Duration::from_millis(500);
+
+/// Runs the steps of `script` that need only the window: `wait`, `window size`, `window iconic`, `window restore`,
+/// `window minimized-size` and `render`. A capture of the login screen has no main view for the other steps.
+pub async fn run_window_steps(
+    script: &str,
+    window: AnyWindowHandle,
+    log: PathBuf,
+    cx: &mut AsyncApp,
+) {
+    let mut output = String::new();
+    for step in script
+        .split(';')
+        .map(str::trim)
+        .filter(|step| !step.is_empty())
+    {
+        let words: Vec<&str> = step.split_whitespace().collect();
+        match words.as_slice() {
+            ["wait", ms] => {
+                let ms = ms.parse().unwrap_or(0);
+                cx.background_executor()
+                    .timer(Duration::from_millis(ms))
+                    .await;
+            }
+            words if window_step(words, window, cx, &mut output) => {}
+            other => {
+                let _ = writeln!(output, "step needs the main view: {other:?}");
+            }
+        }
+        let _ = std::fs::write(&log, &output);
+        cx.background_executor().timer(STEP_GAP).await;
+    }
+    let _ = std::fs::write(log, output);
+}
+
+/// The steps that drive the window itself; false for any other step.
+fn window_step(
+    words: &[&str],
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    output: &mut String,
+) -> bool {
+    match words {
+        // `window size <w> <h>`: sets the content size of the window (the harness cannot drag an edge), as a
+        // resize by hand does. `window size` alone prints the current one.
+        ["window", "size", rest @ ..] => {
+            let want = match rest {
+                [w, h] => w.parse::<f32>().ok().zip(h.parse::<f32>().ok()),
+                _ => None,
+            };
+            let now = cx.update(|cx| {
+                window
+                    .update(cx, |_, window, _| {
+                        if let Some((w, h)) = want {
+                            window.resize(gpui::size(gpui::px(w), gpui::px(h)));
+                        }
+                        let size = window.viewport_size();
+                        (f32::from(size.width), f32::from(size.height))
+                    })
+                    .unwrap_or_default()
+            });
+            let _ = writeln!(output, "window size: {} x {}", now.0, now.1);
+        }
+        ["window", "minimized-size"] => {
+            let result = window.update(cx, |_, window, _| native::post_minimized_size(window));
+            let _ = writeln!(output, "window: minimized-size {result:?}");
+        }
+        // `render health`: the platform's frame counters and the main window's state (`ui::render_health`).
+        // `render fail-draws <n>` / `render fail-textures <n>` make the next draws, or the next path and blur
+        // textures, fail; `render recreate-devices` recreates the graphics devices as after a lost device.
+        #[cfg(windows)]
+        ["render", rest @ ..] => {
+            use gpui_platform::render_testing;
+            let count = |text: &str| text.parse::<u64>().ok();
+            let done = match rest {
+                ["fail-draws", n] => count(n).map(render_testing::fail_next_draws).is_some(),
+                ["fail-textures", n] => count(n)
+                    .map(render_testing::fail_next_path_textures)
+                    .is_some(),
+                ["fail-recreate", n] => count(n)
+                    .map(render_testing::fail_next_renderer_recreations)
+                    .is_some(),
+                ["recreate-devices"] => {
+                    render_testing::recreate_devices();
+                    true
+                }
+                _ => false,
+            };
+            let state = cx.update(|cx| crate::ui::render_health::window_state(window, cx));
+            let health = gpui_platform::render_health();
+            let _ = writeln!(
+                output,
+                "render: {} {state:?} {}",
+                if done { "ok" } else { "health" },
+                crate::ui::render_health::describe(&health)
+            );
+        }
+        ["window", "iconic"] => {
+            let result =
+                window.update(cx, |_, window, _| native::minimize_or_restore(window, true));
+            let _ = writeln!(output, "window: iconic {result:?}");
+        }
+        ["window", "restore"] => {
+            let result = window.update(cx, |_, window, _| {
+                native::minimize_or_restore(window, false)
+            });
+            let _ = writeln!(output, "window: restore {result:?}");
+        }
+        _ => return false,
+    }
+    true
 }

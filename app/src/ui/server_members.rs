@@ -16,6 +16,7 @@ use super::motion::{PopKind, PopSide, Popout as _};
 use super::{Root, avatar_source, color, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
+use crate::ui::settings::client_theme::solid;
 use dc_state::{Id, RoleInfo, User, permissions};
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, IntoElement, SharedString, Subscription,
@@ -503,9 +504,9 @@ impl Root {
             let mut style = super::editor_style();
             style.size = 14.;
             style.line_height = 18.;
-            style.text = super::hsla("--input-text-default");
-            style.caret = super::hsla("--input-text-default");
-            style.placeholder = super::hsla("--input-placeholder-text-default");
+            style.text = "--input-text-default".into();
+            style.caret = "--input-text-default".into();
+            style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
             editor.set_placeholder("Search by username or id".to_owned());
             editor
@@ -1334,7 +1335,7 @@ impl Root {
                         div()
                             .mt(px(24.))
                             .rounded(px(12.))
-                            .bg(color("--background-base-lower"))
+                            .bg(solid("--background-base-lower"))
                             .flex()
                             .flex_col()
                             .child(
@@ -1586,7 +1587,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .p(px(24.))
             .flex()
             .flex_col()
@@ -1611,7 +1612,7 @@ impl Root {
                         .bg(if active {
                             color("--background-mod-strong")
                         } else {
-                            color("--background-base-lower")
+                            solid("--background-base-lower")
                         })
                         .border_1()
                         .border_color(if active {
@@ -2662,7 +2663,7 @@ impl Root {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
+                    .bg(solid("--background-surface-high"))
                     .on_mouse_down_out(cx.listener(
                         move |this, event: &gpui::MouseDownEvent, _, cx| {
                             if !anchor.contains(&event.position)

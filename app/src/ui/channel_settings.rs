@@ -4,6 +4,9 @@
 //! "Careful — you have unsaved changes!" with Reset and Save Changes (`PATCH /channels/{id}`). Measured in
 //! `design/dom/settings/channel-*-darker-cozy.json`.
 
+use super::server_settings::{
+    SIDEBAR_TOTAL_WIDTH, SidebarView, close_tools, content_region, sidebar_region, solid,
+};
 use super::{Root, color, icon, window_controls};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
@@ -111,6 +114,7 @@ pub(crate) struct ChannelSettings {
     saved: Values,
     pub(super) open_select: Option<Select>,
     pub(super) scroll: gpui::ScrollHandle,
+    pub(super) select_scroll: gpui::ScrollHandle,
     pub(super) confirm_delete: bool,
     /// Advanced permissions: the role or member shown, and overwrites changed but not saved (allow, deny, type).
     pub(super) perm_target: Option<Id>,
@@ -199,6 +203,24 @@ fn channel_settings_patch_body(
         }),
     };
     (name, body)
+}
+
+/// Localized Overview name field label: `"Category Name"` (`OCAkGP`) for categories, `"Channel Name"` (`PVbHDl`) otherwise.
+fn overview_name_label(kind: ChannelKind) -> &'static str {
+    if kind == ChannelKind::Category {
+        dc_intl::t("OCAkGP")
+    } else {
+        dc_intl::t("PVbHDl")
+    }
+}
+
+/// Localized Overview topic field label: `"Post Guidelines"` (`yR6HwZ`) for forum/media channels, `"Channel Topic"` (`X8jMDh`) otherwise.
+fn overview_topic_label(kind: ChannelKind) -> &'static str {
+    if matches!(kind, ChannelKind::Other(15 | 16)) {
+        dc_intl::t("yR6HwZ")
+    } else {
+        dc_intl::t("X8jMDh")
+    }
 }
 
 /// Module 879631 `$(seconds, false)`: "Off", "N seconds", "N minutes", "N hours", "N days".
@@ -356,6 +378,7 @@ impl Root {
             saved,
             open_select: None,
             scroll: gpui::ScrollHandle::new(),
+            select_scroll: gpui::ScrollHandle::new(),
             confirm_delete: false,
             perm_target: None,
             perm_edits: std::collections::HashMap::new(),
@@ -596,6 +619,9 @@ impl Root {
                     settings.open_select = if settings.open_select == Some(which) {
                         None
                     } else {
+                        settings
+                            .select_scroll
+                            .set_offset(gpui::point(px(0.), px(0.)));
                         Some(which)
                     };
                 }
@@ -677,7 +703,7 @@ impl Root {
         let name_field = div()
             .flex()
             .flex_col()
-            .child(Self::field_label("Channel Name"))
+            .child(Self::field_label(overview_name_label(kind)))
             .child(
                 div()
                     .id("channel-settings-name-box")
@@ -713,7 +739,7 @@ impl Root {
             div()
                 .flex()
                 .flex_col()
-                .child(Self::field_label("Channel Topic"))
+                .child(Self::field_label(overview_topic_label(kind)))
                 .child(
                     // `staticToolbar_hPmUPu` keeps -4px under it, which the control's 4px gap cancels.
                     div()
@@ -1293,16 +1319,23 @@ impl Root {
                         },
                     ))
                     .child(
-                        // `auto_tqapBM`: a 16px gutter beside the rows for the scrollbar.
+                        // `listBox_b5PEJH` (`475825.Ei`, `auto_tqapBM`): a 16px gutter beside the rows for the scrollbar.
                         div()
-                            .id("channel-settings-select-list")
+                            .relative()
                             .size_full()
-                            .p(px(4.))
-                            .pr(px(20.))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .children(rows),
+                            .child(
+                                div()
+                                    .id("channel-settings-select-list")
+                                    .size_full()
+                                    .p(px(4.))
+                                    .pr(px(20.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&open.select_scroll)
+                                    .flex()
+                                    .flex_col()
+                                    .children(rows),
+                            )
+                            .child(super::scrollbar::auto_vertical(open.select_scroll.clone())),
                     ),
             )
             .with_priority(3)
@@ -1405,18 +1438,16 @@ impl Root {
         } else {
             dc_intl::t("8D8Rsb")
         };
-        let sidebar = div()
-            .flex_grow(1.)
-            .flex_shrink_0()
-            .flex_basis(px(264.))
-            .min_w(px(264.))
-            .h_full()
+        let view = SidebarView::of(self.viewport.0);
+        let sidebar = sidebar_region(view)
+            .bg(solid("--background-base-lowest"))
             .pr(px(8.))
             .flex()
             .justify_end()
             .child(
                 div()
-                    .w(px(264.))
+                    .when(view.narrow, |this| this.w_full())
+                    .when(!view.narrow, |this| this.w(px(SIDEBAR_TOTAL_WIDTH)))
                     .pt(px(60.))
                     .pl(px(20.))
                     .pr(px(6.))
@@ -1489,40 +1520,15 @@ impl Root {
             Section::Invites => self.channel_invites_page(channel_id, cx),
             Section::Integrations => self.channel_integrations_page(channel_id, cx),
         };
-        let close = div()
-            .pt(px(60.))
-            .w(px(36.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(
-                div()
-                    .id("channel-settings-close")
-                    .size(px(36.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(color("--icon-subtle"))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("settings_esc_close", 18., "--icon-subtle"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.channel_settings_dirty(cx) {
-                            this.channel_settings = None;
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .mt(px(6.))
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .font_weight(FontWeight(600.))
-                    .text_color(color("--icon-subtle"))
-                    .child("ESC"),
-            );
+        let close = close_tools(
+            "channel-settings-close",
+            cx.listener(|this, _, _, cx| {
+                if !this.channel_settings_dirty(cx) {
+                    this.channel_settings = None;
+                }
+                cx.notify();
+            }),
+        );
         let notice = dirty.then(|| {
             div()
                 .absolute()
@@ -1602,14 +1608,7 @@ impl Root {
                         ),
                 )
         });
-        let content = div()
-            .relative()
-            .flex_grow(1.)
-            .flex_shrink(1.)
-            .flex_basis(px(800.))
-            .min_w(px(0.))
-            .h_full()
-            .bg(color("--background-base-low"))
+        let content = content_region(view)
             .child(
                 div()
                     .id("channel-settings-scroller")
@@ -1622,9 +1621,10 @@ impl Root {
                     // Stretched, the page would be exactly as tall as the scroller and never scroll.
                     .items_start()
                     .child(
+                        // `contentColumn_jnk11m contentColumnDefault_jnk11m`.
                         div()
-                            .w_full()
-                            .max_w(px(740.))
+                            .flex_none()
+                            .w(px(view.column))
                             .pt(px(60.))
                             .px(px(40.))
                             .pb(px(80.))
@@ -1632,11 +1632,11 @@ impl Root {
                     ),
             )
             .child(super::scrollbar::auto_vertical_fade(open.scroll.clone()))
-            // ESC holds its place while the page scrolls, clamped inside the right pane on narrow windows.
+            // ESC holds its place while the page scrolls (`tools_jnk11m` is `position: fixed`).
             .child(
                 div()
                     .absolute()
-                    .left(px(740_f32.min((self.viewport.0 - 264. - 60.).max(16.))))
+                    .left(px(view.tools_left))
                     .top(px(32.))
                     .child(close),
             )
@@ -1655,7 +1655,7 @@ impl Root {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .bg(color("--background-base-lowest"))
+                    .bg(solid("--background-base-lowest"))
                     .flex()
                     .child(sidebar)
                     .child(content)
@@ -1738,7 +1738,10 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{Values, channel_settings_patch_body, should_slug_channel_name, slowmode_label};
+    use super::{
+        Values, channel_settings_patch_body, overview_name_label, overview_topic_label,
+        should_slug_channel_name, slowmode_label,
+    };
     use dc_state::ChannelKind;
 
     #[test]
@@ -1797,5 +1800,15 @@ mod tests {
         let (_, forum_body) = channel_settings_patch_body(ChannelKind::Other(15), &base, 0);
         assert_eq!(forum_body["default_forum_layout"], 2);
         assert_eq!(forum_body["default_sort_order"], 1);
+    }
+
+    #[test]
+    fn overview_labels_match_category_and_forum_intl_keys() {
+        assert_eq!(overview_name_label(ChannelKind::Category), dc_intl::t("OCAkGP"));
+        assert_eq!(overview_name_label(ChannelKind::Text), dc_intl::t("PVbHDl"));
+        assert_eq!(overview_name_label(ChannelKind::Other(15)), dc_intl::t("PVbHDl"));
+        assert_eq!(overview_topic_label(ChannelKind::Other(15)), dc_intl::t("yR6HwZ"));
+        assert_eq!(overview_topic_label(ChannelKind::Other(16)), dc_intl::t("yR6HwZ"));
+        assert_eq!(overview_topic_label(ChannelKind::Text), dc_intl::t("X8jMDh"));
     }
 }

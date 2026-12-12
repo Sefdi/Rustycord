@@ -12,6 +12,8 @@ pub(in crate::ui) enum Facet {
     All,
     /// `Favorites`.
     Favorites,
+    /// `Auto Clips` (Nitro automatic highlight captures).
+    AutoClips,
     /// A game, by application id.
     Game(String),
 }
@@ -30,6 +32,7 @@ pub(in crate::ui) struct State {
     /// The card menu: the clip it is for and where it was opened.
     pub menu: Option<(String, gpui::Point<gpui::Pixels>)>,
     pub scroll: gpui::ScrollHandle,
+    pub rail_scroll: gpui::ScrollHandle,
 }
 
 impl State {
@@ -38,6 +41,7 @@ impl State {
             facet,
             menu: None,
             scroll: gpui::ScrollHandle::new(),
+            rail_scroll: gpui::ScrollHandle::new(),
         }
     }
 }
@@ -49,6 +53,7 @@ pub(super) fn visible<'a>(clips: &'a BTreeMap<String, Clip>, facet: &Facet) -> V
         .filter(|clip| match facet {
             Facet::All => true,
             Facet::Favorites => clip.meta.is_favorite == Some(true),
+            Facet::AutoClips => clip.meta.clip_method == "auto",
             Facet::Game(id) => clip.meta.application_id.as_deref() == Some(id),
         })
         .collect();

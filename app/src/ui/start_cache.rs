@@ -42,6 +42,9 @@ fn spawn_cache_write(write: impl FnOnce() + Send + 'static) {
 
 /// Bumped when the stores read other fields of READY, or the files change shape.
 const VERSION: u64 = 2;
+/// Capture runs only: how long after the process started the start's pictures are still waited for.
+#[cfg(feature = "capture")]
+const START_PICTURES_WINDOW_MS: u64 = 30_000;
 /// The most an uncompressed READY cache payload may hold, in bytes.
 const MAX_READY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MESSAGES_BYTES: usize = 512 * 1024;
@@ -1051,6 +1054,7 @@ pub(crate) fn forget() {
     if let Some(dir) = file(START_PICTURES_DIR) {
         let _ = std::fs::remove_dir_all(dir);
     }
+    super::page_shelf::forget();
 }
 
 /// A member list to keep: its server, its `GUILD_MEMBER_LIST_UPDATE` and its rows' avatars (key and URL).
@@ -1097,7 +1101,7 @@ impl Root {
         self.hydrated_from_cache = true;
         self.reset_theme_sync();
         let opening = std::time::Instant::now();
-        self.after_ready();
+        self.after_ready(cx);
         crate::start_trace::took("dur_cache_after_ready", opening);
         if self.guild.is_none() {
             self.request_group_images();
@@ -1214,8 +1218,13 @@ impl Root {
         } else if self.start_member_list.is_some() {
             mark("frame_cached_members");
         }
+        // Only while the start is measured: past it, a picture that never decodes (an author scrolled out of view)
+        // would have every later frame look at every message's pictures again.
         #[cfg(feature = "capture")]
-        if has_messages && !reached("frame_pictures") {
+        if has_messages
+            && !reached("frame_pictures")
+            && crate::perf::since_process_start_ms() < START_PICTURES_WINDOW_MS
+        {
             self.trace_start_pictures(window, cx);
         }
         #[cfg(not(feature = "capture"))]
@@ -1485,7 +1494,7 @@ impl Root {
                         "user": {"id": user.id.to_string()},
                         "status": status,
                         "activities": presence.map(|presence| presence.activities.clone()).unwrap_or_default(),
-                        "client_status": presence.map_or(Value::Null, |presence| presence.clients.clone()),
+                        "client_status": presence.map_or(Value::Null, |presence| presence.clients.to_value()),
                     });
                     items.push(json!({ "member": member }));
                     pictures.push(self.guild_avatar_source(user));
@@ -1513,18 +1522,28 @@ impl Root {
         Some((guild, update, pictures))
     }
 
-    /// A live `GUILD_MEMBER_LIST_UPDATE` is about to be applied. The first SYNC of the server whose list came from the
-    /// start cache replaces that list whole (a SYNC only writes its own range, and the cached rows past it would stay).
+    /// A live `GUILD_MEMBER_LIST_UPDATE` is about to be applied. The first SYNC of the list that came from the start
+    /// cache replaces that list whole (a SYNC only writes its own range, and the cached rows past it would stay). The
+    /// server's other lists stay: a SYNC of another list does not send the cached one again.
     pub(super) fn member_list_arriving(&mut self, data: &Value) {
-        let Some((guild, _)) = &self.start_member_list else {
+        let Some((guild, cached)) = &self.start_member_list else {
             return;
         };
-        let same = data["guild_id"].as_str() == Some(guild.to_string().as_str());
+        let cached_list = cached["id"]
+            .as_str()
+            .unwrap_or(dc_state::member_list::EVERYONE);
+        let same = data["guild_id"].as_str() == Some(guild.to_string().as_str())
+            && data["id"]
+                .as_str()
+                .unwrap_or(dc_state::member_list::EVERYONE)
+                == cached_list;
         let syncs = data["ops"]
             .as_array()
             .is_some_and(|ops| ops.iter().any(|op| op["op"] == "SYNC"));
         if same && syncs {
-            self.stores.member_lists.remove(guild);
+            let guild = *guild;
+            let cached_list = cached_list.to_owned();
+            self.stores.member_lists.remove_list(guild, &cached_list);
             self.start_member_list = None;
         }
     }

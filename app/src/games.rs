@@ -42,6 +42,7 @@ pub const BLOCKLIST_ROUTE: &str = "/games/detectable/exclusions";
 pub struct GameScan {
     pub spotify_running: bool,
     pub games: Vec<Detected>,
+    pub non_games: Vec<Detected>,
     pub candidates: Vec<Candidate>,
     pub foreground: Option<u32>,
     /// Running OBS, XSplit and the other streamer tools (`RUNNING_STREAMER_TOOLS_CHANGE`'s count).
@@ -111,6 +112,10 @@ fn cache_path() -> Option<std::path::PathBuf> {
     crate::storage::data_dir().map(|dir| dir.join("detectables.json"))
 }
 
+fn part_path(field: &str) -> Option<std::path::PathBuf> {
+    crate::storage::data_dir().map(|dir| dir.join(format!("detectables.{field}.json")))
+}
+
 fn meta_path() -> Option<std::path::PathBuf> {
     crate::storage::data_dir().map(|dir| dir.join("detectables.meta.json"))
 }
@@ -121,15 +126,19 @@ fn now_ms() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
-fn atomic_write_json(path: &std::path::Path, value: &Value) {
+fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let temporary = path.with_extension("json.tmp");
-    if let Ok(bytes) = serde_json::to_vec(value)
-        && std::fs::write(&temporary, bytes).is_ok()
-    {
+    if std::fs::write(&temporary, bytes).is_ok() {
         let _ = std::fs::rename(&temporary, path);
+    }
+}
+
+fn atomic_write_json(path: &std::path::Path, value: &Value) {
+    if let Ok(bytes) = serde_json::to_vec(value) {
+        atomic_write_bytes(path, &bytes);
     }
 }
 
@@ -168,7 +177,11 @@ impl CacheMeta {
     }
 
     fn read_if_cache_exists() -> Self {
-        if cache_path().is_none_or(|path| !path.exists()) {
+        let has_any = cache_path().is_some_and(|path| path.exists())
+            || ["games", "nonGames", "blocklist"]
+                .into_iter()
+                .any(|field| part_path(field).is_some_and(|path| path.exists()));
+        if !has_any {
             return Self::default();
         }
         let Some(value) = meta_path()
@@ -200,7 +213,58 @@ fn cache_field(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Writes one updated list (`games`, `nonGames`, or `blocklist`) into `detectables.json` and `detectables.meta.json`.
+fn update_meta_part(field: &str, now_ms: u64, etag: Option<&str>, cdn: bool) {
+    let Some(meta_file) = meta_path() else {
+        return;
+    };
+    let mut meta = std::fs::read(&meta_file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .map(|value| CacheMeta::from_value(&value))
+        .unwrap_or_default();
+    let slot = match field {
+        "games" => &mut meta.games,
+        "nonGames" => &mut meta.non_games,
+        "blocklist" => &mut meta.blocklist,
+        _ => return,
+    };
+    let merged_etag = etag
+        .map(str::to_owned)
+        .or_else(|| slot.as_ref().and_then(|entry| entry.etag.clone()));
+    *slot = Some(MetaEntry {
+        at: now_ms,
+        etag: merged_etag,
+        cdn,
+    });
+    atomic_write_json(&meta_file, &meta.to_value());
+}
+
+/// Persists raw bytes of one list directly to `detectables.<field>.json` without re-parsing
+/// `detectables.json` into a `serde_json::Value` tree, and updates `detectables.meta.json`.
+fn persist_cache_part_bytes(
+    key: &str,
+    now_ms: u64,
+    etag: Option<&str>,
+    cdn: bool,
+    raw_body: Option<&[u8]>,
+) {
+    if cfg!(test) {
+        return;
+    }
+    let Some(field) = cache_field(key) else {
+        return;
+    };
+    let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(bytes) = raw_body
+        && let Some(path) = part_path(field)
+    {
+        atomic_write_bytes(&path, bytes);
+    }
+    update_meta_part(field, now_ms, etag, cdn);
+}
+
+/// Writes one updated list (`games`, `nonGames`, or `blocklist`) into its per-part cache file
+/// and `detectables.meta.json` without re-parsing the entire combined `detectables.json` AST.
 /// Intended for background workers (`tokio::task::spawn_blocking`), never the UI thread.
 pub(crate) fn persist_cache_part(
     key: &str,
@@ -212,38 +276,8 @@ pub(crate) fn persist_cache_part(
     if cfg!(test) {
         return;
     }
-    let Some(field) = cache_field(key) else {
-        return;
-    };
-    let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(path) = cache_path() else {
-        return;
-    };
-    let mut doc = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(|value| value.is_object())
-        .unwrap_or_else(|| json!({}));
-    if let Some(body) = body {
-        doc[field] = json!({
-            "at": now_ms,
-            "etag": etag,
-            "cdn": cdn,
-            "body": body,
-        });
-        atomic_write_json(&path, &doc);
-    } else if let Some(entry) = doc.get_mut(field).and_then(Value::as_object_mut) {
-        entry.insert("at".to_owned(), json!(now_ms));
-        if let Some(etag) = etag {
-            entry.insert("etag".to_owned(), json!(etag));
-        }
-        entry.insert("cdn".to_owned(), json!(cdn));
-        atomic_write_json(&path, &doc);
-    }
-    let meta = CacheMeta::from_value(&doc);
-    if let Some(meta_file) = meta_path() {
-        atomic_write_json(&meta_file, &meta.to_value());
-    }
+    let serialized = body.and_then(|value| serde_json::to_vec(value).ok());
+    persist_cache_part_bytes(key, now_ms, etag, cdn, serialized.as_deref());
 }
 
 /// Whether a list fetched at `at` is stale (`canFetchDetectableGames` and its siblings).
@@ -535,40 +569,58 @@ struct DiskCacheDoc {
     blocklist: Option<DiskCachePart<RawBlocklist>>,
 }
 
+fn read_part_bytes(field: &str) -> Option<Vec<u8>> {
+    let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+    part_path(field).and_then(|path| std::fs::read(path).ok())
+}
+
 fn load_disk_cache_into(shared: &Mutex<Shared>, wake: &WakeSignal) {
-    let bytes = {
-        let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
-        cache_path().and_then(|path| std::fs::read(path).ok())
-    };
-    let Some(bytes) = bytes else {
-        return;
-    };
-    let Ok(doc) = serde_json::from_slice::<DiskCacheDoc>(&bytes) else {
-        return;
-    };
-    drop(bytes);
-
-    let meta = CacheMeta {
-        games: doc.games.as_ref().and_then(DiskCachePart::to_meta),
-        non_games: doc.non_games.as_ref().and_then(DiskCachePart::to_meta),
-        blocklist: doc.blocklist.as_ref().and_then(DiskCachePart::to_meta),
-    };
-    if !meta_path().is_some_and(|p| p.exists()) {
-        meta.write();
-    }
-
-    let games = doc
-        .games
-        .and_then(|part| part.body)
-        .map(|raw| parse_raw_games_for_os(raw, Some(CURRENT_OS)));
-    let non_games = doc
-        .non_games
-        .and_then(|part| part.body)
-        .map(|raw| parse_raw_games_for_os(raw, Some(CURRENT_OS)));
-    let blocklist = doc
-        .blocklist
-        .and_then(|part| part.body)
+    let mut games = read_part_bytes("games")
+        .and_then(|bytes| DetectableGame::list_from_bytes_for_os(&bytes, Some(CURRENT_OS)));
+    let mut non_games = read_part_bytes("nonGames")
+        .and_then(|bytes| DetectableGame::list_from_bytes_for_os(&bytes, Some(CURRENT_OS)));
+    let mut blocklist = read_part_bytes("blocklist")
+        .and_then(|bytes| serde_json::from_slice::<RawBlocklist>(&bytes).ok())
         .map(RawBlocklist::into_blocklist);
+
+    // Fall back to legacy combined `detectables.json` for any part not yet written to its own file.
+    if games.is_none() || non_games.is_none() || blocklist.is_none() {
+        let legacy_bytes = {
+            let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+            cache_path().and_then(|path| std::fs::read(path).ok())
+        };
+        if let Some(bytes) = legacy_bytes
+            && let Ok(doc) = serde_json::from_slice::<DiskCacheDoc>(&bytes)
+        {
+            drop(bytes);
+            let meta = CacheMeta {
+                games: doc.games.as_ref().and_then(DiskCachePart::to_meta),
+                non_games: doc.non_games.as_ref().and_then(DiskCachePart::to_meta),
+                blocklist: doc.blocklist.as_ref().and_then(DiskCachePart::to_meta),
+            };
+            if !meta_path().is_some_and(|p| p.exists()) {
+                meta.write();
+            }
+            if games.is_none() {
+                games = doc
+                    .games
+                    .and_then(|part| part.body)
+                    .map(|raw| parse_raw_games_for_os(raw, Some(CURRENT_OS)));
+            }
+            if non_games.is_none() {
+                non_games = doc
+                    .non_games
+                    .and_then(|part| part.body)
+                    .map(|raw| parse_raw_games_for_os(raw, Some(CURRENT_OS)));
+            }
+            if blocklist.is_none() {
+                blocklist = doc
+                    .blocklist
+                    .and_then(|part| part.body)
+                    .map(RawBlocklist::into_blocklist);
+            }
+        }
+    }
 
     let mut updated = false;
     if let Ok(mut guard) = shared.lock() {
@@ -605,9 +657,11 @@ fn load_disk_cache_into(shared: &Mutex<Shared>, wake: &WakeSignal) {
     if updated {
         notify_wake(wake);
     }
+    crate::heap_trim::wake();
 }
 
-/// Converts a CDN detectables JSON response off the UI thread, persists it to disk, and returns the parsed list.
+/// Converts a CDN detectables JSON response off the UI thread, persists the raw bytes to its
+/// per-part disk file without building a `serde_json::Value` AST, and returns the parsed list.
 pub(crate) fn parse_and_cache_cdn(
     key: &str,
     etag: Option<&str>,
@@ -623,11 +677,15 @@ pub(crate) fn parse_and_cache_cdn(
         let _ = std::thread::Builder::new()
             .name("detectables-cdn-save".into())
             .spawn(move || {
-                if let Ok(value) = serde_json::from_slice::<Value>(&bytes_owned)
-                    && value.is_array()
-                {
-                    persist_cache_part(&key_owned, now, etag_owned.as_deref(), true, Some(&value));
-                }
+                persist_cache_part_bytes(
+                    &key_owned,
+                    now,
+                    etag_owned.as_deref(),
+                    true,
+                    Some(&bytes_owned),
+                );
+                drop(bytes_owned);
+                crate::heap_trim::wake();
             });
     }
     Some(games)
@@ -640,9 +698,50 @@ fn normalize_title(s: &str) -> String {
         .collect()
 }
 
+fn is_non_game_window_host(exe_name: &str) -> bool {
+    matches!(
+        exe_name,
+        "steam.exe"
+            | "steamwebhelper.exe"
+            | "explorer.exe"
+            | "discord.exe"
+            | "discordptb.exe"
+            | "discordcanary.exe"
+            | "rustycord.exe"
+            | "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "opera_gx.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "zen.exe"
+            | "waterfox.exe"
+    )
+}
+
+fn title_matches_game(title_norm: &str, game: &dc_detect::DetectableGame) -> bool {
+    if title_norm.is_empty() {
+        return false;
+    }
+    std::iter::once(game.name.as_ref())
+        .chain(game.aliases.iter().map(AsRef::as_ref))
+        .any(|candidate| {
+            let candidate_norm = normalize_title(candidate);
+            candidate_norm.len() >= 4
+                && (title_norm == candidate_norm
+                    || (candidate_norm.len() >= 5 && title_norm.contains(&candidate_norm)))
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_steam_detected_games(
     lists: &Detectables,
     index: &dc_detect::Index,
+    processes: &[dc_detect::Process],
+    windows: &std::collections::HashSet<u32>,
+    observed_pids: &std::collections::HashSet<u32>,
     games: &mut Vec<Detected>,
     steam_app_ids: &[u32],
     window_titles: &std::collections::HashMap<u32, String>,
@@ -655,30 +754,36 @@ fn append_steam_detected_games(
             continue;
         }
         if games.iter().any(|existing| {
-            existing.id.as_deref() == Some(game.id.as_str())
+            existing.id.as_deref() == Some(game.id.as_ref())
                 || existing.name.eq_ignore_ascii_case(&game.name)
         }) {
             continue;
         }
-        let game_norm = normalize_title(&game.name);
-        let matched_pid = if game_norm.len() >= 4 {
-            window_titles.iter().find_map(|(pid, title)| {
-                let title_norm = normalize_title(title);
-                (!title_norm.is_empty()
-                    && (title_norm == game_norm
-                        || (game_norm.len() >= 5 && title_norm.contains(&game_norm))))
-                .then_some(*pid)
-            })
-        } else {
-            None
+        let matched_pid = window_titles.iter().find_map(|(pid, title)| {
+            if !windows.contains(pid) || observed_pids.contains(pid) {
+                return None;
+            }
+            if let Some(process) = processes.iter().find(|p| p.pid == *pid) {
+                let exe_path = dc_detect::normalize_path(&process.path);
+                let exe_name = process.name.to_ascii_lowercase();
+                if is_non_game_window_host(&exe_name)
+                    || lists.should_block(None, &exe_path, dc_detect::matcher::WINDOWS)
+                {
+                    return None;
+                }
+            }
+            let title_norm = normalize_title(title);
+            title_matches_game(&title_norm, game).then_some(*pid)
+        });
+        let Some(pid) = matched_pid else {
+            continue;
         };
-        let pid = matched_pid.unwrap_or(0x8000_0000 | (app_id & 0x7FFF_FFFF));
         games.push(Detected {
             pid,
             exe_path: format!("steam://rungameid/{app_id}"),
             exe_name: format!("steam_app_{app_id}"),
-            id: Some(game.id.clone()),
-            name: game.name.clone(),
+            id: Some(game.id.to_string()),
+            name: game.name.to_string(),
             is_launcher: false,
             elevated: false,
         });
@@ -708,9 +813,26 @@ fn scan_with_inputs(
             )
         })
         .count();
+    let non_games: Vec<Detected> = scan
+        .observed
+        .iter()
+        .filter(|(_, kind)| matches!(kind, dc_detect::matcher::Kind::NonGame))
+        .map(|(app, _)| app.clone())
+        .collect();
+    let observed_pids: std::collections::HashSet<u32> =
+        scan.observed.iter().map(|(app, _)| app.pid).collect();
     let mut games = scan.games;
     dc_detect::matcher::keep_windowed(&mut games, windows);
-    append_steam_detected_games(lists, index, &mut games, steam_app_ids, window_titles);
+    append_steam_detected_games(
+        lists,
+        index,
+        processes,
+        windows,
+        &observed_pids,
+        &mut games,
+        steam_app_ids,
+        window_titles,
+    );
     let spotify_running = scan.observed.iter().any(|(app, _)| app.name == "Spotify");
     // Prefer real game executables over launchers in visible-game selection.
     games.sort_by_key(|game| game.is_launcher);
@@ -718,6 +840,7 @@ fn scan_with_inputs(
         spotify_running,
         streamer_tools,
         games,
+        non_games,
         candidates,
         foreground,
     }
@@ -728,7 +851,14 @@ fn scan_with(lists: &Detectables, index: &dc_detect::Index) -> GameScan {
         return GameScan::default();
     };
     let windows = dc_detect::visible_window_pids();
-    let steam_app_ids = dc_detect::steam_running_app_ids();
+    let steam_running = processes
+        .iter()
+        .any(|process| process.name.eq_ignore_ascii_case("steam.exe"));
+    let steam_app_ids = if steam_running {
+        dc_detect::steam_running_app_ids()
+    } else {
+        Vec::new()
+    };
     let window_titles = dc_detect::window_titles_by_pid();
     scan_with_inputs(
         lists,
@@ -1306,5 +1436,126 @@ mod tests {
         let out = shared_local_activities(&local, None, Some(activity), true, "online");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["application_id"], "1547094342005686332");
+    }
+
+    #[test]
+    fn stale_steam_app_ids_without_matching_game_window_are_not_detected() {
+        let lists = Detectables {
+            games: DetectableGame::list_from_json(&json!([
+                {
+                    "id": "1001",
+                    "name": "Ready or Not",
+                    "executables": [{"os": "win32", "name": "readyornot-win64-shipping.exe"}],
+                    "third_party_skus": [{"distributor": "steam", "id": "1144200"}]
+                },
+                {
+                    "id": "1002",
+                    "name": "Dying Light 2: Stay Human - Reloaded Edition",
+                    "executables": [{"os": "win32", "name": "dyinglightgame_x64_rwdi.exe"}],
+                    "third_party_skus": [{"distributor": "steam", "id": "534380"}]
+                }
+            ])),
+            non_games: Vec::new(),
+            overrides: Vec::new(),
+            blocklist: Blocklist::default(),
+        };
+        let index = dc_detect::Index::build(&lists, dc_detect::matcher::WINDOWS);
+        let scan = scan_with_inputs(
+            &lists,
+            &index,
+            &[],
+            &std::collections::HashSet::new(),
+            &[1144200, 534380],
+            &std::collections::HashMap::new(),
+            None,
+        );
+        assert!(scan.games.is_empty());
+    }
+
+    #[test]
+    fn steam_registry_match_ignores_browser_and_steam_windows_with_game_title() {
+        let lists = Detectables {
+            games: DetectableGame::list_from_json(&json!([
+                {
+                    "id": "1002",
+                    "name": "Dying Light 2",
+                    "executables": [],
+                    "third_party_skus": [{"distributor": "steam", "id": "534380"}]
+                }
+            ])),
+            non_games: Vec::new(),
+            overrides: Vec::new(),
+            blocklist: Blocklist::default(),
+        };
+        let index = dc_detect::Index::build(&lists, dc_detect::matcher::WINDOWS);
+        let processes = vec![
+            dc_detect::Process {
+                pid: 2001,
+                name: "chrome.exe".to_owned(),
+                path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_owned(),
+                cmdline: None,
+                elevated: false,
+            },
+            dc_detect::Process {
+                pid: 2002,
+                name: "steamwebhelper.exe".to_owned(),
+                path: r"C:\Program Files (x86)\Steam\bin\cef\steamwebhelper.exe".to_owned(),
+                cmdline: None,
+                elevated: false,
+            },
+        ];
+        let windows = std::collections::HashSet::from([2001, 2002]);
+        let titles = std::collections::HashMap::from([
+            (2001_u32, "Dying Light 2 - YouTube - Google Chrome".to_owned()),
+            (2002_u32, "Dying Light 2 on Steam".to_owned()),
+        ]);
+        let scan = scan_with_inputs(
+            &lists,
+            &index,
+            &processes,
+            &windows,
+            &[534380],
+            &titles,
+            Some(2001),
+        );
+        assert!(scan.games.is_empty());
+    }
+
+    #[test]
+    fn non_game_observed_processes_populate_game_scan_non_games() {
+        let lists = Detectables {
+            games: Vec::new(),
+            non_games: DetectableGame::list_from_json(&json!([
+                {
+                    "id": "ng_1",
+                    "name": "Example Media App",
+                    "executables": [
+                        {"os": "win32", "name": "mediaapp.exe", "is_launcher": false}
+                    ]
+                }
+            ])),
+            overrides: Vec::new(),
+            blocklist: Blocklist::default(),
+        };
+        let index = dc_detect::Index::build(&lists, dc_detect::matcher::WINDOWS);
+        let processes = vec![dc_detect::Process {
+            pid: 901,
+            name: "mediaapp.exe".to_owned(),
+            path: r"C:\Apps\MediaApp\mediaapp.exe".to_owned(),
+            cmdline: None,
+            elevated: false,
+        }];
+        let scan = scan_with_inputs(
+            &lists,
+            &index,
+            &processes,
+            &std::collections::HashSet::new(),
+            &[],
+            &std::collections::HashMap::new(),
+            None,
+        );
+        assert!(scan.games.is_empty());
+        assert_eq!(scan.non_games.len(), 1);
+        assert_eq!(scan.non_games[0].id.as_deref(), Some("ng_1"));
     }
 }

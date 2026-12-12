@@ -24,6 +24,7 @@ pub(crate) mod decor;
 pub(crate) mod equibop_stream_fixes;
 pub(crate) mod experiments;
 mod experiments_table;
+pub(crate) mod fake_nitro;
 pub(crate) mod gif_maker;
 pub(crate) mod gif_provider;
 pub(crate) mod image_filename;
@@ -227,6 +228,12 @@ fn cell() -> &'static RwLock<Arc<CachedPlugins>> {
                 state.set_enabled(def.id, !skipped);
             }
         }
+        // Capture only: `RUSTYCORD_PLUGINS_ALL_OFF=1` starts with the master switch off, for `cargo xtask perf` with
+        // every plugin off.
+        #[cfg(feature = "capture")]
+        if std::env::var("RUSTYCORD_PLUGINS_ALL_OFF").is_ok_and(|value| value == "1") {
+            state.master = false;
+        }
         sync_globals(&state);
         RwLock::new(CachedPlugins::from_state(0, state))
     })
@@ -282,11 +289,20 @@ thread_local! {
     /// and per write to the plugins' storage. All of it is zero while the plugins are off; the tests and the
     /// `plugin effects` harness verb read it.
     static EFFECTS: RefCell<BTreeMap<String, u64>> = const { RefCell::new(BTreeMap::new()) };
+    /// How many plugin gates answered yes on this thread (`acted`).
+    static ACTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a plugin's gate has let it act on this thread. The same number before and after a stretch of code
+/// means no plugin did anything in it.
+pub(crate) fn acted() -> u64 {
+    ACTED.get()
 }
 
 /// Counts one effect (see [`EFFECTS`]).
 /// Counted in tests and capture builds only; the shipped app has nothing to prove it to.
 pub(crate) fn note(what: &str) {
+    ACTED.set(ACTED.get().wrapping_add(1));
     if cfg!(any(test, feature = "capture")) {
         EFFECTS.with(|effects| {
             let mut effects = effects.borrow_mut();

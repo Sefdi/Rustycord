@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 pub(super) const CREATE_KEY: &str = "invite-create";
-/// Thirty days, the default the recording sends.
-const MAX_AGE: u64 = 2_592_000;
+/// Seven days: the dialog's default, and the longest expiry the public invite route takes.
+const MAX_AGE: u64 = 604_800;
 /// `TOO_MANY_INVITES` (module 652215).
 const TOO_MANY_INVITES: u64 = 30016;
 /// `INVITES_HELP` (module 652215).
@@ -75,6 +75,8 @@ pub(crate) struct Invite {
     pub roles: Vec<Id>,
     /// The settings page's open select.
     pub open_select: Option<InviteSelect>,
+    pub scroll: gpui::ScrollHandle,
+    pub select_scroll: gpui::ScrollHandle,
     /// Force the no-suggestions layout (`137811` `HFbByJ`/`ueBhA9` + `QKJru/` checkbox + `Yx4IiC` gear) when true.
     #[cfg(feature = "capture")]
     pub force_no_suggestions: bool,
@@ -96,10 +98,10 @@ pub(crate) enum InviteSelect {
 }
 
 /// `MAX_AGE_OPTIONS` of module 558213 as `getMaxAgeOptions` (module 735547) keeps them: 14, 30 and 60 days only when
-/// the guild's default-expiration experiment names them. The recorded default is 30 days (`MAX_AGE`), so 30 days
-/// stays and 14 and 60 go.
-pub(super) const MAX_AGE_OPTIONS: [u64; 8] =
-    [1800, 3600, 21_600, 43_200, 86_400, 604_800, MAX_AGE, 0];
+/// the guild's default-expiration experiment names them. The app cannot read that experiment, and Discord answers 30
+/// days with "Invalid Form Body" (50035) when the guild lacks it, so only the week the route documents stays; 14, 30
+/// and 60 days go.
+pub(super) const MAX_AGE_OPTIONS: [u64; 7] = [1800, 3600, 21_600, 43_200, 86_400, MAX_AGE, 0];
 /// `MAX_USES_OPTIONS` of module 558213.
 pub(super) const MAX_USES_OPTIONS: [u64; 7] = [0, 1, 5, 10, 25, 50, 100];
 
@@ -311,6 +313,15 @@ impl Root {
     }
 
     /// Opens the instant invite modal for a specific channel & target (module 520006 / 137811).
+    /// An event's invite open while the events dialog is: it draws over that dialog.
+    pub(super) fn invite_over_events(&self) -> bool {
+        self.guild_events.is_some()
+            && self
+                .invite
+                .as_ref()
+                .is_some_and(|invite| matches!(invite.target, InviteTarget::Event { .. }))
+    }
+
     pub(super) fn open_invite_for(
         &mut self,
         channel: Id,
@@ -323,14 +334,23 @@ impl Root {
             editor
         });
         let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
+            // a new query means new rows, and each row asks for its own avatar.
+            let mut rows_changed = false;
             if let Some(invite) = this.invite.as_mut() {
                 match event {
-                    EditorEvent::Edited => invite.query = editor.read(cx).text().to_owned(),
+                    EditorEvent::Edited => {
+                        invite.query = editor.read(cx).text().to_owned();
+                        invite.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                        rows_changed = true;
+                    }
                     EditorEvent::Submit(text) => {
                         editor.update(cx, |editor, _| editor.set_text(text))
                     }
                     EditorEvent::Cancel => this.invite = None,
                 }
+            }
+            if rows_changed {
+                this.request_images();
             }
             cx.notify();
         });
@@ -342,7 +362,12 @@ impl Root {
         let role_events = cx.subscribe(&role_search, |this, editor, event: &EditorEvent, cx| {
             if let Some(invite) = this.invite.as_mut() {
                 match event {
-                    EditorEvent::Edited => invite.role_query = editor.read(cx).text().to_owned(),
+                    EditorEvent::Edited => {
+                        invite.role_query = editor.read(cx).text().to_owned();
+                        invite
+                            .select_scroll
+                            .set_offset(gpui::point(px(0.), px(0.)));
+                    }
                     EditorEvent::Submit(text) => {
                         editor.update(cx, |editor, _| editor.set_text(text))
                     }
@@ -378,6 +403,8 @@ impl Root {
             flags: 0,
             roles: Vec::new(),
             open_select: None,
+            scroll: gpui::ScrollHandle::new(),
+            select_scroll: gpui::ScrollHandle::new(),
             #[cfg(feature = "capture")]
             force_no_suggestions: false,
         });
@@ -389,6 +416,9 @@ impl Root {
                 body: Some(body),
             });
         }
+        // The rows ask for their avatars (`invite_row`), and nothing on the chat screen asks for them: the picture
+        // requests are made here and on each search change.
+        self.request_images();
         cx.notify();
     }
 
@@ -791,6 +821,9 @@ impl Root {
                     invite.open_select = if invite.open_select == Some(which) {
                         None
                     } else {
+                        invite
+                            .select_scroll
+                            .set_offset(gpui::point(px(0.), px(0.)));
                         Some(which)
                     };
                 }
@@ -1243,6 +1276,8 @@ impl Root {
                 list
             }
         };
+        let scrollable = rows.len() > 5;
+        let select_scroll = invite.select_scroll.clone();
         let height = (rows.len().min(5) as f32) * 40. + 8.;
         let menu_h = height + 2.;
         let space_below = (self.viewport.1 - f32::from(field.bottom()) - 12.).max(0.);
@@ -1269,7 +1304,6 @@ impl Root {
                     .border_color(color("--border-subtle"))
                     .bg(color("--background-surface-higher"))
                     .shadow(vec![super::shadow_high()])
-                    .overflow_y_scroll()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down_out(cx.listener(
                         move |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -1281,40 +1315,60 @@ impl Root {
                             cx.notify();
                         },
                     ))
-                    .child(div().flex().flex_col().children(rows)),
+                    // `listBox_b5PEJH` (`475825.Ei`, `auto_tqapBM`).
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .child(
+                                div()
+                                    .id("invite-select-list")
+                                    .size_full()
+                                    .when(scrollable, |list| {
+                                        list.pr(px(super::scrollbar::AUTO.gutter))
+                                    })
+                                    .overflow_y_scroll()
+                                    .track_scroll(&select_scroll)
+                                    .flex()
+                                    .flex_col()
+                                    .children(rows),
+                            )
+                            .when(scrollable, |box_| {
+                                box_.child(super::scrollbar::auto_vertical(select_scroll))
+                            }),
+                    ),
             )
             .with_priority(2)
             .into_any_element(),
         )
     }
 
-    pub(super) fn invite_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let invite = self.invite.as_ref()?;
-        if invite.page == InvitePage::Settings {
-            return self.invite_settings_modal(cx);
-        }
-        let guild_name = self
-            .invite_guild()
-            .map(|guild| guild.name.clone())
-            .unwrap_or_default();
-        let channel_name = self
-            .invite_guild()
-            .and_then(|guild| {
-                guild
-                    .channels
-                    .iter()
-                    .find(|channel| channel.id == invite.channel)
-            })
-            .map(|channel| channel.name.clone())
-            .unwrap_or_default();
+    /// The people the dialog offers: friends, then the people of DMs that have a message. Whoever is already in the
+    /// server is left out (`Us` of module 735547), so is a system DM, and the search narrows the rest.
+    pub(super) fn invite_people(&self) -> Vec<User> {
+        let Some(invite) = self.invite.as_ref() else {
+            return Vec::new();
+        };
         let query = invite.query.trim().to_lowercase();
-        // Friends, then the people of open DMs, as the official list offers them.
-        let mut people: Vec<User> = self.stores.friends().into_iter().cloned().collect();
+        let guild = self.invite_guild().map(|guild| guild.id);
+        let member = |user: &User| {
+            query.is_empty() && guild.is_some_and(|guild| self.stores.members.get(guild, user.id).is_some())
+        };
+        let mut people: Vec<User> = self
+            .stores
+            .friends()
+            .into_iter()
+            .filter(|user| !member(user))
+            .cloned()
+            .collect();
         for channel in &self.stores.private_channels {
             // A system DM (the official Discord account) is not someone to invite (design/golden/windows/modals/invite:
             // the list skips it).
             if let Some(user) = self.stores.dm_recipient(channel)
                 && !user.system
+                && !user.bot
+                && channel.last_message_id != 0
+                && !member(user)
                 && !people.iter().any(|known| known.id == user.id)
             {
                 people.push(user.clone());
@@ -1340,6 +1394,30 @@ impl Root {
                 || user.display_name().to_lowercase().contains(&query)
                 || user.username.to_lowercase().contains(&query)
         });
+        people
+    }
+
+    pub(super) fn invite_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let invite = self.invite.as_ref()?;
+        if invite.page == InvitePage::Settings {
+            return self.invite_settings_modal(cx);
+        }
+        let guild_name = self
+            .invite_guild()
+            .map(|guild| guild.name.clone())
+            .unwrap_or_default();
+        let channel_name = self
+            .invite_guild()
+            .and_then(|guild| {
+                guild
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == invite.channel)
+            })
+            .map(|channel| channel.name.clone())
+            .unwrap_or_default();
+        let query = invite.query.trim().to_lowercase();
+        let people = self.invite_people();
         let rows: Vec<AnyElement> = people
             .iter()
             .map(|user| self.invite_row(user, cx))
@@ -1516,16 +1594,24 @@ impl Root {
                 )
                 .child(
                     div()
-                        .id("invite-list")
+                        .relative()
                         .h(px(325.))
                         .mx(px(-24.))
-                        .pl(px(24.))
-                        // `.bodyList_dvN-MP` pads 8px at the end and `scrollbarGutterStable` keeps a 16px gutter
-                        // (frame modals/invite: the 478px list's rows end at 855).
-                        .pr(px(24.))
-                        .py(px(12.))
-                        .overflow_y_scroll()
-                        .children(rows),
+                        .child(
+                            div()
+                                .id("invite-list")
+                                .size_full()
+                                .pl(px(24.))
+                                // `.bodyList_dvN-MP` pads 8px at the end and `scrollbarGutterStable` keeps a 16px gutter
+                                // (frame modals/invite: the 478px list's rows end at 855).
+                                .pr(px(24.))
+                                .py(px(12.))
+                                .overflow_y_scroll()
+                                .track_scroll(&invite.scroll)
+                                .children(rows),
+                        )
+                        // `bodyList_dvN-MP` (`137811` via `404938.a` `475825.Ei`, `auto_tqapBM`).
+                        .child(super::scrollbar::auto_vertical(invite.scroll.clone())),
                 )
                 .child(
                     div()
@@ -1859,7 +1945,6 @@ mod tests {
                 "12 hours",
                 "1 day",
                 "7 days",
-                "30 days",
                 "Never"
             ]
         );
@@ -1875,7 +1960,7 @@ mod tests {
         );
         assert_eq!(
             expiry_line(MAX_AGE, 0),
-            "Your invite link expires in 30 days."
+            "Your invite link expires in 7 days."
         );
         assert_eq!(
             expiry_line(86_400, 1),

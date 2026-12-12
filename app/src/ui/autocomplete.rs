@@ -85,6 +85,33 @@ pub(super) struct State {
     query: Option<String>,
     /// Module 717020 (`LegacyChatInputExplanationModal`): `"You're using the legacy chat input"` (`G9HG5O`).
     pub(super) legacy_explanation_modal: bool,
+    /// The last list of people `@` can offer and what it was built from: typing reads it on every keystroke.
+    candidates: std::cell::RefCell<Option<(CandidatesKey, Candidates)>>,
+}
+
+/// The people `@` can offer, with the name each is ranked and shown by.
+pub(super) type Candidates = std::rc::Rc<Vec<(User, Option<String>)>>;
+
+/// What the list of people `@` can offer depends on. The stores only change through an update, which moves the
+/// data revision, and a change of guild or channel moves it as well; the ids are kept anyway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CandidatesKey {
+    revision: u64,
+    plugins: u64,
+    scope: super::plugin_hooks::universal_mention::MentionScope,
+    guild: Option<Id>,
+    channel: Option<Id>,
+}
+
+/// The cached list when it was built for `key`.
+fn cached_candidates(
+    cell: &std::cell::RefCell<Option<(CandidatesKey, Candidates)>>,
+    key: CandidatesKey,
+) -> Option<Candidates> {
+    match &*cell.borrow() {
+        Some((built_for, list)) if *built_for == key => Some(list.clone()),
+        _ => None,
+    }
 }
 
 /// One line of the popup: a title, a rule or a row (an index into `entries`).
@@ -162,6 +189,10 @@ fn lines(open: &Open) -> Vec<Line> {
 impl Root {
     /// Rebuilds the list for the word before the caret. Called whenever the composer changes.
     pub(super) fn refresh_autocomplete(&mut self, force: bool, cx: &mut Context<Self>) {
+        if force {
+            // A forced refresh follows new members (`GUILD_MEMBERS_CHUNK`), applied before the data revision moves.
+            *self.autocomplete.candidates.borrow_mut() = None;
+        }
         let (text, caret) = {
             let composer = self.composer.read(cx);
             (composer.text().to_owned(), composer.collapsed_caret())
@@ -210,7 +241,7 @@ impl Root {
             .map(|trigger| trigger.query.clone());
         let Some(trigger) = trigger else {
             if previous.is_some() {
-                cx.notify();
+                self.redraw_composer(cx);
             }
             return;
         };
@@ -228,7 +259,7 @@ impl Root {
         }
         if entries.is_empty() {
             if previous.is_some() {
-                cx.notify();
+                self.redraw_composer(cx);
             }
             return;
         }
@@ -246,7 +277,13 @@ impl Root {
             selected,
             scroll,
         });
-        cx.notify();
+        self.redraw_composer(cx);
+    }
+
+    /// Redraws the composer, where the suggestion lists are drawn, and only what contains it. A notify of the main
+    /// view would redraw every region with it, the message list included, on each keystroke while a list is open.
+    pub(super) fn redraw_composer(&self, cx: &mut Context<Self>) {
+        super::regions::wake_views(cx, &[self.composer.entity_id()]);
     }
 
     /// The channel `@` and `#` are about: the current one, or a thread's parent.
@@ -262,9 +299,30 @@ impl Root {
             .cloned()
     }
 
-    /// The people `@` can offer, with the name each is ranked and shown by.
-    pub(super) fn mention_candidates(&self) -> Vec<(User, Option<String>)> {
+    /// The people `@` can offer, with the name each is ranked and shown by. Built once per change of the stores,
+    /// the guild, the channel or the plugin settings: copying every member on each keystroke stalled typing in
+    /// large servers.
+    pub(super) fn mention_candidates(&self) -> Candidates {
         let scope = super::plugin_hooks::universal_mention::scope();
+        let key = CandidatesKey {
+            revision: self.data_revision,
+            plugins: crate::plugins::revision(),
+            scope,
+            guild: self.guild,
+            channel: self.channel,
+        };
+        if let Some(list) = cached_candidates(&self.autocomplete.candidates, key) {
+            return list;
+        }
+        let list = Candidates::new(self.build_mention_candidates(scope));
+        *self.autocomplete.candidates.borrow_mut() = Some((key, list.clone()));
+        list
+    }
+
+    fn build_mention_candidates(
+        &self,
+        scope: super::plugin_hooks::universal_mention::MentionScope,
+    ) -> Vec<(User, Option<String>)> {
         let mut out: Vec<(User, Option<String>)> = Vec::new();
         if let Some(guild) = self.current_guild() {
             let channel = self.autocomplete_channel();
@@ -281,9 +339,11 @@ impl Root {
                 out.push((member.user.clone(), member.nick.clone()));
             }
         } else if let Some(dm) = self.current_dm() {
+            // `queryChannelUsers` in a DM or group DM: each recipient is ranked by the friend nickname given to
+            // them (`RelationshipStore.getNickname`) as well as by their own names.
             for id in &dm.recipients {
                 if let Some(user) = self.stores.users.get(id) {
-                    out.push((user.clone(), None));
+                    out.push((user.clone(), self.nickname_for(*id).map(str::to_owned)));
                 }
             }
         }
@@ -355,9 +415,13 @@ impl Root {
                     super::plugin_hooks::show_me_your_name::Place::SearchAutocomplete,
                 )
                 .unwrap_or_else(|| {
-                    nick.clone()
-                        .or_else(|| user.global_name.clone())
-                        .unwrap_or_else(|| user.username.clone())
+                    // In a server the candidate's name is the server nickname; in a DM it is already the friend
+                    // nickname, and the row looks the friend nickname up for anyone else the list holds.
+                    let (server_nick, friend_nick) = match self.guild {
+                        Some(_) => (nick.as_deref(), None),
+                        None => (None, nick.as_deref().or(self.nickname_for(user.id))),
+                    };
+                    ac::user_row_name(user, server_nick, friend_nick, self.guild.is_some())
                 });
             entries.push(Entry::User {
                 user: user.clone(),
@@ -438,7 +502,7 @@ impl Root {
     fn emoji_entries(&self, query: &str, stickers: bool) -> Vec<Entry> {
         let now = picker::now_ms();
         let scores = self.emoji_frecency().scores(now);
-        let tone = self.skin_tone;
+        let tone = self.skin_tone();
         let mut found: Vec<(f64, String, Entry)> = Vec::new();
         for (index, emoji) in EMOJIS.iter().enumerate() {
             // Skin tone variants are the picker's; the list offers the base.
@@ -472,15 +536,18 @@ impl Root {
             ));
         }
         // Custom emoji: this server's, and every other server's with Nitro + USE_EXTERNAL_EMOJIS.
-        let tier = dc_state::premium::PremiumType::from_wire(self.premium_wire());
+        let tier = self.account_premium();
         let channel_allows_external = self.guild.is_none()
             || self
                 .autocomplete_channel()
                 .as_ref()
                 .is_none_or(|ch| self.can_in_channel(ch, permissions::USE_EXTERNAL_EMOJIS));
-        let can_external =
-            tier.has(dc_state::premium::Feature::EmojisEverywhere) && channel_allows_external;
-        let can_animated = tier.has(dc_state::premium::Feature::AnimatedEmojis);
+        // FakeNitro's emoji bypass lets the `CHAT` intention past the external, premium and animated checks of
+        // `getEmojiUnavailableReason`; `preSend` then sends the ones the account may not use as links.
+        let fake_nitro = super::plugin_hooks::fake_nitro::emoji_bypass();
+        let can_external = fake_nitro
+            || (tier.has(dc_state::premium::Feature::EmojisEverywhere) && channel_allows_external);
+        let can_animated = fake_nitro || tier.has(dc_state::premium::Feature::AnimatedEmojis);
         for guild in &self.stores.guilds {
             if Some(guild.id) != self.guild && !can_external {
                 continue;
@@ -595,6 +662,7 @@ impl Root {
     }
 
     fn request_autocomplete_images(&mut self, entries: &[Entry]) {
+        let mut sheet_cells = Vec::new();
         for entry in entries {
             match entry {
                 Entry::User { user, .. } => {
@@ -614,13 +682,37 @@ impl Root {
                         let emoji = &EMOJIS[usize::from(*index)];
                         if emoji.sprite.is_none() {
                             self.request_emoji_image(emoji.surrogates);
-                        } else if self.requested.insert("emoji-sheet".to_owned()) {
-                            let _ = self.requests.send(Request::EmojiSheet);
+                        } else {
+                            sheet_cells.push(item.image_key(0));
                         }
                     }
                 },
                 _ => {}
             }
+        }
+        if !sheet_cells.is_empty() {
+            self.ensure_emoji_sheet();
+            self.request_emoji_cells(sheet_cells);
+        }
+    }
+
+    pub(super) fn request_open_autocomplete_emoji_cells(&mut self) {
+        let Some(open) = self.autocomplete.open.as_ref() else {
+            return;
+        };
+        let cells: Vec<String> = open
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Emoji {
+                    item: item @ picker::Item::Unicode(index),
+                    ..
+                } if EMOJIS[usize::from(*index)].sprite.is_some() => Some(item.image_key(0)),
+                _ => None,
+            })
+            .collect();
+        if !cells.is_empty() {
+            self.request_emoji_cells(cells);
         }
     }
 
@@ -849,7 +941,7 @@ impl Root {
                         Some(avatar.into_any_element()),
                         name,
                         None,
-                        user.username.clone(),
+                        ac::user_row_tag(user).to_owned(),
                         selected,
                     ),
                 )
@@ -1251,6 +1343,45 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mention_list_is_reused_until_what_it_was_built_from_changes() {
+        let key = CandidatesKey {
+            revision: 4,
+            plugins: 1,
+            scope: Default::default(),
+            guild: Some(10),
+            channel: Some(20),
+        };
+        let cell = std::cell::RefCell::new(None);
+        assert!(cached_candidates(&cell, key).is_none());
+        let list = Candidates::new(Vec::new());
+        *cell.borrow_mut() = Some((key, list.clone()));
+        // Typing again with nothing else changed: the same list, not a copy.
+        let again = cached_candidates(&cell, key).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&again, &list));
+        for changed in [
+            CandidatesKey { revision: 5, ..key },
+            CandidatesKey { plugins: 2, ..key },
+            CandidatesKey {
+                scope: super::super::plugin_hooks::universal_mention::MentionScope {
+                    bypass_channel_access: true,
+                    ..Default::default()
+                },
+                ..key
+            },
+            CandidatesKey {
+                guild: Some(11),
+                ..key
+            },
+            CandidatesKey {
+                channel: Some(21),
+                ..key
+            },
+        ] {
+            assert!(cached_candidates(&cell, changed).is_none());
+        }
+    }
 
     fn open(entries: Vec<Entry>, query: &str) -> Open {
         Open {

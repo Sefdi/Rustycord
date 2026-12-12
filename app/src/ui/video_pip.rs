@@ -12,7 +12,8 @@
 //!   clear from 30% to 60%, black): the back arrow and the channel's name (Open in Theater: back to the call's
 //!   channel; so does a double click), the switcher between watched streams (module 6155: "Switch to {username}'s
 //!   Stream" for every other stream, when there are two or more), and at the bottom the person's name (`body-md`)
-//!   with, on the right 16px apart, the stream's settings (our own stream), Pop Out, Stop Streaming or Stop Watching
+//!   with, on the right 16px apart, a stream's viewers (the eye and their count, `stream_viewers.rs`), the stream's
+//!   settings (our own stream), Pop Out, Stop Streaming or Stop Watching
 //!   (a stream), or Disconnect (a camera). The controls fade out 1.8 seconds after the pointer stopped over the
 //!   window (`idle_qOjco6`).
 //! - Moved and resized as module 457864 does it: a press anywhere starts a drag once the pointer has gone over 3 px
@@ -635,9 +636,16 @@ impl Root {
             OnScreen::Stream(owner) => (owner, (owner, VideoSource::Stream(owner))),
             OnScreen::Camera(user) => (user, (user, VideoSource::Camera)),
         };
-        let picture = self.video.images.image(&key).cloned();
-        // A window of its own scale: the picture is kept whole while it shows.
-        self.video_shown(key, super::video_tiles::Shown::Whole);
+        // An NV12 picture is drawn by the GPU as the call view draws it, and new ones are presented in place; otherwise
+        // the BGRA image, kept whole while it shows.
+        let nv12 = self.video.nv12.get(&key).map(|(_, frame)| frame.clone());
+        let picture = if nv12.is_some() {
+            self.video_nv12_shown(key);
+            None
+        } else {
+            self.video_shown_unmasked(key, super::video_tiles::Shown::Whole);
+            self.video.images.image(&key).cloned()
+        };
         let user = self.user_of(person);
         let avatar = {
             let (key, url) = avatar_source(&user);
@@ -698,13 +706,16 @@ impl Root {
         );
         self.video_pip.drawn_at.set(Some((x, y)));
         // The picture, or the person's 80px avatar (module 806911 renders the video component's avatar fallback).
-        let content = match picture {
-            Some(picture) => img(picture)
+        let content = match (nv12, picture) {
+            (Some(frame), _) => Self::video_nv12_view_rounded(frame, px(8.))
+                .size_full()
+                .into_any_element(),
+            (None, Some(picture)) => img(picture)
                 .size_full()
                 .rounded(px(8.))
                 .object_fit(gpui::ObjectFit::Contain)
                 .into_any_element(),
-            None => div()
+            (None, None) => div()
                 .size_full()
                 .flex()
                 .items_center()
@@ -773,8 +784,9 @@ impl Root {
         };
         let mut right: Vec<AnyElement> = Vec::new();
         if let OnScreen::Stream(owner) = on_screen {
-            // GAP: the viewers count of a stream (module 525788 compact) and our own stream's settings popout (module
-            // 352018) are not drawn here.
+            // `canSeeViewers`: who watches comes first (module 525788 compact). GAP: our own stream's settings popout
+            // (module 352018) is not drawn here.
+            right.extend(self.stream_viewers_compact(owner, channel, cx));
             if !own_stream {
                 right.push(self.video_pip_button(
                     "video-pip-popout",

@@ -14,19 +14,48 @@ pub struct Counts {
 /// One cached `guild_counts` answer and what it was computed for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CountsEntry {
+    /// When it was counted, and the first moment the clock alone can change it.
     now_ms: i64,
+    until_ms: i64,
     channels: usize,
     threads: usize,
     stamp: u64,
     counts: Counts,
 }
 
+/// The stamp's hasher: a multiply-rotate mix of each word, several times cheaper than SipHash. The stamp is only
+/// compared with the guild's previous stamp in this process, so no key is needed against crafted input.
+struct StampHasher(u64);
+
+impl std::hash::Hasher for StampHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn finish(&self) -> u64 {
+        // A final avalanche, so stamps that are summed do not cancel out along the low bits.
+        let mut x = self.0;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x
+    }
+}
+
 /// A fingerprint of what the counts read from stores that callers change directly (the guild's settings entry, the
 /// read states of its channels, the channels' own flags), so such a change shows without waiting for an event.
 fn stamp(stores: &Stores, guild: &Guild) -> u64 {
     use std::hash::{Hash, Hasher};
-    let hash = |value: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let hash = |value: &dyn Fn(&mut StampHasher)| {
+        let mut hasher = StampHasher(0);
         value(&mut hasher);
         hasher.finish()
     };
@@ -37,7 +66,19 @@ fn stamp(stores: &Stores, guild: &Guild) -> u64 {
         guild.my_roles.hash(h);
         guild.viewing_roles.hash(h);
         guild.joined_at.hash(h);
+        // What permissions read besides the roles: with the clock edges known, nothing else refreshes these.
+        (guild.owner_id, guild.my_timeout_until, guild.my_pending).hash(h);
+        guild.default_message_notifications.hash(h);
+        guild.has_feature("COMMUNITY").hash(h);
+        stores
+            .current_user
+            .as_ref()
+            .map(|user| user.has_flag(crate::USER_FLAG_STAFF))
+            .hash(h);
     });
+    for (role, permissions) in &guild.role_permissions {
+        total = total.wrapping_add(hash(&|h| (role, permissions).hash(h)));
+    }
     if let Some(settings) = stores.guild_settings.guilds.get(&guild.id) {
         total = total.wrapping_add(hash(&|h| {
             (
@@ -70,11 +111,16 @@ fn stamp(stores: &Stores, guild: &Guild) -> u64 {
     for channel in &guild.channels {
         total = total.wrapping_add(hash(&|h| {
             (channel.id, channel.nsfw, channel.flags, channel.parent_id).hash(h);
-            (
-                channel.overwrites.len(),
-                channel.kind == ChannelKind::Category,
-            )
-                .hash(h);
+            (channel.kind == ChannelKind::Category).hash(h);
+            for overwrite in &channel.overwrites {
+                (
+                    overwrite.id,
+                    overwrite.kind,
+                    overwrite.allow,
+                    overwrite.deny,
+                )
+                    .hash(h);
+            }
         }));
     }
     let ids = guild
@@ -226,6 +272,7 @@ fn allowed_age(stores: &Stores, guild: &Guild, channel: &Channel) -> bool {
 fn mention_with(
     stores: &Stores,
     channel: Id,
+    guild_hint: Option<Id>,
     kind: u64,
     blocked_or_ignored: bool,
     now: DateTime<Utc>,
@@ -234,11 +281,16 @@ fn mention_with(
     if blocked_or_ignored {
         return None;
     }
-    if let Some(guild) = stores.guild_of_channel(channel) {
+    if let Some(guild) = stores
+        .guild_of_channel(channel)
+        .or_else(|| guild_hint.and_then(|gid| stores.guild(gid)))
+    {
         let thread = guild.threads.iter().find(|t| t.id == channel);
         let parent = thread.map_or(channel, |t| t.parent_id);
-        let target = guild.channels.iter().find(|c| c.id == parent)?;
-        if !allowed_age(stores, guild, target) {
+        let target = guild.channels.iter().find(|c| c.id == parent);
+        if let Some(target) = target
+            && !allowed_age(stores, guild, target)
+        {
             return None;
         }
         let settings = stores.guild_settings.guilds.get(&guild.id);
@@ -249,6 +301,7 @@ fn mention_with(
         ) {
             return Some(Importance::High);
         }
+        let target = target?;
         if stores.notification_flags & 32 != 0 {
             // 218461 MESSAGE_CREATE: a thread uses its own member level, anything else the channel's.
             let low = match thread {
@@ -284,15 +337,22 @@ fn mention_with(
 pub fn message_mention(stores: &Stores, message: &Value, now: DateTime<Utc>) -> Option<Importance> {
     let me = stores.current_user.as_ref()?.id;
     let channel = crate::id(&message["channel_id"])?;
+    let guild_hint = crate::id(&message["guild_id"]);
     let author = crate::id(&message["author"]["id"])?;
     if stores.is_silenced_author(author) {
         return None;
     }
     let kind = message["type"].as_u64().unwrap_or(0);
     let blocked = notifications::blocked_or_ignored_for_message(stores, message);
-    mention_with(stores, channel, kind, blocked, now, |roles, se, sr| {
-        notifications::mentions_user(message, me, roles, se, sr)
-    })
+    mention_with(
+        stores,
+        channel,
+        guild_hint,
+        kind,
+        blocked,
+        now,
+        |roles, se, sr| notifications::mentions_user(message, me, roles, se, sr),
+    )
 }
 
 /// Same mention rule evaluated against a stored [`crate::Message`] on delete.
@@ -314,6 +374,7 @@ pub(crate) fn stored_message_mention(
     mention_with(
         stores,
         message.channel_id,
+        None,
         message.kind,
         blocked,
         now,
@@ -332,9 +393,63 @@ fn add_mentions(counts: &mut Counts, stores: &Stores, channel: Id) {
     }
 }
 
-/// How long a cached answer holds against the clock: mutes end by time alone. What callers change directly is caught
-/// by `stamp`; what only events change (roles, the member, the guild) by the cache being cleared on them.
+/// The longest a cached answer is kept. What callers change directly is caught by `stamp`; what only events change
+/// (roles, the member, the guild) by the cache being cleared on them; what the clock changes by `clock_edge`. Read
+/// states are changed in place by many callers (local acks, jumps, mark-read) and are not in `stamp`, so an answer
+/// never outlives this.
 const COUNTS_TTL_MS: i64 = 250;
+
+/// Makes a cached answer last `COUNTS_TTL_MS` whatever the clock does, ignoring `clock_edge` (a before for
+/// measurements).
+pub static FIXED_TTL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The first moment after `now_ms` at which the clock alone can change the guild's counts: a mute of the guild, a
+/// channel or a thread running out, the account's timeout ending, or, with opt-in on, a channel's newest message
+/// turning seven days old or its last read turning three. `i64::MAX` when nothing of the kind is pending.
+fn clock_edge(stores: &Stores, guild: &Guild, now_ms: i64) -> i64 {
+    let mut first = i64::MAX;
+    // A test against an edge flips at the edge or one millisecond after it, by whether it is strict.
+    let mut edge = |at: i64| {
+        for candidate in [at, at.saturating_add(1)] {
+            if candidate > now_ms {
+                first = first.min(candidate);
+            }
+        }
+    };
+    let ends = |muted: bool, end: Option<DateTime<Utc>>| muted.then_some(end).flatten();
+    if let Some(settings) = stores.guild_settings.guilds.get(&guild.id) {
+        if let Some(end) = ends(settings.muted, settings.mute_end) {
+            edge(end.timestamp_millis());
+        }
+        for entry in settings.channels.values() {
+            if let Some(end) = ends(entry.muted, entry.mute_end) {
+                edge(end.timestamp_millis());
+            }
+        }
+    }
+    for thread in &guild.threads {
+        if let Some(end) = ends(thread.muted, thread.mute_end) {
+            edge(end.timestamp_millis());
+        }
+    }
+    if let Some(until) = guild.my_timeout_until {
+        edge(until);
+    }
+    if opt_in_enabled(stores, guild) {
+        let timestamp = |id: Id| crate::read_state::snowflake_ms(id) as i64;
+        for channel in &guild.channels {
+            if let Some(latest) = stores.read_states.latest.get(&channel.id) {
+                edge(timestamp(*latest).saturating_add(7 * DAY_MS));
+            }
+            if let Some(state) = stores.read_states.states.get(&channel.id)
+                && state.acked != 0
+            {
+                edge(timestamp(state.acked).saturating_add(3 * DAY_MS));
+            }
+        }
+    }
+    first
+}
 
 /// The guild's counts, cached per guild. `Stores::dispatch` clears the cache on every event that can change them.
 pub fn guild_counts(stores: &Stores, guild: &Guild, now: DateTime<Utc>) -> Counts {
@@ -344,16 +459,22 @@ pub fn guild_counts(stores: &Stores, guild: &Guild, now: DateTime<Utc>) -> Count
         .counts_cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixed = FIXED_TTL.load(std::sync::atomic::Ordering::Relaxed);
     if let Some(entry) = cache.get(&guild.id)
         && entry.channels == guild.channels.len()
         && entry.threads == guild.threads.len()
-        && (now_ms - entry.now_ms).abs() < COUNTS_TTL_MS
+        && if fixed {
+            (now_ms - entry.now_ms).abs() < COUNTS_TTL_MS
+        } else {
+            entry.now_ms <= now_ms && now_ms < entry.until_ms
+        }
         && entry.stamp == stamp
     {
         return entry.counts;
     }
     drop(cache);
     let counts = guild_counts_uncached(stores, guild, now);
+    let until_ms = clock_edge(stores, guild, now_ms).min(now_ms.saturating_add(COUNTS_TTL_MS));
     stores
         .counts_cache
         .lock()
@@ -362,6 +483,7 @@ pub fn guild_counts(stores: &Stores, guild: &Guild, now: DateTime<Utc>) -> Count
             guild.id,
             CountsEntry {
                 now_ms,
+                until_ms,
                 channels: guild.channels.len(),
                 threads: guild.threads.len(),
                 stamp,
@@ -369,6 +491,28 @@ pub fn guild_counts(stores: &Stores, guild: &Guild, now: DateTime<Utc>) -> Count
             },
         );
     counts
+}
+
+/// As [`guild_counts`], for a guild that is not drawn (a server far up or down a windowed rail): an answer cached
+/// within the last `COUNTS_TTL_MS` is taken as it is, without reading the guild's channels again to see that nothing
+/// was changed in place. An event still shows at once (`Stores::dispatch` clears the cache); what a caller changed
+/// in place without clearing it shows a quarter of a second later at most.
+pub fn guild_counts_unseen(stores: &Stores, guild: &Guild, now: DateTime<Utc>) -> Counts {
+    let now_ms = now.timestamp_millis();
+    let cache = stores
+        .counts_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = cache.get(&guild.id)
+        && entry.channels == guild.channels.len()
+        && entry.threads == guild.threads.len()
+        && entry.now_ms <= now_ms
+        && now_ms < entry.until_ms
+    {
+        return entry.counts;
+    }
+    drop(cache);
+    guild_counts(stores, guild, now)
 }
 
 /// 458294 `W` for one guild.
@@ -630,6 +774,67 @@ mod tests {
         assert_eq!(total_counts(&stores, Utc::now()).high_mentions, 1);
     }
     #[test]
+    fn a_cached_count_holds_until_a_mute_runs_out_and_not_past_it() {
+        let mut stores = setup();
+        message(&mut stores, "20", json!([]));
+        stores.guild_settings.update(
+            &json!({"guild_id":"10","channel_overrides":[{"channel_id":"30","muted":true}]}),
+        );
+        let start = Utc::now();
+        let end = start + chrono::Duration::seconds(10);
+        if let Some(entry) = stores
+            .guild_settings
+            .guilds
+            .get_mut(&10)
+            .and_then(|settings| settings.channels.get_mut(&30))
+        {
+            entry.mute_end = Some(end);
+        }
+        let guild = stores.guilds[0].clone();
+        assert_eq!(
+            clock_edge(&stores, &guild, start.timestamp_millis()),
+            end.timestamp_millis()
+        );
+        // Seconds pass with nothing else changing: the answer is the cached one and still right.
+        for at in [
+            start,
+            start + chrono::Duration::seconds(5),
+            end,
+            end + chrono::Duration::milliseconds(1),
+            end + chrono::Duration::seconds(5),
+        ] {
+            let cached = guild_counts(&stores, &guild, at);
+            assert_eq!(cached, guild_counts_uncached(&stores, &guild, at), "{at}");
+            assert_eq!(cached.unread, at > end, "{at}");
+        }
+        // Nothing pending on the clock.
+        assert_eq!(
+            clock_edge(
+                &stores,
+                &guild,
+                (end + chrono::Duration::seconds(1)).timestamp_millis()
+            ),
+            i64::MAX
+        );
+    }
+    #[test]
+    fn a_read_state_changed_in_place_shows_within_the_cache_lifetime() {
+        let mut stores = setup();
+        message(&mut stores, "20", json!([]));
+        let guild = stores.guilds[0].clone();
+        let start = Utc::now();
+        assert!(guild_counts(&stores, &guild, start).unread);
+        // A local ack writes the read state without any event or anything `stamp` reads.
+        let latest = stores.read_states.latest[&20];
+        stores.read_states.ack_local(20, latest, false);
+        let later = start + chrono::Duration::milliseconds(COUNTS_TTL_MS);
+        assert_eq!(
+            guild_counts(&stores, &guild, later),
+            guild_counts_uncached(&stores, &guild, later)
+        );
+        assert!(!guild_counts(&stores, &guild, later).unread);
+    }
+    #[test]
     fn low_importance_mentions_promote_on_a_direct_ping() {
         let mut stores = setup();
         stores.notification_flags = 32;
@@ -755,6 +960,11 @@ mod tests {
     fn joined_threads_mark_the_guild_unread_unless_the_thread_or_guild_is_muted() {
         let mut stores = setup();
         thread(&mut stores, 2, false);
+        // Someone else's thread makes its parent unread too: read the parent, so only the thread counts.
+        stores.dispatch(
+            "MESSAGE_ACK",
+            &json!({"channel_id":"20","message_id":"60","mention_count":0}),
+        );
         // The thread's newest message (90) was never read.
         let now = Utc::now();
         assert!(guild_counts(&stores, &stores.guilds[0], now).unread);
@@ -901,6 +1111,47 @@ mod tests {
             },
         );
         assert_eq!(guild_counts(&stores, &stores.guilds[0], now).mentions, 1);
+    }
+
+    #[test]
+    fn an_unseen_guild_keeps_its_cached_counts_for_a_quarter_second_and_no_longer() {
+        let mut stores = setup();
+        let now = Utc::now();
+        let before = guild_counts(&stores, &stores.guilds[0], now);
+        // Changed in place, with no event and no `invalidate_counts`.
+        let channel = stores.guilds[0].channels[0].id;
+        stores
+            .read_states
+            .states
+            .entry(channel)
+            .or_default()
+            .mention_count += 3;
+        let after = guild_counts_uncached(&stores, &stores.guilds[0], now);
+        assert_ne!(before, after);
+        // A drawn guild shows it at once; one that is not drawn within the cache's life.
+        let soon = now + chrono::Duration::milliseconds(COUNTS_TTL_MS - 1);
+        assert_eq!(
+            guild_counts_unseen(&stores, &stores.guilds[0], soon),
+            before
+        );
+        let later = now + chrono::Duration::milliseconds(COUNTS_TTL_MS);
+        assert_eq!(
+            guild_counts_unseen(&stores, &stores.guilds[0], later),
+            after
+        );
+        // An event clears the cache, so it shows at once there too.
+        let before = guild_counts(&stores, &stores.guilds[0], later);
+        stores
+            .read_states
+            .states
+            .entry(channel)
+            .or_default()
+            .mention_count += 1;
+        stores.invalidate_counts();
+        assert_ne!(
+            guild_counts_unseen(&stores, &stores.guilds[0], later),
+            before
+        );
     }
 
     /// Every kind of event that can change a guild's counts leaves the cached answer equal to a fresh one, and the
@@ -1090,5 +1341,63 @@ mod tests {
             &json!({"id": "10", "ack_type": 1, "acked_id": "200"}),
         );
         assert!(!guild_counts(&stores, &stores.guilds[0], Utc::now()).unread);
+    }
+
+    #[test]
+    fn active_and_unindexed_thread_pings_increment_thread_mention_count() {
+        let mut stores = Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": {"id": "1", "username": "me"},
+                "guilds": [{
+                    "id": "10",
+                    "properties": {"name": "g", "default_message_notifications": 1},
+                    "roles": [
+                        {"id": "10", "permissions": "1024"},
+                        {"id": "77", "permissions": "0"}
+                    ],
+                    "members": [{"user": {"id": "1", "username": "me"}, "roles": ["77"]}],
+                    "channels": [{"id": "20", "name": "testing", "type": 15}],
+                    "threads": [{
+                        "id": "30",
+                        "parent_id": "20",
+                        "name": "testing",
+                        "type": 11,
+                        "member": {"flags": 0}
+                    }]
+                }]
+            }),
+        );
+        stores.guilds[0].my_roles = vec![77];
+        // Direct user ping in active forum thread
+        stores.dispatch(
+            "MESSAGE_CREATE",
+            &json!({
+                "id": "501",
+                "channel_id": "30",
+                "guild_id": "10",
+                "timestamp": "2026-11-09T12:00:00Z",
+                "author": {"id": "2", "username": "other"},
+                "content": "<@1>",
+                "mentions": [{"id": "1", "username": "me"}]
+            }),
+        );
+        assert_eq!(stores.read_states.mentions(30), 1);
+
+        // Role ping in a thread not yet listed in guild.threads
+        stores.dispatch(
+            "MESSAGE_CREATE",
+            &json!({
+                "id": "502",
+                "channel_id": "31",
+                "guild_id": "10",
+                "timestamp": "2026-11-09T12:00:00Z",
+                "author": {"id": "2", "username": "other"},
+                "content": "<@&77>",
+                "mention_roles": ["77"]
+            }),
+        );
+        assert_eq!(stores.read_states.mentions(31), 1);
     }
 }

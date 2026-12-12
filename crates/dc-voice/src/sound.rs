@@ -9,7 +9,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::io::Cursor;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 use symphonia::core::{
@@ -26,7 +26,11 @@ use tracing::{debug, warn};
 /// A sound file this long or longer is not a UI sound; decoding stops there.
 const MAX_SECONDS: usize = 30;
 /// An audio attachment is decoded up to this long (module 153440 plays any length; the clip is held in memory).
-const ATTACHMENT_MAX_SECONDS: usize = 600;
+pub const ATTACHMENT_MAX_SECONDS: usize = 600;
+/// The read-ahead buffer of a streamed decode. An MP4 demuxer skipping a box (the media data, on its way to the index)
+/// seeks most of the way and reads the box's last bytes, up to twice this many, instead of seeking past it all; a
+/// caller streaming a file that is still arriving has those bytes in before the index is wanted.
+pub const STREAM_READ_AHEAD: usize = 64 * 1024;
 
 /// `outputChannel` (module 257645).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +77,20 @@ pub fn decode_attachment(bytes: Vec<u8>) -> Result<Decoded, &'static str> {
     decode_with(bytes, &Hint::new(), ATTACHMENT_MAX_SECONDS)
 }
 
+/// Zero-copy wrapper around `Arc<Vec<u8>>` so `Cursor<SharedBytes>` satisfies `symphonia`'s `MediaSource`.
+struct SharedBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// Like [`decode_attachment`], without cloning an already-shared file buffer (e.g. a downloaded video attachment).
+pub fn decode_attachment_shared(bytes: Arc<Vec<u8>>) -> Result<Decoded, &'static str> {
+    decode_with(SharedBytes(bytes), &Hint::new(), ATTACHMENT_MAX_SECONDS)
+}
+
 /// Ogg Opus: symphonia reads the container but has no Opus decoder, so the packets go to libopus at 48 kHz.
 fn decode_opus(
     format: &mut Box<dyn symphonia::core::formats::FormatReader>,
@@ -111,8 +129,12 @@ fn decode_opus(
     })
 }
 
-fn decode_with(bytes: Vec<u8>, hint: &Hint, limit: usize) -> Result<Decoded, &'static str> {
-    let first: Vec<u8> = bytes.iter().copied().take(4).collect();
+fn decode_with<B: AsRef<[u8]> + Send + Sync + 'static>(
+    bytes: B,
+    hint: &Hint,
+    limit: usize,
+) -> Result<Decoded, &'static str> {
+    let first: Vec<u8> = bytes.as_ref().iter().copied().take(4).collect();
     let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
     let probed = symphonia::default::get_probe()
         .format(
@@ -176,11 +198,205 @@ fn decode_with(bytes: Vec<u8>, hint: &Hint, limit: usize) -> Result<Decoded, &'s
     })
 }
 
+/// A file that may still be arriving, as symphonia's media source: its reads wait for the bytes.
+struct Streamed<R> {
+    inner: R,
+    len: Option<u64>,
+}
+
+impl<R: std::io::Read> std::io::Read for Streamed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for Streamed<R> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+impl<R: std::io::Read + std::io::Seek + Send + Sync> symphonia::core::io::MediaSource for Streamed<R> {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.len
+    }
+}
+
+/// Mixes interleaved frames down to mono and resamples them linearly to 48 kHz as they come, as [`render`] does to a
+/// whole sound.
+struct MonoResampler {
+    rate: u32,
+    /// Where the next output sample falls, in source frames after `carry`.
+    position: f64,
+    /// The last frame of the previous block, which the next block's first output may lean on.
+    carry: Option<f32>,
+    block: Vec<f32>,
+}
+
+impl MonoResampler {
+    fn new(rate: u32) -> Self {
+        Self {
+            rate,
+            position: 0.,
+            carry: None,
+            block: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
+        let channels = channels.max(1);
+        self.block.clear();
+        self.block.extend(self.carry);
+        self.block.extend(
+            interleaved
+                .chunks_exact(channels)
+                .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+        );
+        if self.block.len() < 2 {
+            self.carry = self.block.last().copied();
+            return;
+        }
+        let step = f64::from(self.rate) / 48_000.;
+        let last = self.block.len() - 1;
+        while self.position < last as f64 {
+            let first = self.position.floor() as usize;
+            let fraction = (self.position - first as f64) as f32;
+            let (a, b) = (self.block[first], self.block[first + 1]);
+            out.push((a + (b - a) * fraction).clamp(-1.0, 1.0));
+            self.position += step;
+        }
+        self.position -= last as f64;
+        self.carry = Some(self.block[last]);
+    }
+}
+
+/// Decodes the sound of a file that may still be arriving (`reader`'s reads wait for its bytes) to mono 48 kHz samples,
+/// handing them to `sink` packet by packet as they are decoded, up to the attachment limit. `sink` returning `false`
+/// stops the decoding. `len` is the length the demuxer scans for top-level boxes: the whole file, or just through an
+/// MP4's index when that comes before the media data, so opening it never reads the media data's end. Once samples
+/// came out, a demuxer error ends the sound where it is (reading past a shortened `len` ends that way).
+pub fn decode_stream<R>(
+    reader: R,
+    len: Option<u64>,
+    mut sink: impl FnMut(&[f32]) -> bool,
+) -> Result<(), &'static str>
+where
+    R: std::io::Read + std::io::Seek + Send + Sync + 'static,
+{
+    let source = MediaSourceStream::new(
+        Box::new(Streamed { inner: reader, len }),
+        symphonia::core::io::MediaSourceStreamOptions {
+            buffer_len: STREAM_READ_AHEAD,
+        },
+    );
+    let probed = symphonia::default::get_probe()
+        .format(
+            &Hint::new(),
+            source,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|_| "Not a sound file")?;
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or("The file has no audio track")?;
+    let track_id = track.id;
+    let limit = ATTACHMENT_MAX_SECONDS * 48_000;
+    let mut written = 0usize;
+    let mut out = Vec::new();
+    if track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS {
+        const CHANNELS: usize = 2;
+        let mut decoder = opus2::Decoder::new(48_000, opus2::Channels::Stereo)
+            .map_err(|_| "The Opus decoder is unavailable")?;
+        let mut frame = vec![0f32; 5760 * CHANNELS];
+        let mut mono = MonoResampler::new(48_000);
+        loop {
+            let packet = match format.next_packet() {
+                Ok(packet) => packet,
+                Err(DecodeError::IoError(_)) | Err(DecodeError::ResetRequired) => break,
+                Err(_) if written > 0 => break,
+                Err(_) => return Err("The sound file is damaged"),
+            };
+            if packet.track_id() != track_id {
+                continue;
+            }
+            if let Ok(count) = decoder.decode_float(&packet.data, &mut frame, false) {
+                out.clear();
+                mono.push(&frame[..count * CHANNELS], CHANNELS, &mut out);
+                written += out.len();
+                if !sink(&out) || written > limit {
+                    break;
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|_| "The sound file's codec is unavailable")?;
+    let mut mono: Option<MonoResampler> = None;
+    let mut converted: Option<SampleBuffer<f32>> = None;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(DecodeError::IoError(_)) | Err(DecodeError::ResetRequired) => break,
+            Err(_) if written > 0 => break,
+            Err(_) => return Err("The sound file is damaged"),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let buffer = match decoder.decode(&packet) {
+            Ok(buffer) => buffer,
+            // A bad frame is skipped, as players do.
+            Err(DecodeError::DecodeError(_)) => continue,
+            Err(_) => return Err("The sound file is damaged"),
+        };
+        let spec = *buffer.spec();
+        let fits = converted
+            .as_ref()
+            .is_some_and(|held| held.capacity() >= buffer.capacity() * spec.channels.count());
+        if !fits {
+            converted = Some(SampleBuffer::<f32>::new(buffer.capacity() as u64, spec));
+        }
+        let Some(interleaved) = converted.as_mut() else {
+            continue;
+        };
+        interleaved.copy_interleaved_ref(buffer);
+        let resampler = mono.get_or_insert_with(|| MonoResampler::new(spec.rate));
+        out.clear();
+        resampler.push(interleaved.samples(), spec.channels.count(), &mut out);
+        written += out.len();
+        if !sink(&out) || written > limit {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// A sound being played or about to be: `stop()` ends it, and one that never started never will.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Handle {
     stopped: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    live_gain: Arc<AtomicU32>,
+}
+
+impl Default for Handle {
+    fn default() -> Self {
+        Self {
+            stopped: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(false)),
+            live_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+        }
+    }
 }
 
 impl Handle {
@@ -193,6 +409,14 @@ impl Handle {
     }
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+    /// Sets a live playback gain multiplier (`0.0..=2.0`) applied in real time on the audio callback.
+    pub fn set_live_gain(&self, gain: f32) {
+        self.live_gain
+            .store(gain.clamp(0.0, 2.0).to_bits(), Ordering::Release);
+    }
+    pub fn live_gain(&self) -> f32 {
+        f32::from_bits(self.live_gain.load(Ordering::Acquire))
     }
     /// The sound played to its end, was stopped, or could not play.
     pub fn is_finished(&self) -> bool {
@@ -352,12 +576,8 @@ fn run(
     .ok_or("No speaker is available")?;
     let config = output_config(&device)?;
     let channels = usize::from(config.channels());
-    let samples = Arc::new(render(
-        sound,
-        config.sample_rate(),
-        channels,
-        gain_with_multiplier(prefs().output_gain(), volume, multiplier),
-    ));
+    let gain = gain_with_multiplier(prefs().output_gain(), volume, multiplier);
+    let samples = Arc::new(render(sound, config.sample_rate(), channels, gain));
     let total = samples.len();
     if looped && total == 0 {
         return Ok(());
@@ -365,26 +585,57 @@ fn run(
     let position = Arc::new(AtomicUsize::new(0));
     let stream_config = crate::audio::pulse_buffer(&host, config.config());
     let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => {
-            stream::<f32>(&device, &stream_config, &samples, &position, looped)
-        }
-        cpal::SampleFormat::I16 => {
-            stream::<i16>(&device, &stream_config, &samples, &position, looped)
-        }
-        cpal::SampleFormat::I32 => {
-            stream::<i32>(&device, &stream_config, &samples, &position, looped)
-        }
-        cpal::SampleFormat::U16 => {
-            stream::<u16>(&device, &stream_config, &samples, &position, looped)
-        }
+        cpal::SampleFormat::F32 => stream::<f32>(
+            &device,
+            &stream_config,
+            &samples,
+            &position,
+            &handle.live_gain,
+            looped,
+        ),
+        cpal::SampleFormat::I16 => stream::<i16>(
+            &device,
+            &stream_config,
+            &samples,
+            &position,
+            &handle.live_gain,
+            looped,
+        ),
+        cpal::SampleFormat::I32 => stream::<i32>(
+            &device,
+            &stream_config,
+            &samples,
+            &position,
+            &handle.live_gain,
+            looped,
+        ),
+        cpal::SampleFormat::U16 => stream::<u16>(
+            &device,
+            &stream_config,
+            &samples,
+            &position,
+            &handle.live_gain,
+            looped,
+        ),
         _ => Err("Speaker sample format is not supported"),
     }?;
     stream
         .play()
         .map_err(|_| "Could not start speaker playback")?;
+    let mut mirror = shared_mirror(sound, output, gain);
+    let (mut last, mut played) = (0usize, 0u64);
+    let mut follow = |mirror: &mut Option<Mirror<_>>| {
+        if let Some(mirror) = mirror {
+            let now = position.load(Ordering::Acquire);
+            played += played_since(last, now, total, looped) as u64;
+            last = now;
+            mirror.follow(played, total);
+        }
+    };
     if looped {
         while !handle.is_stopped() {
             std::thread::sleep(Duration::from_millis(10));
+            follow(&mut mirror);
         }
     } else {
         let started = Instant::now();
@@ -394,7 +645,9 @@ fn run(
             && started.elapsed() < limit
         {
             std::thread::sleep(Duration::from_millis(10));
+            follow(&mut mirror);
         }
+        follow(&mut mirror);
         // What was handed to the device a moment ago is still in its buffer.
         if !handle.is_stopped() {
             std::thread::sleep(Duration::from_millis(120));
@@ -403,24 +656,93 @@ fn run(
     Ok(())
 }
 
+/// A sound on the default speaker, mirrored to a share of the screen as the device takes it: the desktop client's UI
+/// sounds are the browser's and a whole-screen share hears them (`dc_media::screen::AppAudio`). Sounds on the VOICE
+/// speaker are left out, because the soundboard plays there and the desktop client's soundboard plays through its
+/// voice engine, which the share excludes. `None` while no share listens.
+fn shared_mirror(
+    sound: &Decoded,
+    output: Output,
+    gain: f32,
+) -> Option<Mirror<impl FnMut(&[f32]) + use<>>> {
+    if output != Output::Default {
+        return None;
+    }
+    let mut lane = dc_media::screen::AppAudio::new();
+    if !lane.listening() {
+        return None;
+    }
+    Some(Mirror::new(
+        render(sound, 48_000, 2, gain),
+        move |samples: &[f32]| lane.push_stereo(samples),
+    ))
+}
+
+/// Device samples handed over between two reads of the stream's position; a looped sound's position wraps.
+fn played_since(last: usize, now: usize, total: usize, looped: bool) -> usize {
+    if looped {
+        if total == 0 {
+            0
+        } else {
+            (now + total - last % total) % total
+        }
+    } else {
+        now.min(total).saturating_sub(last.min(total))
+    }
+}
+
+/// The sound rendered at 48 kHz stereo, written out as far as the device has taken the device-rate rendering.
+struct Mirror<W: FnMut(&[f32])> {
+    samples: Vec<f32>,
+    sent: u64,
+    write: W,
+}
+
+impl<W: FnMut(&[f32])> Mirror<W> {
+    fn new(samples: Vec<f32>, write: W) -> Self {
+        Self {
+            samples,
+            sent: 0,
+            write,
+        }
+    }
+
+    /// `played` device samples (counted across loops) of a rendering `total` long have gone to the device.
+    fn follow(&mut self, played: u64, total: usize) {
+        let len = self.samples.len();
+        if len < 2 || total == 0 {
+            return;
+        }
+        let target = (u128::from(played) * len as u128 / total as u128) as u64 / 2 * 2;
+        while self.sent < target {
+            let at = (self.sent % len as u64) as usize;
+            let count = ((target - self.sent) as usize).min(len - at);
+            (self.write)(&self.samples[at..at + count]);
+            self.sent += count as u64;
+        }
+    }
+}
+
 fn stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     samples: &Arc<Vec<f32>>,
     position: &Arc<AtomicUsize>,
+    live_gain: &Arc<AtomicU32>,
     looped: bool,
 ) -> Result<cpal::Stream, &'static str>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
-    let (samples, position) = (samples.clone(), position.clone());
+    let (samples, position, live_gain) = (samples.clone(), position.clone(), live_gain.clone());
     device
         .build_output_stream(
             *config,
             move |data: &mut [T], _| {
                 let start = position.load(Ordering::Acquire);
+                let scale = f32::from_bits(live_gain.load(Ordering::Acquire));
                 for (offset, slot) in data.iter_mut().enumerate() {
-                    let value = next_sample(&samples, start, offset, looped);
+                    let value = (next_sample(&samples, start, offset, looped) * scale).clamp(-1.0, 1.0);
                     *slot = T::from_sample(value);
                 }
                 position.store(
@@ -436,6 +758,25 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_streaming_resampler_mixes_to_mono_and_keeps_the_rate() {
+        let mut same = super::MonoResampler::new(48_000);
+        let mut out = Vec::new();
+        // Stereo frames (1, 0) mix to 0.5; blocks join without a seam.
+        for _ in 0..10 {
+            same.push(&[1.0, 0.0].repeat(480), 2, &mut out);
+        }
+        assert!((out.len() as i64 - 4800).abs() <= 1, "{}", out.len());
+        assert!(out.iter().all(|sample| (sample - 0.5).abs() < 1e-6));
+        let mut down = super::MonoResampler::new(44_100);
+        let mut resampled = Vec::new();
+        for _ in 0..100 {
+            down.push(&[0.25; 441], 1, &mut resampled);
+        }
+        // One second of 44.1 kHz is one second of 48 kHz.
+        assert!((resampled.len() as i64 - 48_000).abs() <= 2, "{}", resampled.len());
+    }
+
     use super::*;
 
     /// Silent MPEG-1 Layer III frames: 44.1 kHz, 128 kbit/s, no CRC, no padding (417 bytes each). A header, then a
@@ -449,6 +790,52 @@ mod tests {
             file.extend_from_slice(&frame);
         }
         file
+    }
+
+    /// A share gets the 48 kHz rendering as far as the device has taken its own (here 44.1 kHz stereo), whole frames
+    /// only, and all of it once the sound has played out; a looped sound keeps going round.
+    #[test]
+    fn a_shared_sound_follows_what_the_device_took() {
+        let shared: Vec<f32> = (0..9_600).map(|n| n as f32).collect();
+        let mut written = Vec::new();
+        let mut mirror = Mirror::new(shared.clone(), |samples: &[f32]| {
+            written.extend_from_slice(samples)
+        });
+        let device_total = 8_820;
+        mirror.follow(0, device_total);
+        mirror.follow(4_410, device_total);
+        mirror.follow(device_total as u64, device_total);
+        drop(mirror);
+        assert_eq!(written, shared);
+
+        let mut looped = Vec::new();
+        let mut mirror = Mirror::new(vec![1.0, 2.0, 3.0, 4.0], |samples: &[f32]| {
+            looped.extend_from_slice(samples)
+        });
+        mirror.follow(3, 4);
+        mirror.follow(10, 4);
+        drop(mirror);
+        assert_eq!(looped, [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn a_looped_position_wraps_and_a_finished_one_stops() {
+        assert_eq!(played_since(90, 10, 100, true), 20);
+        assert_eq!(played_since(10, 30, 100, true), 20);
+        assert_eq!(played_since(90, 150, 100, false), 10);
+        assert_eq!(played_since(150, 160, 100, false), 0);
+    }
+
+    /// The soundboard plays on the VOICE speaker, which a share never hears: the desktop client plays it through its
+    /// voice engine, whose process tree the share excludes.
+    #[test]
+    fn sounds_on_the_voice_speaker_are_not_shared() {
+        let sound = Decoded {
+            rate: 48_000,
+            channels: 1,
+            samples: vec![0.5; 480],
+        };
+        assert!(shared_mirror(&sound, Output::Voice, 1.0).is_none());
     }
 
     #[test]

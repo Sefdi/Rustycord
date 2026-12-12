@@ -235,6 +235,8 @@ pub(super) fn shell() -> gpui::Div {
         .rounded(px(8.))
         .overflow_hidden()
         .bg(background)
+        // `backdrop-filter: blur(8px)` of `popoutContainer_j9Vvzj`: what shows through the 90% background is blurred.
+        .backdrop_blur(px(8.))
         .occlude()
         .shadow(vec![
             BoxShadow {
@@ -791,9 +793,11 @@ impl Root {
         }
         let joined = joined_guild.is_some();
         let facts = GuildFacts {
+            // FakeNitro's sticker bypass makes `canUseCustomStickersEverywhere` answer yes.
             everywhere: self
                 .premium()
-                .has(dc_state::premium::Feature::StickersEverywhere),
+                .has(dc_state::premium::Feature::StickersEverywhere)
+                || super::plugin_hooks::fake_nitro::sticker_bypass(),
             joined,
             same_guild: one.guild_id.is_some() && one.guild_id == self.guild,
             discoverable: public.is_some(),

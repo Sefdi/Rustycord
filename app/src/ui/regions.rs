@@ -32,9 +32,12 @@ pub(crate) enum Kind {
     Composer,
     DmProfile,
     Friends,
+    Shop,
+    UserPanel,
+    ShopHeader,
 }
 
-pub(crate) const KINDS: usize = 9;
+pub(crate) const KINDS: usize = 12;
 const ALL: [Kind; KINDS] = [
     Kind::Titlebar,
     Kind::Rail,
@@ -45,6 +48,9 @@ const ALL: [Kind; KINDS] = [
     Kind::Composer,
     Kind::DmProfile,
     Kind::Friends,
+    Kind::Shop,
+    Kind::UserPanel,
+    Kind::ShopHeader,
 ];
 #[cfg_attr(not(feature = "capture"), allow(dead_code))]
 pub(crate) const NAMES: [&str; KINDS] = [
@@ -57,6 +63,9 @@ pub(crate) const NAMES: [&str; KINDS] = [
     "composer",
     "dm_profile",
     "friends",
+    "shop",
+    "user_panel_region",
+    "shop_header",
 ];
 
 static COUNT: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
@@ -104,6 +113,8 @@ thread_local! {
     static REUSED: RefCell<HashSet<EntityId>> = RefCell::new(HashSet::new());
     /// Region views built since the last `image_cache::sweep` consumed painted images for the main window.
     static SWEPT_RENDERED: RefCell<HashSet<EntityId>> = RefCell::new(HashSet::new());
+    /// The main view's pulse, once placed in its tree (`Regions::place_pulse`).
+    static PULSE: std::cell::Cell<Option<EntityId>> = const { std::cell::Cell::new(None) };
 }
 
 /// Starts a render of the main view: computes which cached regions mounted in the previous frame reused their
@@ -168,12 +179,26 @@ pub(crate) fn take_full_paint(window_id: u64) -> bool {
     })
 }
 
+/// The bit a region reads presences under (`dc_state::presence::reading`).
+pub(crate) fn reader_bit(kind: Kind) -> u32 {
+    1 << kind as u32
+}
+
+/// The regions whose bits are set in `readers`.
+pub(crate) fn kinds_of(readers: u32) -> Vec<Kind> {
+    ALL.iter()
+        .copied()
+        .filter(|kind| readers & reader_bit(*kind) != 0)
+        .collect()
+}
+
 fn id_of(kind: Kind) -> Option<EntityId> {
     IDS.with(|ids| ids.borrow().1.get(kind as usize).copied())
 }
 
 /// Redraws only the listed region kinds when all of them are cached and created; returns `false` if the caller
 /// should fall back to notifying the main view.
+#[track_caller]
 pub(crate) fn wake_kinds(cx: &mut App, kinds: &[Kind]) -> bool {
     if kinds.is_empty() {
         return false;
@@ -206,15 +231,56 @@ pub(crate) fn view_named(name: &str) -> Option<EntityId> {
 }
 
 /// Redraws these views on the next frame and nothing else (the main view renders every frame anyway, as their
-/// parent).
+/// parent). The main view itself is woken through its pulse, so what it alone draws does not redraw every region.
+#[track_caller]
 pub(crate) fn wake_views(cx: &mut App, views: &[EntityId]) {
+    #[cfg(feature = "capture")]
+    crate::perf::tally_at("wake", std::panic::Location::caller());
+    let root = IDS.with(|ids| ids.borrow().0);
+    let pulse = PULSE.get();
     for view in views {
-        cx.notify(*view);
+        cx.notify(wake_target(*view, root, pulse));
+    }
+}
+
+/// The view to notify to redraw `view`: the pulse in place of the main view once the pulse was placed in it.
+fn wake_target(view: EntityId, root: Option<EntityId>, pulse: Option<EntityId>) -> EntityId {
+    match pulse {
+        Some(pulse) if root == Some(view) => pulse,
+        _ => view,
+    }
+}
+
+/// Redraws the main view on the next frame, and none of the regions: for something only the main view draws (the
+/// composer, the typing line, the layers above the regions). A notify of the main view itself redraws every region
+/// (they observe it); the pulse is a child view of it, and gpui renders a notified view's ancestors again without
+/// telling their observers.
+#[track_caller]
+pub(crate) fn wake_main(cx: &mut App) {
+    #[cfg(feature = "capture")]
+    crate::perf::tally_at("wake_main", std::panic::Location::caller());
+    match PULSE.get() {
+        Some(pulse) => cx.notify(pulse),
+        None => notify_root(cx),
+    }
+}
+
+/// Redraws the Shop's scroller and the main view's own drawing (the Shop's header, its dialogs and menus), and none
+/// of the other regions: for a Shop picture that arrived.
+#[track_caller]
+pub(crate) fn wake_shop(cx: &mut App) {
+    if wake_kinds(cx, &[Kind::Shop]) {
+        wake_main(cx);
+    } else {
+        notify_root(cx);
     }
 }
 
 /// Notifies every region (the main view's observers do the same on its own notify).
+#[track_caller]
 pub(crate) fn notify_all(cx: &mut App) {
+    #[cfg(feature = "capture")]
+    crate::perf::tally_at("wake_all", std::panic::Location::caller());
     let ids = IDS.with(|ids| ids.borrow().1.clone());
     for id in ids {
         cx.notify(id);
@@ -222,7 +288,10 @@ pub(crate) fn notify_all(cx: &mut App) {
 }
 
 /// Notifies the main view (`Root`) so all observed regions render on the next frame (producing a full paint).
+#[track_caller]
 pub(crate) fn notify_root(cx: &mut App) {
+    #[cfg(feature = "capture")]
+    crate::perf::tally_at("wake_root", std::panic::Location::caller());
     if let Some(root) = IDS.with(|ids| ids.borrow().0) {
         cx.notify(root);
     }
@@ -230,6 +299,7 @@ pub(crate) fn notify_root(cx: &mut App) {
 
 /// Redraws the main view, and with it every region, on the next frame: for a measure taken while painting that
 /// changes what the regions build.
+#[track_caller]
 pub(crate) fn notify_root_next_frame(window: &mut Window) {
     if let Some(root) = IDS.with(|ids| ids.borrow().0) {
         window.on_next_frame(move |_, cx| cx.notify(root));
@@ -245,6 +315,7 @@ pub(crate) fn note_drawn() {
 
 /// A frame timer of an animated thing fired: redraws the views it was drawn in and nothing else. When it was drawn
 /// where no view was known, or nowhere, the whole window is redrawn.
+#[track_caller]
 pub(crate) fn wake(cx: &mut App) {
     let drawn: Vec<Option<EntityId>> = DRAWN.with(|drawn| drawn.borrow_mut().drain().collect());
     let root = IDS.with(|ids| ids.borrow().0);
@@ -254,8 +325,17 @@ pub(crate) fn wake(cx: &mut App) {
         }
         return;
     }
-    for view in drawn.into_iter().flatten() {
-        cx.notify(view);
+    let views: Vec<EntityId> = drawn.into_iter().flatten().collect();
+    wake_views(cx, &views);
+}
+
+/// An empty child view of the main view. Notifying it redraws the main view (its parent) and leaves the regions'
+/// cached frames alone.
+pub(crate) struct Pulse;
+
+impl Render for Pulse {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().absolute().size_0()
     }
 }
 
@@ -285,6 +365,7 @@ impl Render for Region {
         };
         let cached = enabled(self.kind);
         let entity_id = cx.entity_id();
+        crate::latency::region_rendered();
         RENDERED.with(|rendered| rendered.borrow_mut().insert(entity_id));
         SWEPT_RENDERED.with(|rendered| rendered.borrow_mut().insert(entity_id));
         if cached {
@@ -293,6 +374,8 @@ impl Render for Region {
             motion::leave_view();
         }
         let kind = self.kind;
+        // A presence this area asks for is one it shows: an update of it redraws the area (`presence_readers`).
+        let _reading = dc_state::presence::reading(reader_bit(kind));
         let content = match self.root.upgrade() {
             Some(root) => root.update(cx, |root, cx| {
                 let content = root.render_region(kind, window, cx);
@@ -320,6 +403,7 @@ impl Render for Region {
 #[derive(Default)]
 pub(crate) struct Regions {
     views: Vec<Entity<Region>>,
+    pulse: Option<Entity<Pulse>>,
     composer: std::rc::Rc<ComposerSize>,
 }
 
@@ -345,6 +429,19 @@ impl Regions {
             .collect();
         let ids = self.views.iter().map(Entity::entity_id).collect();
         IDS.with(|cell| *cell.borrow_mut() = (Some(root.entity_id()), ids));
+        self.pulse = Some(cx.new(|_| Pulse));
+    }
+
+    /// The pulse as a child of the main view's tree; an empty element before `ensure`. From the first time it is
+    /// placed, `wake_main` and the wakes naming the main view go through it.
+    pub(crate) fn place_pulse(&self) -> AnyElement {
+        match &self.pulse {
+            Some(pulse) => {
+                PULSE.set(Some(pulse.entity_id()));
+                AnyView::from(pulse.clone()).into_any_element()
+            }
+            None => div().into_any_element(),
+        }
     }
 
     /// The area as a cached view laid out at `style`; an empty element before `ensure`.
@@ -382,6 +479,12 @@ pub(crate) fn style_of(kind: Kind) -> StyleRefinement {
         Kind::DmProfile => style_of_dm_profile(320.),
         // The Home / Friends panel filling the main column.
         Kind::Friends => style.flex_1().min_w(px(0.)).h_full(),
+        // The Shop's scroller under its header (`.view` of module 367234).
+        Kind::Shop => style.size_full(),
+        // Over the whole column: the panel places itself 8px from its left and bottom (`panels_pog62O`).
+        Kind::UserPanel => style.absolute().inset_0(),
+        // The Shop's bar: 48 and its 1px bottom border.
+        Kind::ShopHeader => style.flex_none().w_full().h(px(49.)),
     }
 }
 
@@ -407,6 +510,39 @@ pub(crate) fn style_of_dm_profile(profile_width: f32) -> StyleRefinement {
         .flex_none()
         .w(px(profile_width))
         .h_full()
+}
+
+/// The bottom fade of the chat as (height, where it turns solid), by module 891522's choice of class: `chatGradient`
+/// (16px, solid at its bottom) without the typing row, `chatTypingGradientAtBottom` (32px, solid from 8px) with it
+/// at the bottom of the channel, `chatTypingGradientNotAtBottom` (96px, solid from 72px) with it while scrolled up.
+/// The masks of a colour theme (`gradientDefault`, `typingGradientAtBottom`, `typingGradientNotAtBottom`) have the
+/// same extents.
+pub(crate) fn chat_fade_extent(typing_gradient: bool, at_bottom: bool) -> (f32, f32) {
+    match (typing_gradient, at_bottom) {
+        (false, _) => (16., 16.),
+        (true, true) => (32., 8.),
+        (true, false) => (96., 72.),
+    }
+}
+
+impl Root {
+    /// `messagesTypingGradient` of module 699344: someone else is typing in the open channel (blocked and ignored
+    /// people left out, module 620014 `rj`) or it has slowmode. The activity invite education and the legacy game
+    /// invite banner, the other two terms, are not drawn by this client.
+    pub(super) fn messages_typing_gradient(&self) -> bool {
+        let Some(channel) = self.channel else {
+            return false;
+        };
+        let slowmode = self
+            .current_channel()
+            .is_some_and(|channel| channel.rate_limit_per_user > 0);
+        slowmode
+            || self
+                .stores
+                .typing_users(channel, std::time::Instant::now())
+                .into_iter()
+                .any(|user| !self.is_blocked(user) && !self.stores.is_ignored(user))
+    }
 }
 
 impl Root {
@@ -441,6 +577,9 @@ impl Root {
                 .dm_profile(window, cx)
                 .unwrap_or_else(|| div().into_any_element()),
             Kind::Friends => self.friends_panel(window, cx),
+            Kind::Shop => self.shop_body(window, cx),
+            Kind::UserPanel => self.user_panel(cx).into_any_element(),
+            Kind::ShopHeader => self.shop_header_region(window, cx),
             Kind::Messages if hidden("messages") => div().into_any_element(),
             Kind::Messages => {
                 if enabled(Kind::Messages) {
@@ -452,9 +591,12 @@ impl Root {
                         #[cfg(feature = "capture")]
                         let _row = crate::perf::Timer::row();
                         // The rows are built while the list is prepared, after the region's own render ended.
+                        let _reading = enabled(Kind::Messages)
+                            .then(|| dc_state::presence::reading(reader_bit(Kind::Messages)));
                         if enabled(Kind::Messages) {
                             motion::enter_view(window.current_view());
                         }
+                        let _rows = crate::latency::MessageRows::enter();
                         let row = this.row(index, cx);
                         let row = this.arrival_row(index, row);
                         let row = this.departure_row(index, row, cx);
@@ -466,21 +608,41 @@ impl Root {
                 .size_full();
                 // Module 891522 `lQ` while the first page loads (`chat_skeleton.rs`).
                 let skeleton = self.chat_skeleton(f32::from(window.viewport_size().height));
-                let fade_to = super::settings::client_theme::solid("--background-base-lower");
-                let fade_from = gpui::Rgba { a: 0., ..fade_to };
-                // Vanilla `chatGradient`: pointer-transparent bottom fade over the last rows above the composer.
-                let bottom_fade = div()
-                    .parity("chat-bottom-gradient")
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(px(40.))
-                    .bg(gpui::linear_gradient(
-                        180.,
-                        gpui::linear_color_stop(fade_from, 0.),
-                        gpui::linear_color_stop(fade_to, 0.65),
-                    ));
+                let (height, solid_at) =
+                    chat_fade_extent(self.messages_typing_gradient(), self.is_at_bottom());
+                let bottom_fade = match super::settings::client_theme::fade_cover(
+                    "--background-base-lower",
+                    solid_at,
+                ) {
+                    // Under a colour theme the scroller itself is masked (`gradientDefault_8AE1Qq`,
+                    // `typingGradient*`): the rows fade into the surface behind them, scrollbar included.
+                    Some(cover) => div()
+                        .parity("chat-bottom-gradient")
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(height))
+                        .child(cover),
+                    // `chatGradientBase_8AE1Qq` (module 33176): 16px in from the right, clear to
+                    // `--background-base-lower` at `solid_at` and solid below it.
+                    None => {
+                        let fade_to = super::color("--background-base-lower");
+                        let fade_from = gpui::Rgba { a: 0., ..fade_to };
+                        div()
+                            .parity("chat-bottom-gradient")
+                            .absolute()
+                            .left_0()
+                            .right(px(16.))
+                            .bottom_0()
+                            .h(px(height))
+                            .bg(gpui::linear_gradient(
+                                180.,
+                                gpui::linear_color_stop(fade_from, 0.),
+                                gpui::linear_color_stop(fade_to, solid_at / height),
+                            ))
+                    }
+                };
                 div()
                     .parity("messages")
                     .relative()
@@ -491,6 +653,7 @@ impl Root {
                     .child(bottom_fade)
                     .child(self.chat_thumb())
                     .children(skeleton)
+                    .children(self.messages_load_error(cx))
                     .children(self.new_messages_bar(cx))
                     .children(self.jump_to_present_bar(cx))
                     .into_any_element()
@@ -504,7 +667,9 @@ impl Root {
 /// override them (`RUSTYCORD_REGIONS=0` turns all off, `all` or a comma-separated list enables specific regions).
 // Keep `Kind::Composer` (index 6) uncached so focus/caret and platform input handler registration never
 // serve stale paints after rapid DM/channel switches.
-const CACHED: [bool; KINDS] = [true, true, true, true, true, true, false, true, true];
+const CACHED: [bool; KINDS] = [
+    true, true, true, true, true, true, false, true, true, true, true, true,
+];
 
 fn enabled(kind: Kind) -> bool {
     #[cfg(feature = "capture")]
@@ -660,6 +825,20 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_of_the_main_view_goes_through_its_pulse_once_placed() {
+        let root: EntityId = 1u64.into();
+        let region: EntityId = 2u64.into();
+        let pulse: EntityId = 3u64.into();
+        // Before the pulse is placed the main view itself is notified.
+        assert_eq!(wake_target(root, Some(root), None), root);
+        // Then the pulse stands in for it, so its observers (every region) are not told.
+        assert_eq!(wake_target(root, Some(root), Some(pulse)), pulse);
+        // A region is always woken itself.
+        assert_eq!(wake_target(region, Some(root), Some(pulse)), region);
+        assert_eq!(wake_target(region, None, Some(pulse)), region);
+    }
+
+    #[test]
     fn take_full_paint_tracks_partial_vs_full_region_renders() {
         let a: EntityId = 10u64.into();
         let b: EntityId = 20u64.into();
@@ -677,5 +856,18 @@ mod tests {
         MAIN_WINDOW.set(None);
         MOUNTED.with(|m| m.borrow_mut().clear());
         SWEPT_RENDERED.with(|r| r.borrow_mut().clear());
+    }
+}
+
+#[cfg(test)]
+mod fade_tests {
+    /// The three classes of module 33176: 16px clear to solid, and the typing row's 32px (solid from 8) and 96px
+    /// (solid from 72).
+    #[test]
+    fn chat_fade_follows_the_typing_row_and_the_scroll() {
+        assert_eq!(super::chat_fade_extent(false, true), (16., 16.));
+        assert_eq!(super::chat_fade_extent(false, false), (16., 16.));
+        assert_eq!(super::chat_fade_extent(true, true), (32., 8.));
+        assert_eq!(super::chat_fade_extent(true, false), (96., 72.));
     }
 }

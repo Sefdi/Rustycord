@@ -159,17 +159,30 @@ const RULES: [Rule; 18] = {
 pub(super) struct Account {
     pub premium: Option<u64>,
     pub guild_tier: Option<u64>,
+    /// Not in the pinned client: FakeNitro's `enableStreamQualityBypass` (`plugin_hooks/fake_nitro.rs`), with which
+    /// `canStreamQuality` answers yes.
+    pub stream_quality_bypass: bool,
 }
 
 impl Account {
     /// `canStreamQuality` of module 722178: Mid with `STREAM_MID_QUALITY` (Classic, Nitro), High with
     /// `STREAM_HIGH_QUALITY` (Nitro).
     fn can(self, need: Need) -> bool {
+        // Not in the pinned client: FakeNitro's stream quality bypass (`plugin_hooks/fake_nitro.rs`).
+        if self.stream_quality_bypass {
+            return true;
+        }
         let tier = PremiumType::from_wire(self.premium);
         match need {
             Need::Mid => tier.has(Feature::StreamMidQuality),
             Need::High => tier.has(Feature::StreamHighQuality),
         }
+    }
+
+    /// The SD/HD switch and the "Stream in HD resolution with Nitro" ribbon show while High is out of reach (`X` of
+    /// `tJ`).
+    pub(super) fn needs_hd_upsell(self) -> bool {
+        !self.can(Need::High)
     }
 }
 
@@ -181,6 +194,13 @@ pub(super) fn can_stream(
     resolution: Resolution,
     fps: u32,
 ) -> bool {
+    // Not in the pinned client: LimitlessScreenshare and EquibopStreamFixes open quality options.
+    if super::plugin_hooks::limitless_unlocked() {
+        return true;
+    }
+    if let Some(allowed) = super::plugin_hooks::equibop_can_stream(resolution, fps) {
+        return allowed;
+    }
     RULES.iter().any(|row| {
         row.preset.is_none_or(|own| own == preset)
             && row.resolution == resolution
@@ -200,7 +220,6 @@ pub(super) fn option_shows_premium(
     fps: u32,
 ) -> bool {
     !can_stream(account, preset, resolution, fps)
-        && can_stream(nitro_account(account), preset, resolution, fps)
 }
 
 /// `getStreamSettingsForPreset` (module 476697): the first pair of the preset's list the account may use; none for
@@ -229,66 +248,34 @@ pub(super) fn resolution_text(resolution: Resolution) -> String {
     }
 }
 
-fn output_height(resolution: Resolution, source: Option<(u32, u32)>) -> Option<u32> {
-    let (width, height) = source?;
-    screen::output_size(resolution, width, height).map(|(_, height)| height)
-}
-
-fn summary_resolution(resolution: Resolution, source: Option<(u32, u32)>) -> String {
-    match output_height(resolution, source) {
-        Some(height) => format!("{height}p"),
-        None if resolution == Resolution::Source => resolution_text(resolution),
-        None => format!("{} {}", "Up to", resolution_text(resolution)),
+/// The subtext of a Stream Mode row (`G5O1Mz`, `8tcFL5`): the preset's pair for this account, or the menu's own
+/// defaults (720p 30 and Source 15) when it has none.
+pub(super) fn preset_subtext(preset: Preset, account: Account) -> Option<String> {
+    match preset {
+        Preset::Video => {
+            let (resolution, fps) =
+                preset_settings(preset, account).unwrap_or((Resolution::P720, 30));
+            Some(dc_intl::format(
+                "G5O1Mz",
+                &[
+                    ("resolution", resolution_text(resolution).into()),
+                    ("frameRate", dc_intl::Arg::Num(f64::from(fps))),
+                ],
+            ))
+        }
+        Preset::Documents => {
+            let (resolution, fps) =
+                preset_settings(preset, account).unwrap_or((Resolution::Source, 15));
+            Some(dc_intl::format(
+                "8tcFL5",
+                &[
+                    ("resolution", resolution_text(resolution).into()),
+                    ("frameRate", dc_intl::Arg::Num(f64::from(fps))),
+                ],
+            ))
+        }
+        Preset::Custom => None,
     }
-}
-
-fn nitro_account(account: Account) -> Account {
-    Account {
-        premium: PremiumType::Nitro.wire(),
-        ..account
-    }
-}
-
-fn nitro_can_improve(
-    account: Account,
-    preset: Preset,
-    selected: (Resolution, u32),
-    source: Option<(u32, u32)>,
-) -> bool {
-    let height = |resolution: Resolution| {
-        output_height(resolution, source).unwrap_or_else(|| {
-            screen::preset_box(resolution).map_or(screen::MAX_HEIGHT, |(_, height)| height)
-        })
-    };
-    let selected_height = height(selected.0);
-    let improves = |(resolution, fps)| {
-        let candidate_height = height(resolution);
-        option_shows_premium(account, preset, resolution, fps)
-            && candidate_height >= selected_height
-            && fps >= selected.1
-            && (candidate_height > selected_height || fps > selected.1)
-    };
-    if preset == Preset::Custom {
-        RULES.iter().any(|row| improves((row.resolution, row.fps)))
-    } else {
-        preset_settings(preset, nitro_account(account)).is_some_and(improves)
-    }
-}
-
-fn preset_subtext(preset: Preset, account: Account, source: Option<(u32, u32)>) -> Option<String> {
-    let (resolution, fps) = preset_settings(preset, account)?;
-    let message = match preset {
-        Preset::Video => "G5O1Mz",
-        Preset::Documents => "8tcFL5",
-        Preset::Custom => return None,
-    };
-    Some(dc_intl::format(
-        message,
-        &[
-            ("resolution", summary_resolution(resolution, source).into()),
-            ("frameRate", dc_intl::Arg::Num(f64::from(fps))),
-        ],
-    ))
 }
 
 /// The text of the quality pill on a stream tile (module 872363, `text-transform: none`): `720p 30FPS`,
@@ -333,6 +320,39 @@ pub(super) fn label_is_premium(label: &str) -> bool {
     quality_is_premium(height, fps)
 }
 
+/// `StreamNotificationsGuildMaxSize` (module 55010 `G1`) and minimum server size (`> 30`, modules 742527 and 505293)
+/// for Go Live's Advanced > "Notify my friends in the server" (`stream-option-notify`).
+pub(super) const STREAM_NOTIFY_MIN_MEMBERS: u64 = 31;
+pub(super) const STREAM_NOTIFY_MAX_MEMBERS: u64 = 50;
+/// Synced proto preference key (`notifications.notify_friends_on_go_live`, field `7.2`).
+const NOTIFY_FRIENDS_PREF: &str = "notify_friends_on_go_live";
+
+/// `m` in module 742527: show "Notify my friends in the server" in a guild call when its member count is unknown or in
+/// `31..=50`.
+pub(super) fn show_notify_friends(
+    guild_id: Option<dc_state::Id>,
+    member_count: Option<u64>,
+) -> bool {
+    guild_id.is_some()
+        && member_count.is_none_or(|count| {
+            (STREAM_NOTIFY_MIN_MEMBERS..=STREAM_NOTIFY_MAX_MEMBERS).contains(&count)
+        })
+}
+
+/// `handleStreamCreate` in module 505293: send `POST /streams/{key}/notify` only for our own guild stream when the
+/// guild member count is strictly in `31..=50` and `notifyFriendsOnGoLive` is enabled.
+pub(super) fn should_notify_friends_on_stream_create(
+    guild_id: Option<dc_state::Id>,
+    member_count: Option<u64>,
+    enabled: bool,
+) -> bool {
+    enabled
+        && guild_id.is_some()
+        && member_count.is_some_and(|count| {
+            (STREAM_NOTIFY_MIN_MEMBERS..=STREAM_NOTIFY_MAX_MEMBERS).contains(&count)
+        })
+}
+
 /// The stored choices of `ApplicationStreamingSettingsStore`: preset Video, 720p, 30 fps and the sound by default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Prefs {
@@ -341,8 +361,6 @@ pub(super) struct Prefs {
     pub fps: u32,
     /// `soundshareEnabled`: "Mute stream audio" is its inverse.
     pub sound: bool,
-    /// "Hide stream preview" (Advanced). The official keeps it in the synced user settings; here it stays local.
-    pub hide_preview: bool,
 }
 
 impl Default for Prefs {
@@ -352,7 +370,6 @@ impl Default for Prefs {
             resolution: Resolution::P720,
             fps: 30,
             sound: true,
-            hide_preview: false,
         }
     }
 }
@@ -371,7 +388,6 @@ impl Prefs {
                 "resolution": self.resolution.height(),
                 "fps": self.fps,
                 "soundshareEnabled": self.sound,
-                "hide_preview": self.hide_preview,
             }),
         );
     }
@@ -406,9 +422,6 @@ impl Prefs {
         {
             prefs.sound = on;
         }
-        if let Some(on) = value["hide_preview"].as_bool() {
-            prefs.hide_preview = on;
-        }
         prefs
     }
 
@@ -423,9 +436,9 @@ impl Prefs {
         prefs
     }
 
+    /// What the footer and the stream show: the preset's pair (`tm`), or the chosen one for Custom.
     pub(super) fn shown(&self, account: Account) -> (Resolution, u32) {
-        let (_, resolution, fps) = self.start_choice(account);
-        (resolution, fps)
+        preset_settings(self.preset, account).unwrap_or((self.resolution, self.fps))
     }
 
     /// `startStreamWithSource` (module 474834): the preset's pair; a custom pair the account may not use becomes
@@ -472,12 +485,16 @@ pub(super) fn settings_for(
     fps: u32,
     audio: bool,
 ) -> Option<(Settings, Resolution, u32)> {
+    // Not in the pinned client: EquibopStreamFixes overrides bitrates, GOP, and forced dimensions.
     if let Some(settings) =
         super::plugin_hooks::equibop_screen_settings(source, resolution, fps, audio)
     {
         return Some((settings, resolution, fps));
     }
-    if let Some(settings) = Settings::new(source, resolution, fps, true, audio) {
+    // Not in the pinned client: LimitlessScreenshare sends any pair (`plugin_hooks/limitless_screenshare.rs`).
+    if let Some(settings) = super::plugin_hooks::limitless_settings(source, resolution, fps, audio)
+        .or_else(|| Settings::new(source, resolution, fps, true, audio))
+    {
         return Some((settings, resolution, fps));
     }
     // The wanted pair does not fit this source (a 720p window under 1080p): walk the resolutions down.
@@ -504,10 +521,16 @@ pub(super) fn settings_for(
 /// `eA` renames the native screen names: "Entire screen" and "Screen N".
 fn screen_name(name: &str) -> String {
     if name == "Entire screen" {
-        return dc_intl::tr("Entire Screen").to_owned();
+        return dc_intl::t("R4wpLN").to_owned();
     }
-    match name.strip_prefix("Screen ").map(str::parse::<u32>) {
-        Some(Ok(index)) => format!("Screen {index}"),
+    // `/^Screen \d+$/`, then `y/R7n4` ("Screen {index}", "Ekran {index}") with `parseInt` of the number.
+    match name.strip_prefix("Screen ") {
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            match digits.parse::<u32>() {
+                Ok(index) => dc_intl::t!("y/R7n4", index = index),
+                Err(_) => name.to_owned(),
+            }
+        }
         _ => name.to_owned(),
     }
 }
@@ -650,6 +673,7 @@ pub(super) struct State {
     pub pick_cancel: Arc<AtomicBool>,
     /// The chosen source's latest picture.
     pub preview: Option<Arc<RenderImage>>,
+    pub scroll: gpui::ScrollHandle,
 }
 
 impl State {
@@ -669,6 +693,7 @@ impl State {
             step: Step::Choose,
             pick_cancel: Arc::new(AtomicBool::new(false)),
             preview: None,
+            scroll: gpui::ScrollHandle::new(),
         }
     }
 
@@ -993,12 +1018,23 @@ fn list_thumbnail(id: &SourceId) -> Option<dc_media::Picture> {
 /// place of a real one, and the next refresh asks again.
 pub(super) fn is_blank(picture: &dc_media::Picture) -> bool {
     matches!(picture.layout, dc_media::Layout::Rgba)
-        && picture
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|pixel| pixel[0] < 3 && pixel[1] < 3 && pixel[2] < 3)
+        && picture.materialize().is_some_and(|data| {
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[0] < 3 && pixel[1] < 3 && pixel[2] < 3)
+        })
+}
+
+/// Drains cached source-picker thumbnails and releases the map's backing allocation.
+fn drain_listing_thumbs() -> Vec<Arc<RenderImage>> {
+    LISTING.with(|listing| {
+        let mut listing = listing.borrow_mut();
+        let drained: Vec<Arc<RenderImage>> =
+            listing.thumbs.drain().map(|(_, image)| image).collect();
+        listing.thumbs.shrink_to_fit();
+        drained
+    })
 }
 
 /// The listed sources of the last listing, for the picker's refresh order.
@@ -1026,8 +1062,9 @@ impl Root {
             })
             .map(|guild| guild.premium_tier);
         Account {
-            premium: self.stores.account.premium_type,
+            premium: self.account_premium_wire(),
             guild_tier,
+            stream_quality_bypass: super::plugin_hooks::fake_nitro_stream_quality(),
         }
     }
 
@@ -1044,7 +1081,17 @@ impl Root {
         cx.notify();
     }
 
-    /// Closes the picker. The listing and its pictures stay for the next open.
+    /// Drops cached Go Live source-picker thumbnails when the picker modal is closed.
+    pub(super) fn clear_go_live_thumbnails(&self, cx: &mut gpui::App) {
+        if self.go_live.is_some() {
+            return;
+        }
+        for image in drain_listing_thumbs() {
+            cx.drop_image(image, None);
+        }
+    }
+
+    /// Closes the picker and releases its cached preview and thumbnail images.
     pub(super) fn close_go_live(&mut self, cx: &mut Context<Self>) {
         if let Some(state) = self.go_live.take() {
             state.pick_cancel.store(true, Ordering::Release);
@@ -1054,7 +1101,11 @@ impl Root {
             if let Some(preview) = state.preview {
                 cx.drop_image(preview, None);
             }
+            if let Some(preview) = state.game.and_then(|game| game.preview) {
+                cx.drop_image(preview, None);
+            }
         }
+        self.clear_go_live_thumbnails(cx);
         cx.notify();
     }
 
@@ -1180,6 +1231,7 @@ impl Root {
                 screen::forget_pick();
             }
             state.step = Step::Choose;
+            state.scroll.set_offset(gpui::point(px(0.), px(0.)));
             if let Some(preview) = state.preview.take() {
                 cx.drop_image(preview, None);
             }
@@ -1392,6 +1444,21 @@ impl Root {
         audio_apps: Vec<AudioApp>,
         cx: &mut Context<Self>,
     ) -> Option<Tab> {
+        let alive = self
+            .go_live
+            .as_ref()
+            .is_some_and(|state| state.generation == generation);
+        if !alive {
+            for (_, image) in icons {
+                cx.drop_image(image, None);
+            }
+            for app in audio_apps {
+                if let Some(icon) = app.icon {
+                    cx.drop_image(icon, None);
+                }
+            }
+            return None;
+        }
         let mut dropped = Vec::new();
         LISTING.with(|listing| {
             let mut listing = listing.borrow_mut();
@@ -1445,10 +1512,11 @@ impl Root {
             .as_ref()
             .is_some_and(|state| state.generation == generation);
         if let Some(image) = image {
-            let listed = LISTING.with(|listing| {
-                let listing = listing.borrow();
-                listing.sources.iter().any(|source| source.id == id)
-            });
+            let listed = alive
+                && LISTING.with(|listing| {
+                    let listing = listing.borrow();
+                    listing.sources.iter().any(|source| source.id == id)
+                });
             if listed {
                 if let Some(old) =
                     LISTING.with(|listing| listing.borrow_mut().thumbs.insert(id, image))
@@ -1514,7 +1582,7 @@ impl Root {
         .save();
         let icon = LISTING.with(|listing| listing.borrow().icons.get(&id).cloned());
         self.close_go_live(cx);
-        // Change Stream: the old stream ends first (the official switches the source of the running one).
+        // Change Stream: switches the running stream's capture source in place when connected.
         let focus = self.vv.focus.tile;
         self.stream_restart(
             dc_voice::StreamSource::Screen(settings),
@@ -1529,9 +1597,8 @@ impl Root {
         );
     }
 
-    /// Stream Quality or Share Stream Audio changed while streaming: the store takes the new choices; the capture's
-    /// size, rate and audio are fixed when it starts, so the stream restarts from the same source, keeping the call
-    /// view's focus.
+    /// Stream Quality or Share Stream Audio changed while streaming: saves the new preferences and reconfigures the
+    /// active stream capture in place without tearing down the session or kicking viewers.
     pub(super) fn restart_stream_with(&mut self, prefs: Prefs, cx: &mut Context<Self>) {
         prefs.save();
         let Some(started) = self.own_started() else {
@@ -1555,6 +1622,20 @@ impl Root {
             focus,
             cx,
         );
+    }
+
+    /// `notifications.notifyFriendsOnGoLive` (7.2, default false).
+    pub(super) fn notify_friends_on_go_live(&self) -> bool {
+        self.pref_on(NOTIFY_FRIENDS_PREF, false)
+    }
+
+    fn toggle_notify_friends_on_go_live(&mut self) {
+        let next = !self.notify_friends_on_go_live();
+        self.toggle_pref(NOTIFY_FRIENDS_PREF, false);
+        if !self.stores.settings_loaded() {
+            self.setting_choices
+                .insert(NOTIFY_FRIENDS_PREF, super::settings::Choice::On(next));
+        }
     }
 
     /// The modal over a dimmed window, and the streaming upsell over it when it is open.
@@ -1586,18 +1667,8 @@ impl Root {
     fn go_live_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let state = self.go_live.as_ref()?;
         let account = self.stream_account();
-        let (preset, resolution, fps) = state.prefs.start_choice(account);
-        let source = state
-            .game
-            .as_ref()
-            .and_then(|game| game.source.as_ref())
-            .or_else(|| match &state.step {
-                Step::Chosen(source) => Some(source),
-                _ => None,
-            })
-            .map(|source| (source.width, source.height));
-        let upsell = super::plugin_hooks::premium_type_override().is_none()
-            && nitro_can_improve(account, preset, (resolution, fps), source);
+        let upsell = account.needs_hd_upsell();
+        let (resolution, fps) = state.prefs.shown(account);
         let is_game = state.game.is_some();
         // The modal shrinks to a smaller window (or a larger zoom) rather than being cut off.
         let viewport = window.viewport_size();
@@ -1634,6 +1705,7 @@ impl Root {
                         state.tab = tab;
                         state.hover = None;
                         state.selected_device = None;
+                        state.scroll.set_offset(gpui::point(px(0.), px(0.)));
                         // `set_source_type` to the camera: Screenshare becomes Gaming, Source becomes 720p.
                         if tab == Tab::Devices {
                             if state.prefs.preset == Preset::Documents {
@@ -1783,15 +1855,15 @@ impl Root {
                         .items_center()
                         .gap(px(4.))
                         .child(icon("voice_view_gear", 12., "--text-muted"))
-                        .child(preset.title()),
+                        .child(state.prefs.preset.title()),
                 )
                 .child(bullet());
-        } else if let Some(summary) = preset.summary() {
+        } else if let Some(summary) = state.prefs.preset.summary() {
             detail_row = detail_row.child(summary);
         }
         detail_row = detail_row
             .child(bullet())
-            .child(summary_resolution(resolution, source))
+            .child(resolution_text(resolution))
             .child(bullet())
             .child(format!("{fps}fps"));
         if !state.prefs.sound {
@@ -1805,6 +1877,52 @@ impl Root {
             );
         }
 
+        let pill_item = |label: &'static str, selected: bool, premium: bool| {
+            div()
+                // Fixed SD/HD labels, measured in the pinned confirmation DOM.
+                .w(px(if label == "SD" { 49.234375 } else { 50.84375 }))
+                .h(px(32.))
+                .px(px(16.))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .font_weight(FontWeight(500.))
+                .when(selected, |this| {
+                    this.bg(color("--background-surface-high"))
+                        .text_color(color("--text-strong"))
+                })
+                .when(!selected, |this| {
+                    this.text_color(if premium {
+                        rgba(0xc269c3ff)
+                    } else {
+                        color("--interactive-text-default")
+                    })
+                })
+                .child(label)
+        };
+        // `tI`: shown while HD is out of reach. It always reads SD; HD opens the upsell, and closing that closes the
+        // picker.
+        let sd_hd = upsell.then(|| {
+            div()
+                .h(px(40.))
+                .p(px(4.))
+                .gap(px(4.))
+                .rounded(px(12.))
+                .bg(color("--background-base-lowest"))
+                .flex()
+                .child(div().id("golive-sd").child(pill_item("SD", true, false)))
+                .child(
+                    div()
+                        .id("golive-hd")
+                        .cursor_pointer()
+                        .child(pill_item("HD", false, true))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_stream_upsell(true, cx);
+                        })),
+                )
+        });
         let gear = div()
             .id("golive-gear")
             .size(px(40.))
@@ -1934,7 +2052,9 @@ impl Root {
                                             .truncate()
                                             .child(match &selected_device {
                                                 Some(name) => SharedString::from(name.clone()),
-                                                None => SharedString::from(preset.title()),
+                                                None => {
+                                                    SharedString::from(state.prefs.preset.title())
+                                                }
                                             }),
                                     )
                                     .child(detail_row),
@@ -1946,6 +2066,7 @@ impl Root {
                             .items_center()
                             .gap(px(8.))
                             .parity("golive-buttons")
+                            .children(sd_hd)
                             .children(stream_button)
                             .child(gear),
                     ),
@@ -1954,7 +2075,7 @@ impl Root {
 
         let menu = state
             .options
-            .then(|| self.go_live_options(state, account, source, upsell, cx));
+            .then(|| self.go_live_options(state, account, upsell, cx));
 
         let body: AnyElement = if is_game {
             self.game_share_body(window, cx)?
@@ -2029,15 +2150,28 @@ impl Root {
             })
             .child(
                 div()
-                    .id("golive-content")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
+                    .child(
+                        div()
+                            .id("golive-content")
+                            .size_full()
+                            .when(!is_game, |this| {
+                                // `content_oszuaw`: 24px padding, plus the `auto` scroller's stable 16px gutter at the end.
+                                this.overflow_y_scroll()
+                                    .track_scroll(&state.scroll)
+                                    .pl(px(24.))
+                                    .pr(px(40.))
+                                    .py(px(8.))
+                            })
+                            .when(choose_channel, |this| this.px(px(16.)).pt(px(16.)))
+                            .child(body),
+                    )
+                    // `content_oszuaw` (`95362.Ar`, `auto_tqapBM`).
                     .when(!is_game, |this| {
-                        // `content_oszuaw`: 24px padding, plus the `auto` scroller's stable 16px gutter at the end.
-                        this.overflow_y_scroll().pl(px(24.)).pr(px(40.)).py(px(8.))
-                    })
-                    .when(choose_channel, |this| this.px(px(16.)).pt(px(16.)))
-                    .child(body),
+                        this.child(super::scrollbar::auto_vertical(state.scroll.clone()))
+                    }),
             )
             .child(footer)
             .children(menu);
@@ -2305,7 +2439,7 @@ impl Root {
         let apps = LISTING.with(|listing| listing.borrow().audio_apps.clone());
         let description = match selection.mode {
             screen::AudioMode::System => {
-                "Everything playing on your computer, except Rustycord. Turn off the apps you want to leave out."
+                "Everything playing on your computer, except rustycord. Turn off the apps you want to leave out."
             }
             screen::AudioMode::Only => "Only the apps you turn on are heard.",
         };
@@ -2718,12 +2852,37 @@ impl Root {
                             .rounded(px(8.))
                             .overflow_hidden()
                             .bg(rgba(0x000000ff))
-                            .children(thumb.map(|image| {
-                                gpui::img(image)
-                                    .size_full()
-                                    .rounded(px(8.))
-                                    .object_fit(gpui::ObjectFit::Contain)
-                            }))
+                            .children(match thumb {
+                                Some(image) => Some(
+                                    gpui::img(image)
+                                        .size_full()
+                                        .rounded(px(8.))
+                                        .object_fit(gpui::ObjectFit::Contain)
+                                        .into_any_element(),
+                                ),
+                                None => Some(
+                                    div()
+                                        .size_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(match icon_image.clone() {
+                                            Some(image) => gpui::img(image)
+                                                .size(px(48.))
+                                                .rounded(px(8.))
+                                                .opacity(0.85)
+                                                .into_any_element(),
+                                            None => icon(
+                                                fallback_icon,
+                                                36.,
+                                                "--interactive-icon-default",
+                                            )
+                                            .opacity(0.45)
+                                            .into_any_element(),
+                                        })
+                                        .into_any_element(),
+                                ),
+                            })
                             .when(hovered, |this| {
                                 this.child(
                                     div()
@@ -2773,7 +2932,21 @@ impl Root {
             .into_any_element()
     }
 
+    /// "Stream in HD resolution with Nitro" (`tD`): a gradient bar with Get Nitro. The Nitro link opens the upsell
+    /// (closing it closes the picker); Get Nitro closes the picker and starts the purchase.
     fn go_live_ribbon(&self, cx: &mut Context<Self>) -> AnyElement {
+        // `sLJ3EV`: the sentence, and its `$link` run.
+        let runs = dc_intl::format_runs("sLJ3EV", &[]);
+        let lead: String = runs
+            .iter()
+            .filter(|(_, tag)| tag.is_none())
+            .map(|(text, _)| text.as_str())
+            .collect();
+        let link: String = runs
+            .iter()
+            .filter(|(_, tag)| tag.is_some())
+            .map(|(text, _)| text.as_str())
+            .collect();
         div()
             .parity("golive-ribbon")
             .mx(px(16.))
@@ -2818,17 +2991,24 @@ impl Root {
                     )),
             )
             .child(
-                div().relative().flex().items_center().gap(px(4.)).child(
-                    div()
-                        .id("golive-nitro-link")
-                        .font_weight(FontWeight(700.))
-                        .cursor_pointer()
-                        .underline()
-                        .child("Higher stream quality with Nitro")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_stream_upsell(true, cx);
-                        })),
-                ),
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(icon("golive_lock", 12., "--white"))
+                    .child(lead.trim_end().to_owned())
+                    .child(
+                        div()
+                            .id("golive-nitro-link")
+                            .font_weight(FontWeight(700.))
+                            .cursor_pointer()
+                            .underline()
+                            .child(link)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_stream_upsell(true, cx);
+                            })),
+                    ),
             )
             .child(
                 div()
@@ -2877,7 +3057,6 @@ impl Root {
         &self,
         state: &State,
         account: Account,
-        source: Option<(u32, u32)>,
         ribbon: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2890,7 +3069,7 @@ impl Root {
             &[Preset::Video, Preset::Documents, Preset::Custom]
         };
         for &preset in presets {
-            let subtext = preset_subtext(preset, account, source);
+            let subtext = preset_subtext(preset, account);
             let height = if subtext.is_some() { 52. } else { 36. };
             rows.push((
                 radio_row(
@@ -2904,7 +3083,6 @@ impl Root {
                         // A radio keeps the menu open (`MenuRadioItem` only reports the interaction).
                         if let Some(state) = this.go_live.as_mut() {
                             state.prefs.preset = preset;
-                            state.sub = None;
                         }
                         cx.notify();
                     },
@@ -3001,7 +3179,6 @@ impl Root {
         }
         let menu_height = 2. + 16. + rows.iter().map(|(_, height)| height).sum::<f32>();
 
-        let prefs = state.prefs.for_modal(account);
         let submenu = state.sub.map(|sub| {
             let mut items: Vec<AnyElement> = Vec::new();
             match sub {
@@ -3021,11 +3198,8 @@ impl Root {
                         if state.tab == Tab::Devices && resolution == Resolution::Source {
                             continue;
                         }
-                        let fps = prefs.fps;
-                        if !can_stream(nitro_account(account), Preset::Custom, resolution, fps) {
-                            continue;
-                        }
                         let label = resolution_text(resolution);
+                        let fps = state.prefs.fps;
                         items.push(
                             radio_row(
                                 SharedString::from(format!(
@@ -3043,7 +3217,7 @@ impl Root {
                                     div().child(label).into_any_element()
                                 },
                                 None,
-                                prefs.resolution == resolution,
+                                state.prefs.resolution == resolution,
                                 tint,
                                 cx,
                                 move |this, cx| {
@@ -3053,7 +3227,6 @@ impl Root {
                                     };
                                     if can_stream(account, state.prefs.preset, resolution, fps) {
                                         state.prefs.resolution = resolution;
-                                        state.prefs.fps = fps;
                                     } else {
                                         state.options = false;
                                         state.sub = None;
@@ -3072,11 +3245,8 @@ impl Root {
                     let list = super::plugin_hooks::limitless_fpss()
                         .unwrap_or_else(|| vec![15u32, 30, 60]);
                     for fps in list {
-                        let resolution = prefs.resolution;
-                        if !can_stream(nitro_account(account), Preset::Custom, resolution, fps) {
-                            continue;
-                        }
                         let label = format!("{fps}fps");
+                        let resolution = state.prefs.resolution;
                         items.push(
                             radio_row(
                                 SharedString::from(format!("stream-option-frame-rate-{fps}")),
@@ -3091,7 +3261,7 @@ impl Root {
                                     div().child(label).into_any_element()
                                 },
                                 None,
-                                prefs.fps == fps,
+                                state.prefs.fps == fps,
                                 tint,
                                 cx,
                                 move |this, cx| {
@@ -3100,7 +3270,6 @@ impl Root {
                                         return;
                                     };
                                     if can_stream(account, state.prefs.preset, resolution, fps) {
-                                        state.prefs.resolution = resolution;
                                         state.prefs.fps = fps;
                                     } else {
                                         state.options = false;
@@ -3119,18 +3288,40 @@ impl Root {
                         check_row(
                             "stream-option-share-preview",
                             dc_intl::tr("Hide stream preview"),
-                            state.prefs.hide_preview,
+                            !self.stream_previews_on(),
                             tint,
                             cx,
                             |this, cx| {
-                                if let Some(state) = this.go_live.as_mut() {
-                                    state.prefs.hide_preview = !state.prefs.hide_preview;
-                                }
+                                let show = !this.stream_previews_on();
+                                this.set_stream_previews(show);
                                 cx.notify();
                             },
                         )
                         .into_any_element(),
                     );
+                    let guild_id = self
+                        .call
+                        .as_ref()
+                        .map(|call| call.guild)
+                        .filter(|&id| id != 0);
+                    let member_count =
+                        guild_id.and_then(|id| self.stores.member_counts.get_member_count(id));
+                    if show_notify_friends(guild_id, member_count) {
+                        items.push(
+                            check_row(
+                                "stream-option-notify",
+                                dc_intl::t("SiHtXy"),
+                                self.notify_friends_on_go_live(),
+                                tint,
+                                cx,
+                                |this, cx| {
+                                    this.toggle_notify_friends_on_go_live();
+                                    cx.notify();
+                                },
+                            )
+                            .into_any_element(),
+                        );
+                    }
                 }
             }
             let offset = row_tops.get(&sub).copied().unwrap_or(9.) - 9.;
@@ -3171,6 +3362,8 @@ impl Root {
             .into_any_element()
     }
 
+    /// The streaming upsell (module 826789 in the premium upsell dialog, module 831318, `premium_upsell.rs`):
+    /// "Unlock HD streaming in 4k at 60 fps", View All Nitro Perks and Get Nitro.
     fn stream_upsell(&self, cx: &mut Context<Self>) -> AnyElement {
         self.premium_upsell(
             super::premium_upsell::Spec {
@@ -3181,8 +3374,11 @@ impl Root {
                     "stream-upsell-get",
                 ],
                 header: super::premium_upsell::Header::Video,
-                title: "Higher stream quality with Nitro".into(),
-                subtitle: "Available resolutions and frame rates depend on your stream mode and source.".into(),
+                title: dc_intl::tr("Unlock HD streaming in 4k at 60 fps").into(),
+                subtitle: dc_intl::tr(
+                    "Stream your clutchest moments in 4k resolution with Nitro. Or stream funny cat videos, we don't judge.",
+                )
+                .into(),
                 secondary: dc_intl::tr("View All Nitro Perks").into(),
                 on_secondary: Box::new(|this, _, cx| {
                     UPSELL.with(|upsell| upsell.set(None));
@@ -3248,7 +3444,7 @@ impl Root {
                 let stored = Prefs::load();
                 let modal = match &self.go_live {
                     Some(state) => format!(
-                        "open tab={:?} fetching={} listed={} options={} sub={:?} prefs={:?}/{:?}/{}/sound={} shown={:?}",
+                        "open tab={:?} fetching={} listed={} options={} sub={:?} prefs={:?}/{:?}/{}/sound={} shown={:?} sd_hd={}",
                         state.tab,
                         state.fetching,
                         state.listed().len(),
@@ -3259,6 +3455,7 @@ impl Root {
                         state.prefs.fps,
                         state.prefs.sound,
                         state.prefs.shown(account),
+                        account.needs_hd_upsell(),
                     ),
                     None => "closed".to_owned(),
                 };
@@ -3589,6 +3786,7 @@ mod tests {
         Account {
             premium: Some(premium),
             guild_tier: None,
+            stream_quality_bypass: false,
         }
     }
 
@@ -3640,7 +3838,7 @@ mod tests {
         let prefs = Prefs::default();
         assert_eq!(prefs.preset, Preset::Video);
         assert_eq!((prefs.resolution, prefs.fps), (Resolution::P720, 30));
-        assert!(prefs.sound && !prefs.hide_preview);
+        assert!(prefs.sound);
         assert_eq!(Prefs::from_value(None), prefs);
     }
 
@@ -3651,11 +3849,10 @@ mod tests {
             resolution: Resolution::P1080,
             fps: 60,
             sound: false,
-            hide_preview: true,
         };
-        let value = json!({"preset": 3, "resolution": 1080, "fps": 60, "soundshareEnabled": false, "hide_preview": true});
+        let value = json!({"preset": 3, "resolution": 1080, "fps": 60, "soundshareEnabled": false});
         assert_eq!(Prefs::from_value(Some(&value)), prefs);
-        // The key this client wrote before still reads.
+        // The key this client wrote before still reads (and legacy unpersisted hide_preview is ignored).
         let old = json!({"preset": 3, "resolution": 1080, "fps": 60, "soundshare": false, "hide_preview": true});
         assert_eq!(Prefs::from_value(Some(&old)), prefs);
         // Source is stored as 0, like `RESOLUTION_SOURCE`.
@@ -3700,6 +3897,7 @@ mod tests {
         let tier = |tier| Account {
             premium: Some(0),
             guild_tier: Some(tier),
+            stream_quality_bypass: false,
         };
         assert!(can_stream(tier(1), Preset::Custom, P720, 60));
         assert!(!can_stream(tier(1), Preset::Custom, P1080, 30));
@@ -3710,20 +3908,32 @@ mod tests {
     }
 
     #[test]
-    fn free_streams_keep_entitlement_limits() {
+    fn fake_nitro_opens_every_pair_to_a_free_account() {
         use Resolution::*;
-        let free = account(0);
-        for (resolution, fps) in [(P720, 60), (P1080, 60), (P1440, 60), (Source, 60)] {
-            assert!(!can_stream(free, Preset::Custom, resolution, fps));
+        let free = Account {
+            stream_quality_bypass: true,
+            ..account(0)
+        };
+        assert!(!can_stream(account(0), Preset::Custom, P1440, 60));
+        for (resolution, fps) in [
+            (P720, 60),
+            (P1080, 60),
+            (P1440, 60),
+            (Source, 60),
+            (Source, 15),
+        ] {
+            assert!(
+                can_stream(free, Preset::Custom, resolution, fps),
+                "{resolution:?} {fps}"
+            );
         }
-        assert!(nitro_can_improve(free, Preset::Video, (P720, 30), None));
-        assert_eq!(preset_settings(Preset::Video, free), Some((P720, 30)));
-        assert_eq!(preset_settings(Preset::Documents, free), Some((Source, 5)));
-    }
-
-    #[test]
-    fn native_1440p_capture_uses_the_approved_resolution() {
-        use Resolution::*;
+        // The preset's own rows still belong to it, and pairs outside the table stay closed.
+        assert!(!can_stream(free, Preset::Custom, Source, 5));
+        assert!(!can_stream(free, Preset::Custom, P1080, 5));
+        assert!(!free.needs_hd_upsell());
+        assert_eq!(preset_settings(Preset::Video, free), Some((P1440, 60)));
+        assert_eq!(preset_settings(Preset::Documents, free), Some((Source, 15)));
+        // 2K 60 from a 1440p display is sent as the pinned client sends it for Nitro.
         let display = dc_media::screen::Source {
             id: SourceId::Display(1),
             name: "d".into(),
@@ -3776,73 +3986,30 @@ mod tests {
     #[test]
     fn the_stream_mode_rows_name_the_accounts_own_pairs() {
         assert_eq!(
-            preset_subtext(Preset::Video, account(0), None).as_deref(),
-            Some("Smoother video (Up to 720p, 30fps)")
+            preset_subtext(Preset::Video, account(0)).as_deref(),
+            Some("Smoother video (720p, 30fps)")
         );
         assert_eq!(
-            preset_subtext(Preset::Documents, account(0), None).as_deref(),
+            preset_subtext(Preset::Documents, account(0)).as_deref(),
             Some("Clearer text (Source, 5fps)")
         );
         assert_eq!(
-            preset_subtext(Preset::Video, account(2), Some((1280, 720))).as_deref(),
-            Some("Smoother video (720p, 60fps)")
+            preset_subtext(Preset::Video, account(2)).as_deref(),
+            Some("Smoother video (1440p, 60fps)")
         );
         assert_eq!(
-            preset_subtext(Preset::Documents, account(2), None).as_deref(),
+            preset_subtext(Preset::Documents, account(2)).as_deref(),
             Some("Clearer text (Source, 15fps)")
         );
-        assert_eq!(preset_subtext(Preset::Custom, account(2), None), None);
+        assert_eq!(preset_subtext(Preset::Custom, account(2)), None);
     }
 
     #[test]
-    fn the_ribbon_needs_a_nitro_upgrade_for_the_mode_and_source() {
-        use Resolution::*;
-        let boosted = Account {
-            guild_tier: Some(2),
-            ..account(0)
-        };
-        assert!(nitro_can_improve(
-            account(0),
-            Preset::Video,
-            (P720, 30),
-            None
-        ));
-        assert!(!nitro_can_improve(
-            account(1),
-            Preset::Video,
-            (P1440, 60),
-            None
-        ));
-        assert!(!nitro_can_improve(
-            boosted,
-            Preset::Video,
-            (P1440, 60),
-            None
-        ));
-        assert!(!nitro_can_improve(
-            account(2),
-            Preset::Custom,
-            (P480, 15),
-            None
-        ));
-        assert!(nitro_can_improve(
-            account(0),
-            Preset::Documents,
-            (Source, 5),
-            Some((1280, 720))
-        ));
-        assert!(!nitro_can_improve(
-            boosted,
-            Preset::Custom,
-            (P1440, 60),
-            Some((1280, 720))
-        ));
-        assert!(nitro_can_improve(
-            boosted,
-            Preset::Custom,
-            (P1440, 60),
-            Some((3840, 2160))
-        ));
+    fn only_accounts_without_high_quality_see_sd_hd_and_the_ribbon() {
+        assert!(account(0).needs_hd_upsell());
+        assert!(account(1).needs_hd_upsell());
+        assert!(account(3).needs_hd_upsell());
+        assert!(!account(2).needs_hd_upsell());
     }
 
     #[test]
@@ -3858,9 +4025,7 @@ mod tests {
         let opened = custom.for_modal(account(0));
         assert_eq!((opened.resolution, opened.fps), (P720, 30));
         assert_eq!(custom.start_choice(account(0)), (Preset::Video, P720, 30));
-        assert_eq!(custom.shown(account(0)), (P720, 30));
         assert_eq!(custom.start_choice(account(2)), (Preset::Custom, P1440, 60));
-        assert_eq!(summary_resolution(P1440, Some((1280, 720))), "720p");
         // A preset starts with its own pair, whatever the stored one.
         let video = Prefs {
             preset: Preset::Video,
@@ -3988,8 +4153,11 @@ mod tests {
 
     #[test]
     fn native_screen_names_read_like_the_official() {
-        assert_eq!(screen_name("Entire screen"), "Entire Screen");
-        assert_eq!(screen_name("Screen 2"), "Screen 2");
+        assert_eq!(screen_name("Entire screen"), dc_intl::t("R4wpLN"));
+        assert_eq!(screen_name("Screen 2"), dc_intl::t!("y/R7n4", index = 2u32));
+        assert!(screen_name("Screen 2").contains('2'));
+        assert_eq!(screen_name("Screen 2b"), "Screen 2b");
+        assert_eq!(screen_name("Screen "), "Screen ");
         assert_eq!(screen_name("Something"), "Something");
     }
 
@@ -4001,10 +4169,12 @@ mod tests {
         let boosted_t2 = Account {
             premium: Some(0),
             guild_tier: Some(2),
+            stream_quality_bypass: false,
         };
         let boosted_t3 = Account {
             premium: Some(0),
             guild_tier: Some(3),
+            stream_quality_bypass: false,
         };
 
         // Free user: 720p/30fps has no Nitro wheel; 1080p, 1440p, Source, and 60fps show it.
@@ -4037,12 +4207,6 @@ mod tests {
             Preset::Custom,
             Resolution::Source,
             30
-        ));
-        assert!(!option_shows_premium(
-            free,
-            Preset::Custom,
-            Resolution::P1440,
-            5
         ));
 
         // Nitro Basic does not grant StreamMidQuality or StreamHighQuality.
@@ -4102,6 +4266,67 @@ mod tests {
                 Resolution::Source,
                 30
             ));
+        }
+    }
+
+    #[test]
+    fn drain_listing_thumbs_returns_all_images_and_shrinks_map() {
+        let make_img = || {
+            let buf = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+            Arc::new(RenderImage::new(vec![image::Frame::new(buf)]).transient())
+        };
+        LISTING.with(|listing| {
+            let mut listing = listing.borrow_mut();
+            listing.thumbs.clear();
+            listing.thumbs.insert(SourceId::Display(1), make_img());
+            listing.thumbs.insert(SourceId::Window(2), make_img());
+        });
+        let drained = drain_listing_thumbs();
+        assert_eq!(drained.len(), 2);
+        LISTING.with(|listing| {
+            let listing = listing.borrow();
+            assert!(listing.thumbs.is_empty());
+            assert_eq!(listing.thumbs.capacity(), 0);
+        });
+        assert!(drain_listing_thumbs().is_empty());
+    }
+
+    #[test]
+    fn notify_friends_visibility_and_send_follow_31_to_50_member_rule() {
+        // DM calls (no guild) neither show nor send.
+        assert!(!show_notify_friends(None, None));
+        assert!(!show_notify_friends(None, Some(40)));
+        assert!(!should_notify_friends_on_stream_create(
+            None,
+            Some(40),
+            true
+        ));
+        // Unknown member count shows the checkbox (742527) but does not trigger POST /notify (505293).
+        assert!(show_notify_friends(Some(1), None));
+        assert!(!should_notify_friends_on_stream_create(Some(1), None, true));
+        // Boundaries around 31..=50.
+        for (count, allowed) in [
+            (0, false),
+            (30, false),
+            (31, true),
+            (40, true),
+            (50, true),
+            (51, false),
+        ] {
+            assert_eq!(
+                show_notify_friends(Some(1), Some(count)),
+                allowed,
+                "show {count}"
+            );
+            assert_eq!(
+                should_notify_friends_on_stream_create(Some(1), Some(count), true),
+                allowed,
+                "send on {count}"
+            );
+            assert!(
+                !should_notify_friends_on_stream_create(Some(1), Some(count), false),
+                "send off {count}"
+            );
         }
     }
 }

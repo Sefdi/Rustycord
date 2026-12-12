@@ -115,12 +115,24 @@ pub(crate) fn is_fresh(modified: SystemTime, now: SystemTime) -> bool {
     now.duration_since(modified).map_or(true, |age| age < FRESH)
 }
 
-fn read_from(dir: &std::path::Path, url: &str, box_: Option<(f32, f32, f32)>) -> Option<Cached> {
+pub(crate) fn read_from(
+    dir: &std::path::Path,
+    url: &str,
+    box_: Option<(f32, f32, f32)>,
+) -> Option<Cached> {
     let path = dir.join(file_name(url, box_));
     let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
     let bytes = std::fs::read(&path)
         .ok()
         .filter(|bytes| !bytes.is_empty())?;
+    // A copy cut short (written from a body that dropped mid-transfer by a build without the completeness check) would
+    // be drawn as the top of the picture on every start: it goes, and the picture is fetched again. A copy whose
+    // ending the check misjudges was whole when written, and its length beside it says so.
+    if !crate::ui::image_retry::complete(&bytes) && recorded_length(&path) != Some(bytes.len()) {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(length_path_for(&path));
+        return None;
+    }
     // Self-heal pre-fix `shop-art` entries where `/animated` APNG/WebP bytes were flattened into a static PNG.
     if canonical_url(url).ends_with("/animated") && !crate::ui::gif_tiles::animated(&bytes) {
         let _ = std::fs::remove_file(&path);
@@ -137,33 +149,83 @@ fn read_in(folder: &str, url: &str, box_: Option<(f32, f32, f32)>) -> Option<Cac
     read_from(&dir, url, box_)
 }
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
+static IMG_CACHE_PRUNED: std::sync::Once = std::sync::Once::new();
+
+fn finish_write(dir: &std::path::Path, prune: &'static std::sync::Once, written: u64) {
+    if WRITTEN_BYTES.fetch_add(written, Ordering::Relaxed) >= PERIODIC_PRUNE_BYTES {
+        WRITTEN_BYTES.store(0, Ordering::Relaxed);
+        prune_dir(dir, SystemTime::now(), MAX_CACHE_BYTES);
+    }
+    prune_once(dir, prune);
+}
+
+fn temp_path(dir: &std::path::Path, name: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{name}.{}.{seq}.part", std::process::id()))
+}
+
 fn write_in(
     folder: &str,
     prune: &'static std::sync::Once,
     url: &str,
     box_: Option<(f32, f32, f32)>,
     bytes: &[u8],
+    known_whole: bool,
 ) {
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
-
     let Some(dir) = dir_for(folder) else { return };
-    let name = file_name(url, box_);
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temporary = dir.join(format!("{name}.{}.{seq}.part", std::process::id()));
-    if std::fs::write(&temporary, bytes).is_ok() {
-        if std::fs::rename(&temporary, dir.join(name)).is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        } else if WRITTEN_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed)
-            >= PERIODIC_PRUNE_BYTES
-        {
-            WRITTEN_BYTES.store(0, Ordering::Relaxed);
-            prune_dir(&dir, SystemTime::now(), MAX_CACHE_BYTES);
-        }
+    if write_to(&dir, url, box_, bytes, known_whole) {
+        finish_write(&dir, prune, bytes.len() as u64);
     } else {
-        let _ = std::fs::remove_file(&temporary);
+        prune_once(&dir, prune);
     }
-    prune_once(&dir, prune);
+}
+
+/// Writes the copy of `url` into `dir` through a temporary file, so a failed write never leaves half a picture. Only a
+/// whole picture is kept: one cut short would be drawn from disk on every start. `known_whole` says the download
+/// knows the body is whole (its length was announced and met): one whose ending `image_retry::complete` misjudges is
+/// then kept too, with its length recorded beside it for `read_from`.
+pub(crate) fn write_to(
+    dir: &std::path::Path,
+    url: &str,
+    box_: Option<(f32, f32, f32)>,
+    bytes: &[u8],
+    known_whole: bool,
+) -> bool {
+    let complete = crate::ui::image_retry::complete(bytes);
+    if !complete && !known_whole {
+        return false;
+    }
+    let path = dir.join(file_name(url, box_));
+    let length_path = length_path_for(&path);
+    let temporary = temp_path(dir, &file_name(url, box_));
+    if std::fs::write(&temporary, bytes).is_err() || std::fs::rename(&temporary, &path).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return false;
+    }
+    if complete {
+        let _ = std::fs::remove_file(&length_path);
+    } else {
+        let _ = std::fs::write(&length_path, bytes.len().to_string());
+    }
+    true
+}
+
+/// Where the whole length of a copy that `image_retry::complete` misjudges is kept.
+fn length_path_for(path: &std::path::Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".len");
+    path.with_file_name(name)
+}
+
+/// The whole length recorded for the copy at `path`, if any.
+fn recorded_length(path: &std::path::Path) -> Option<usize> {
+    std::fs::read_to_string(length_path_for(path))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 pub(crate) fn read(url: &str, box_: Option<(f32, f32, f32)>) -> Option<Cached> {
@@ -175,16 +237,153 @@ pub(crate) fn read_raw(url: &str) -> Option<Cached> {
     read_in("img-cache", url, None)
 }
 
-/// Writes the copy through a temporary file, so a failed write never leaves half a picture.
-pub(crate) fn write(url: &str, box_: Option<(f32, f32, f32)>, bytes: &[u8]) {
-    static PRUNED: std::sync::Once = std::sync::Once::new();
-    write_in("shop-art", &PRUNED, url, box_, bytes);
+/// Path of an unresized entry in `img-cache` without creating directories.
+pub(crate) fn raw_path(url: &str) -> Option<PathBuf> {
+    Some(
+        crate::storage::cache_dir()?
+            .join("img-cache")
+            .join(file_name(url, None)),
+    )
 }
 
-/// Writes an unresized CDN asset through a temporary file under `img-cache`.
-pub(crate) fn write_raw(url: &str, bytes: &[u8]) {
+/// Removes an entry from `img-cache` when present, along with any rendered Lottie still sidecar.
+pub(crate) fn remove_raw(url: &str) {
+    if let Some(path) = raw_path(url) {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(length_path_for(&path));
+        let _ = std::fs::remove_file(lottie_still_path_for(&path));
+    }
+}
+
+/// Sidecar path for a pre-rendered 192px Lottie first-frame PNG stored beside its raw JSON entry.
+fn lottie_still_file_name(url: &str) -> String {
+    let raw = file_name(url, None);
+    let stem = raw.strip_suffix(".bin").unwrap_or(&raw);
+    format!("{stem}.still192.png")
+}
+
+fn lottie_still_path_for(raw_path: &std::path::Path) -> PathBuf {
+    let name = raw_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let stem = name.strip_suffix(".bin").unwrap_or(name);
+    raw_path.with_file_name(format!("{stem}.still192.png"))
+}
+
+fn is_valid_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n") && crate::ui::image_retry::complete(bytes)
+}
+
+fn read_lottie_still_from(dir: &std::path::Path, url: &str) -> Option<Cached> {
+    let path = dir.join(lottie_still_file_name(url));
+    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+    let bytes = std::fs::read(&path).ok()?;
+    if !is_valid_png(&bytes) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(Cached {
+        bytes,
+        stale: !is_fresh(modified, SystemTime::now()),
+    })
+}
+
+fn write_lottie_still_to(dir: &std::path::Path, url: &str, bytes: &[u8]) -> bool {
+    if !is_valid_png(bytes) {
+        return false;
+    }
+    let name = lottie_still_file_name(url);
+    let temporary = temp_path(dir, &name);
+    if std::fs::write(&temporary, bytes).is_ok()
+        && std::fs::rename(&temporary, dir.join(&name)).is_ok()
+    {
+        return true;
+    }
+    let _ = std::fs::remove_file(&temporary);
+    false
+}
+
+/// Reads a validated pre-rendered 192px Lottie first-frame PNG sidecar from `img-cache`.
+/// Corrupt or truncated sidecars are deleted and return `None` so callers fall back to re-rendering.
+pub(crate) fn read_lottie_still(url: &str) -> Option<Cached> {
+    let dir = dir_for("img-cache")?;
+    read_lottie_still_from(&dir, url)
+}
+
+/// Atomically writes a validated pre-rendered 192px Lottie first-frame PNG sidecar into `img-cache`.
+pub(crate) fn write_lottie_still(url: &str, bytes: &[u8]) {
+    let Some(dir) = dir_for("img-cache") else {
+        return;
+    };
+    if write_lottie_still_to(&dir, url, bytes) {
+        finish_write(&dir, &IMG_CACHE_PRUNED, bytes.len() as u64);
+    } else {
+        prune_once(&dir, &IMG_CACHE_PRUNED);
+    }
+}
+
+/// Whether `img-cache` holds a non-empty copy of `url` (fresh or not).
+pub(crate) fn has_raw(url: &str) -> bool {
+    raw_path(url).is_some_and(|path| {
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    })
+}
+
+/// Writes the copy of a picture its download took as whole through a temporary file, so a failed write never leaves
+/// half a picture.
+pub(crate) fn write(url: &str, box_: Option<(f32, f32, f32)>, bytes: &[u8]) {
     static PRUNED: std::sync::Once = std::sync::Once::new();
-    write_in("img-cache", &PRUNED, url, None, bytes);
+    write_in("shop-art", &PRUNED, url, box_, bytes, true);
+}
+
+/// Writes an unresized CDN asset its download took as whole through a temporary file under `img-cache`.
+pub(crate) fn write_raw(url: &str, bytes: &[u8]) {
+    if canonical_url(url)
+        .split('?')
+        .next()
+        .is_some_and(|path| path.ends_with(".json"))
+        && let Some(dir) = dir_for("img-cache")
+    {
+        let _ = std::fs::remove_file(dir.join(lottie_still_file_name(url)));
+    }
+    write_in("img-cache", &IMG_CACHE_PRUNED, url, None, bytes, true);
+}
+
+/// Like `write_raw`, for a body nothing vouches for (its download did not say whether it arrived whole): it is kept only
+/// if its format's ending is there.
+pub(crate) fn write_raw_if_whole(url: &str, bytes: &[u8]) {
+    write_in("img-cache", &IMG_CACHE_PRUNED, url, None, bytes, false);
+}
+
+/// Streams a raw entry into `img-cache` through a `.part` file and renames it into place atomically.
+pub(crate) fn write_raw_stream<T, E>(
+    url: &str,
+    write: impl FnOnce(&mut std::fs::File) -> Result<(u64, T), E>,
+) -> std::io::Result<Result<(PathBuf, T), E>> {
+    let dir = dir_for("img-cache")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no cache directory"))?;
+    let name = file_name(url, None);
+    let temporary = temp_path(&dir, &name);
+    let final_path = dir.join(name);
+    let outcome = {
+        let mut file = std::fs::File::create(&temporary)?;
+        write(&mut file)
+    };
+    match outcome {
+        Ok((written, value)) => {
+            if let Err(err) = std::fs::rename(&temporary, &final_path) {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(err);
+            }
+            finish_write(&dir, &IMG_CACHE_PRUNED, written);
+            Ok(Ok((final_path, value)))
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&temporary);
+            Ok(Err(err))
+        }
+    }
 }
 
 /// Removes stale temp files, entries untouched for `KEEP_DAYS`, and oldest entries over `max_bytes`.
@@ -348,9 +547,144 @@ mod tests {
         apng.extend_from_slice(&8u32.to_be_bytes());
         apng.extend_from_slice(b"acTL");
         apng.extend_from_slice(&[0u8; 12]);
+        apng.extend_from_slice(b"\0\0\0\0IEND\xaeB`\x82");
         std::fs::write(&path, &apng).unwrap();
         let hit = read_from(&dir, url, None).expect("animated APNG should be returned");
         assert_eq!(hit.bytes, apng);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_cut_short_is_never_written_and_one_already_on_disk_is_discarded() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustycord-art-cache-cut-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "https://cdn.discordapp.com/avatars/1/abc.webp?size=80";
+        let path = dir.join(file_name(url, None));
+        let mut whole = Vec::new();
+        image::RgbaImage::from_fn(64, 64, |x, y| {
+            image::Rgba([x as u8 * 3, y as u8 * 3, 9, 255])
+        })
+        .write_to(
+            &mut std::io::Cursor::new(&mut whole),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let cut = &whole[..whole.len() / 2];
+
+        // A copy cut short by an earlier build is discarded when read, so the picture is fetched again.
+        std::fs::write(&path, cut).unwrap();
+        assert!(read_from(&dir, url, None).is_none());
+        assert!(!path.exists(), "a cut copy must be removed from disk");
+
+        // A body nothing vouches for and cut short is not kept.
+        assert!(!write_to(&dir, url, None, cut, false));
+        assert!(!path.exists());
+        assert!(read_from(&dir, url, None).is_none());
+
+        // A whole one is kept and read back as it was written, with no length beside it.
+        assert!(write_to(&dir, url, None, &whole, false));
+        assert_eq!(read_from(&dir, url, None).map(|hit| hit.bytes), Some(whole));
+        assert!(!length_path_for(&path).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_whole_picture_the_check_misjudges_is_kept_by_its_recorded_length() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustycord-art-cache-length-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "https://i.scdn.co/image/ab67616d00001e02";
+        let path = dir.join(file_name(url, None));
+        // A JPEG without its end marker, which decoders draw whole.
+        let mut jpeg = Vec::new();
+        image::RgbImage::from_fn(48, 48, |x, y| image::Rgb([x as u8 * 5, y as u8 * 5, 7]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        jpeg.truncate(jpeg.len() - 2);
+        assert!(!crate::ui::image_retry::complete(&jpeg));
+
+        assert!(write_to(&dir, url, None, &jpeg, true));
+        assert_eq!(
+            read_from(&dir, url, None).map(|hit| hit.bytes),
+            Some(jpeg.clone())
+        );
+        // Cut short later (a disk full, an earlier build): the length no longer matches and the copy goes.
+        std::fs::write(&path, &jpeg[..jpeg.len() / 2]).unwrap();
+        assert!(read_from(&dir, url, None).is_none());
+        assert!(!path.exists() && !length_path_for(&path).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lottie_still192_round_trips_and_discards_corrupt_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustycord-art-cache-lottie-still-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "https://discord.com/stickers/1234567890.json?passthrough=false";
+        let sidecar = dir.join(lottie_still_file_name(url));
+        assert!(lottie_still_file_name(url).ends_with(".still192.png"));
+        assert_eq!(
+            lottie_still_path_for(&dir.join(file_name(url, None))),
+            sidecar
+        );
+
+        let mut png = Vec::new();
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        // Rejects non-PNG and truncated PNG payloads on write.
+        assert!(!write_lottie_still_to(&dir, url, b"not a png"));
+        assert!(!write_lottie_still_to(&dir, url, &png[..16]));
+        assert!(!sidecar.exists());
+
+        // Valid PNG writes atomically (no leftover .part) and reads back cleanly.
+        assert!(write_lottie_still_to(&dir, url, &png));
+        assert!(sidecar.exists());
+        let hit = read_lottie_still_from(&dir, url).expect("valid still192.png hits");
+        assert_eq!(hit.bytes, png);
+        assert!(!hit.stale);
+        let leftover_parts = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("part"))
+            .count();
+        assert_eq!(leftover_parts, 0);
+
+        // Corrupt header is rejected and deleted for transparent re-render fallback.
+        std::fs::write(&sidecar, b"corrupt-bytes").unwrap();
+        assert!(read_lottie_still_from(&dir, url).is_none());
+        assert!(!sidecar.exists());
+
+        // Truncated PNG (valid header, missing IEND) is also rejected and deleted.
+        std::fs::write(&sidecar, &png[..png.len() - 8]).unwrap();
+        assert!(read_lottie_still_from(&dir, url).is_none());
+        assert!(!sidecar.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

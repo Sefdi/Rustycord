@@ -606,6 +606,16 @@ fn a_pose_dims_the_scrim_by_its_factor_and_keeps_the_colour() {
 }
 
 #[test]
+fn fullscreen_video_layers_exit_without_a_closing_ghost() {
+    assert!(skip_ghost_layer("Name(\"call-fullscreen\")"));
+    assert!(skip_ghost_layer("Name(\"video-fullscreen-layer\")"));
+    assert!(!skip_ghost_layer("Name(\"call-fullscreen-menu\")"));
+    assert!(!skip_ghost_layer("Name(\"video-fullscreen-layer-2\")"));
+    assert!(!skip_ghost_layer("Name(\"lightbox\")"));
+    assert!(!skip_ghost_layer("Name(\"forward-layer\")"));
+}
+
+#[test]
 fn only_the_media_viewer_leaves_without_a_scale() {
     assert!(subtle_layer("Name(\"lightbox\")"));
     assert!(!subtle_layer("Name(\"lightbox-more-menu\")"));
@@ -847,6 +857,45 @@ fn an_animation_in_a_region_marks_only_that_region_active() {
     leave_view();
 }
 
+/// The popped-out call window draws less often than the main one. An open menu there (Pop Out's More menu) read its
+/// entrance between main-window draws; counted against those, it looked unmounted and faded in again: it blinked.
+/// Read under the window's own view, it stays at rest however many main draws pass.
+#[test]
+fn a_menu_in_another_window_keeps_its_entrance_across_main_window_draws() {
+    let (main, popout) = (gpui::EntityId::from(7), gpui::EntityId::from(8));
+    let menu = key(&("popout", "voice-more-menu"));
+    let entrance = || enter(menu, Drive::Css(css(80., Ease::EaseOut).delay(10.)));
+    reset_for_tests();
+    freeze(Some(0.));
+    begin_frame(false);
+    begin_view(main);
+    // The popped-out window opens the menu, then draws it again once it has settled.
+    begin_view(popout);
+    assert_eq!(entrance(), 0.);
+    leave_view();
+    freeze(Some(200.));
+    begin_frame(false);
+    begin_view(main);
+    begin_view(popout);
+    assert_eq!(entrance(), 1.);
+    leave_view();
+    // The main window draws three times (a message comes in) before the popped-out one draws again.
+    for at in [210., 220., 230.] {
+        freeze(Some(at));
+        begin_frame(false);
+        begin_view(main);
+        leave_view();
+    }
+    begin_view(popout);
+    assert_eq!(entrance(), 1.);
+    leave_view();
+    // Without a view of its own, the same read counts against the main window's draws and starts over.
+    freeze(Some(240.));
+    begin_frame(false);
+    begin_frame(false);
+    assert!(entrance() < 1.);
+}
+
 #[test]
 fn the_gap_floor_follows_the_view_being_built() {
     let (a, b) = (gpui::EntityId::from(3), gpui::EntityId::from(4));
@@ -886,4 +935,117 @@ fn unmounted_hover_probes_clear_after_two_frames() {
     begin_frame(false);
     begin_frame(false);
     assert!(!hovered(k));
+}
+
+#[test]
+fn a_popout_entrance_always_drives_the_frame_that_draws_it_at_rest() {
+    reset_for_tests();
+    let region = gpui::EntityId::from(7);
+    freeze(Some(0.));
+    begin_frame(false);
+    // The read is counted for a region that is not where the popout is drawn (a view left over from an earlier
+    // build), and that region then renders and forgets what it asked for.
+    enter_view(region);
+    let opening = popout_pose("entrance", PopKind::Fade, PopSide::Right);
+    assert!(opening.opacity < 1.);
+    begin_view(region);
+    leave_view();
+    // The whole window is still driven, so the next frame comes.
+    assert!(is_active());
+    for at in [16., 33., 50., 66.] {
+        freeze(Some(at));
+        begin_frame(false);
+        let pose = popout_pose("entrance", PopKind::Fade, PopSide::Right);
+        assert!(pose.opacity < 1. && is_active(), "{at}: {}", pose.opacity);
+    }
+    // At rest it is fully opaque and asks for nothing more.
+    freeze(Some(100.));
+    begin_frame(false);
+    assert_eq!(
+        popout_pose("entrance", PopKind::Fade, PopSide::Right).opacity,
+        1.
+    );
+    assert!(!is_active());
+    freeze(None);
+}
+
+#[test]
+fn the_main_view_alone_is_redrawn_for_what_it_alone_draws() {
+    assert_eq!(root_wake(true, false, false, true), RootWake::Main);
+    // Something it prepares for the regions still redraws them all.
+    assert_eq!(root_wake(true, false, true, true), RootWake::Root);
+    assert_eq!(root_wake(true, true, false, true), RootWake::Everywhere);
+    assert_eq!(root_wake(true, false, false, false), RootWake::None);
+    // A frozen clock never asks.
+    assert_eq!(root_wake(false, true, true, true), RootWake::None);
+}
+
+#[test]
+fn typing_dots_ask_for_their_own_view_only() {
+    let view = gpui::EntityId::from(4242u64);
+    begin_view(view);
+    let _ = typing_dot(0, true);
+    with(|motion| {
+        assert!(!motion.active_views.contains(&view));
+        // Not the next tick: the dots hold their look until their next step.
+        assert!(!motion.wants_frame(view));
+        assert!(motion.frame_wait(false, view).is_some());
+    });
+    // A new render of the view forgets what it asked for.
+    begin_view(view);
+    with(|motion| assert!(motion.frame_wait(false, view).is_none()));
+    leave_view();
+}
+
+#[test]
+fn typing_dots_are_drawn_again_only_when_one_of_them_changes() {
+    let view = gpui::EntityId::from(4243u64);
+    // The three dots at `ms`, and the time they ask to be drawn again.
+    let look = |ms: f64| {
+        freeze(Some(ms));
+        begin_view(view);
+        let dots = [
+            typing_dot(0, true),
+            typing_dot(1, true),
+            typing_dot(2, true),
+        ];
+        (dots, with(|motion| motion.local_from[&view]))
+    };
+    let (mut ms, mut frames) = (0., 0);
+    while ms < 2400. {
+        let (dots, again) = look(ms);
+        assert!(again >= ms);
+        // A frame at any time before that would show the same three dots.
+        let mut between = ms + 0.25;
+        while between < again - 1e-6 {
+            assert_eq!(look(between).0, dots, "{between} after {ms}");
+            between += 0.25;
+        }
+        // On a step's edge the clock's rounding can leave the dots a moment short of it.
+        ms = again.max(ms + 0.01);
+        frames += 1;
+    }
+    freeze(None);
+    leave_view();
+    // The dots step every 25 ms for 900 ms of their 1200: about 37 frames, where a 60 Hz display has 72 ticks.
+    assert!(frames <= 100, "{frames}");
+}
+
+#[test]
+fn rows_that_are_not_drawn_ask_for_no_frame() {
+    let view = gpui::EntityId::from(4244u64);
+    begin_view(view);
+    unseen(|| {
+        keep_animating();
+        keep_animating_here();
+        let _ = typing_dot(0, true);
+    });
+    with(|motion| {
+        assert!(!motion.wants_frame(view));
+        assert!(motion.frame_wait(false, view).is_none());
+    });
+    // The reads after it count again.
+    keep_animating();
+    with(|motion| assert!(motion.wants_frame(view)));
+    leave_view();
 }

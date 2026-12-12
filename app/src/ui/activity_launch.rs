@@ -131,16 +131,22 @@ pub(crate) struct Activities {
     pub(super) oauth_title_active: bool,
     /// Application names the shelf has told, for rows of activities running in other channels.
     pub(super) names: std::collections::HashMap<String, String>,
+    /// Each application's bot user as the authorize GET named it (`bot.id`), `None` for an application without one.
+    pub(super) bot_users: std::collections::HashMap<String, Option<Id>>,
     /// The call view painted the stage this frame.
     pub(super) stage_seen: bool,
     /// The whole seconds the panel last showed, so a tick repaints it.
     pub(super) shown_seconds: Option<u64>,
+    /// A one-second repaint of the stage's quest progress is pending.
+    pub(super) quest_refresh_armed: std::cell::Cell<bool>,
     /// The page is in the picture-in-picture window (the call view's stage is not on screen).
     pub(super) pip: bool,
     /// Module 677793: whether the floating Activity PiP audio is muted.
     pub(super) pip_muted: bool,
     /// Module 677793: whether the floating Activity PiP overlay was minimized/hidden by the user.
     pub(super) pip_hidden: bool,
+    /// User minimized an active inline text-channel Activity stage into PiP mode.
+    pub(super) text_stage_minimized: bool,
     /// Capture helper: forces the 40px Activity PiP hover toolbar visible for visual verification.
     #[cfg(feature = "capture")]
     pub(super) pip_controls_pinned: bool,
@@ -263,6 +269,7 @@ pub(crate) fn activity_url(instance: &Instance, ticket: Option<&str>, frame_id: 
     }
     query.push(("frame_id", frame_id.to_owned()));
     query.push(("platform", "desktop".to_owned()));
+    query.push(("discord_shim", "1".to_owned()));
     let query: Vec<String> = query
         .into_iter()
         .map(|(name, value)| format!("{name}={}", percent_encode(&value)))
@@ -272,6 +279,38 @@ pub(crate) fn activity_url(instance: &Instance, ticket: Option<&str>, frame_id: 
         activity_origin(&instance.application_id),
         query.join("&")
     )
+}
+
+/// The `src` of a contextless Main Frame (Quest activities): the query of module 921575 for a `MAIN` surface
+/// (`surface` 0 of module 991690, `sd` of module 165610), then `frame_id`, `platform` and `discord_shim` added by the
+/// frame's iframe (module 358415). A frame has no instance, location or launch of its own: module 921575 names the
+/// instance `example-cl-instance` for every frame.
+pub(crate) fn main_frame_url(app: &str, ticket: Option<&str>, frame_id: &str) -> String {
+    let mut query: Vec<(&str, String)> = vec![
+        ("instance_id", "example-cl-instance".to_owned()),
+        ("platform", "desktop".to_owned()),
+    ];
+    if let Some(ticket) = ticket {
+        query.push(("discord_proxy_ticket", ticket.to_owned()));
+    }
+    query.extend([
+        ("theme", "darker".to_owned()),
+        ("ui_density", "cozy".to_owned()),
+        ("message_display_compact", "false".to_owned()),
+        ("font_scale", "100".to_owned()),
+        ("reduced_motion", "false".to_owned()),
+        ("high_contrast", "false".to_owned()),
+        ("forced_colors", "false".to_owned()),
+        ("underline_links", "false".to_owned()),
+        ("surface", "0".to_owned()),
+        ("frame_id", frame_id.to_owned()),
+        ("discord_shim", "1".to_owned()),
+    ]);
+    let query: Vec<String> = query
+        .into_iter()
+        .map(|(name, value)| format!("{name}={}", percent_encode(&value)))
+        .collect();
+    format!("{}/?{}", activity_origin(app), query.join("&"))
 }
 
 /// The body of `POST /interactions` that runs a `PRIMARY_ENTRY_POINT` command (545152 / 870801).
@@ -309,9 +348,15 @@ pub(crate) fn join_body(session: &str, guild: Option<Id>) -> Value {
     }
 }
 
-/// The body of `POST /applications/{app}/proxy-tickets`.
+/// The body of `POST /applications/{app}/proxy-tickets` (module 730602 `D2`).
+/// Channel-bound activities send `channel_id`; contextless main-frame activities
+/// (`channel == 0`, e.g. Quest activities) omit `channel_id` and send `surface: 0` (`MAIN`).
 pub(crate) fn ticket_body(channel: Id) -> Value {
-    json!({"use_stateless_ticket": true, "channel_id": channel.to_string()})
+    if channel == 0 {
+        json!({"use_stateless_ticket": true, "surface": 0})
+    } else {
+        json!({"use_stateless_ticket": true, "channel_id": channel.to_string()})
+    }
 }
 
 /// The route and body of the leave call.
@@ -353,30 +398,112 @@ fn mark_launched(app: &str) {
     }
 }
 
+fn collection_application(body: &Value, app: &str) -> Option<(ShelfCard, u64, bool)> {
+    for collection in body.as_array().into_iter().flatten() {
+        for item in collection["application_directory_collection_items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let application = &item["application"];
+            if application["id"].as_str() != Some(app) {
+                continue;
+            }
+            let flags = match &application["flags"] {
+                Value::Number(n) => n.as_u64().unwrap_or(0),
+                Value::String(s) => s.parse().unwrap_or(0),
+                _ => 0,
+            };
+            let card = ShelfCard {
+                app_id: app.to_owned(),
+                name: application["name"].as_str().unwrap_or(app).to_owned(),
+                description: application["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                icon: application["icon"].as_str().map(str::to_owned),
+                banner: None,
+                promoted: false,
+                label: 0,
+                requires_age_gate: false,
+            };
+            return Some((
+                card,
+                flags,
+                application["is_verified"].as_bool().unwrap_or(false),
+            ));
+        }
+    }
+    None
+}
+
 impl Root {
+    fn activity_target(&self) -> Option<(Id, Id)> {
+        if let Some(call) = &self.call
+            && (self.activity_shelf.is_some()
+                || self.channel == Some(call.channel)
+                || self.channel.is_none())
+        {
+            return Some((call.guild, call.channel));
+        }
+        self.channel.map(|ch| (self.guild.unwrap_or(0), ch))
+    }
+
     fn shelf_application(&self, app: &str) -> Option<(ShelfCard, u64, bool)> {
         let guild = self
-            .call
-            .as_ref()
-            .map(|call| call.guild)
+            .activity_target()
+            .map(|(g, _)| g)
             .filter(|g| *g != 0);
-        let body = self.fetched.get(&shelf_key(guild))?;
-        let card = parse_shelf(body, chrono::Utc::now())
-            .into_iter()
-            .find(|card| card.app_id == app)?;
-        let application = body["applications"]
-            .as_array()?
-            .iter()
-            .find(|a| a["id"].as_str() == Some(app))?;
-        let flags = match &application["flags"] {
-            Value::Number(n) => n.as_u64().unwrap_or(0),
-            Value::String(s) => s.parse().unwrap_or(0),
-            _ => 0,
-        };
+        for key in [shelf_key(guild), shelf_key(None)] {
+            if let Some(body) = self.fetched.get(&key)
+                && let Some(card) = parse_shelf(body, chrono::Utc::now())
+                    .into_iter()
+                    .find(|card| card.app_id == app)
+                && let Some(application) = body["applications"]
+                    .as_array()
+                    .and_then(|apps| apps.iter().find(|a| a["id"].as_str() == Some(app)))
+            {
+                let flags = match &application["flags"] {
+                    Value::Number(n) => n.as_u64().unwrap_or(0),
+                    Value::String(s) => s.parse().unwrap_or(0),
+                    _ => 0,
+                };
+                return Some((
+                    card,
+                    flags,
+                    application["is_verified"].as_bool().unwrap_or(false),
+                ));
+            }
+        }
+        for key in [
+            super::launcher_home::COLLECTIONS_KEY,
+            super::activity_shelf::MINI_SHELF_COLLECTIONS_KEY,
+        ] {
+            if let Some(body) = self.fetched.get(key)
+                && let Some(found) = collection_application(body, app)
+            {
+                return Some(found);
+            }
+        }
+        let fallback_name = self
+            .activities
+            .names
+            .get(app)
+            .cloned()
+            .unwrap_or_else(|| app.to_owned());
         Some((
-            card,
-            flags,
-            application["is_verified"].as_bool().unwrap_or(false),
+            ShelfCard {
+                app_id: app.to_owned(),
+                name: fallback_name,
+                description: String::new(),
+                icon: None,
+                banner: None,
+                promoted: false,
+                label: 0,
+                requires_age_gate: false,
+            },
+            0,
+            true,
         ))
     }
 
@@ -384,13 +511,13 @@ impl Root {
     pub(super) fn launch_activity(&mut self, app: &str, cx: &mut Context<Self>) {
         tracing::info!(
             in_call = self.call.is_some(),
+            has_channel = self.channel.is_some(),
             launching = self.activities.launching.is_some(),
             "activity card chosen"
         );
-        if self.call.is_none() {
-            // The shelf opens from the call; without one there is no voice channel to start it in.
+        if self.activity_target().is_none() {
             self.activities.dialog = Some(Dialog::Failed {
-                text: "Join a voice channel to start an Activity.".to_owned(),
+                text: "Select a channel or join a voice channel to start an Activity.".to_owned(),
             });
             cx.notify();
             return;
@@ -410,6 +537,67 @@ impl Root {
             return;
         }
         self.launch_after_leave(app, cx);
+    }
+
+    /// Launches a contextless Main Frame activity (modules 787389, 273626, 456006 `launchFrame`,
+    /// 730602 `D2`), used by Quest activities (`PLAY_ACTIVITY` / `ACHIEVEMENT_IN_ACTIVITY`) where
+    /// no voice or text channel is required.
+    pub(super) fn launch_frame_activity(
+        &mut self,
+        app: &str,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(running) = &self.activities.running {
+            if running.application_id == app {
+                self.activities.text_stage_minimized = false;
+                self.activities.pip_hidden = false;
+                cx.notify();
+                return;
+            }
+            self.leave_activity(cx);
+        }
+        let display_name = name
+            .filter(|n| !n.is_empty())
+            .or_else(|| {
+                self.shelf_application(app)
+                    .map(|(card, _, _)| card.name)
+                    .filter(|n| !n.is_empty())
+            })
+            .unwrap_or_else(|| app.to_owned());
+        let launch_id = format!("main:{app}");
+        let instance = Instance {
+            application_id: app.to_owned(),
+            launch_id: launch_id.clone(),
+            composite_instance_id: launch_id.clone(),
+            location_id: String::new(),
+            channel_id: None,
+            guild_id: None,
+            participants: Vec::new(),
+        };
+        self.activities.text_stage_minimized = false;
+        self.activities.pip_hidden = false;
+        self.activities.running = Some(Running {
+            application_id: app.to_owned(),
+            name: display_name,
+            launch_id,
+            location_id: String::new(),
+            channel: 0,
+            guild: 0,
+            instance,
+            ticket: None,
+            url: None,
+            frame_id: frame_id(),
+            started: std::time::Instant::now(),
+        });
+        let _ = self.requests.send(Request::Rest {
+            key: Some(format!("{ACTIVITY_PREFIX}ticket:{app}")),
+            method: reqwest::Method::POST,
+            route: format!("/applications/{app}/proxy-tickets"),
+            body: Some(ticket_body(0)),
+        });
+        self.sync_quest_heartbeats(cx);
+        cx.notify();
     }
 
     /// The age gate, then the first-time notice, then the request.
@@ -451,11 +639,12 @@ impl Root {
 
     /// Join the running instance, or start one.
     fn launch_go(&mut self, app: &str, cx: &mut Context<Self>) {
-        let Some(call) = &self.call else {
+        let Some((guild, channel)) = self.activity_target() else {
             return;
         };
-        let (guild, channel) = (call.guild, call.channel);
         let session = self.stores.session_id.clone().unwrap_or_default();
+        self.activities.text_stage_minimized = false;
+        self.activities.pip_hidden = false;
         self.activities.launching = Some(Launching {
             app: app.to_owned(),
             channel,
@@ -539,6 +728,14 @@ impl Root {
             "ticket" => {
                 let ticket = body["body"]["ticket"].as_str().map(str::to_owned);
                 if body["ok"].as_bool() != Some(true) || ticket.is_none() {
+                    if self
+                        .activities
+                        .running
+                        .as_ref()
+                        .is_some_and(|r| r.application_id == app && r.channel == 0)
+                    {
+                        self.activities.running = None;
+                    }
                     failed(self, "proxy ticket", cx);
                     return true;
                 }
@@ -548,11 +745,15 @@ impl Root {
                     .as_mut()
                     .filter(|running| running.application_id == app)
                 {
-                    running.url = Some(activity_url(
-                        &running.instance,
-                        ticket.as_deref(),
-                        &running.frame_id,
-                    ));
+                    running.url = Some(if running.channel == 0 && running.location_id.is_empty() {
+                        main_frame_url(
+                            &running.application_id,
+                            ticket.as_deref(),
+                            &running.frame_id,
+                        )
+                    } else {
+                        activity_url(&running.instance, ticket.as_deref(), &running.frame_id)
+                    });
                     running.ticket = ticket;
                 }
                 cx.notify();
@@ -626,6 +827,8 @@ impl Root {
                     .map(|(card, _, _)| card.name)
                     .unwrap_or_default();
                 let app = instance.application_id.clone();
+                self.activities.text_stage_minimized = false;
+                self.activities.pip_hidden = false;
                 self.activities.running = Some(Running {
                     application_id: app.clone(),
                     name,
@@ -645,13 +848,16 @@ impl Root {
                     route: format!("/applications/{app}/proxy-tickets"),
                     body: Some(ticket_body(channel)),
                 });
+                self.sync_quest_heartbeats(cx);
             }
             (Some(running), false)
                 if running.launch_id == instance.launch_id
                     && running.application_id == instance.application_id =>
             {
                 // We are no longer listed: the activity closes.
+                let app_id = running.application_id.clone();
                 self.activities.running = None;
+                self.terminate_activity_quest_heartbeats(&app_id);
                 cx.notify();
             }
             (Some(running), true) if running.launch_id == instance.launch_id => {
@@ -670,14 +876,17 @@ impl Root {
             return;
         };
         self.activities.oauth = None;
-        let session = self.stores.session_id.clone().unwrap_or_default();
-        let (route, body) = leave_request(&running, &session);
-        let _ = self.requests.send(Request::Rest {
-            key: Some(format!("{ACTIVITY_PREFIX}leave:{}", running.application_id)),
-            method: reqwest::Method::POST,
-            route,
-            body: Some(body),
-        });
+        self.terminate_activity_quest_heartbeats(&running.application_id);
+        if !running.location_id.is_empty() {
+            let session = self.stores.session_id.clone().unwrap_or_default();
+            let (route, body) = leave_request(&running, &session);
+            let _ = self.requests.send(Request::Rest {
+                key: Some(format!("{ACTIVITY_PREFIX}leave:{}", running.application_id)),
+                method: reqwest::Method::POST,
+                route,
+                body: Some(body),
+            });
+        }
         cx.notify();
     }
 
@@ -703,9 +912,13 @@ impl Root {
         }
     }
 
-    /// The call ended: an open activity is left (`handleRTCConnectionState`).
+    /// The call ended: an open voice-channel activity is left (`handleRTCConnectionState`), while text/DM activities stay open.
     pub(super) fn leave_activity_on_call_end(&mut self, cx: &mut Context<Self>) {
-        self.leave_activity(cx);
+        if let (Some(call), Some(running)) = (self.call.as_ref(), self.activities.running.as_ref())
+            && running.channel == call.channel
+        {
+            self.leave_activity(cx);
+        }
     }
 
     /// The question or notice that is up, if any.
@@ -988,7 +1201,7 @@ mod tests {
         assert!(url.starts_with(
             "https://880.discordsays.com/?instance_id=C1&location_id=LOC&launch_id=L1&"
         ));
-        assert!(url.contains("&discord_proxy_ticket=tk%20en&guild_id=44&channel_id=55&frame_id=frame&platform=desktop"));
+        assert!(url.contains("&discord_proxy_ticket=tk%20en&guild_id=44&channel_id=55&frame_id=frame&platform=desktop&discord_shim=1"));
         assert!(!url.contains("session_id") && !url.contains("token="));
         let bare = activity_url(&instance(), None, "f");
         assert!(!bare.contains("discord_proxy_ticket"));
@@ -1015,6 +1228,10 @@ mod tests {
         assert_eq!(
             ticket_body(55),
             json!({"use_stateless_ticket": true, "channel_id": "55"})
+        );
+        assert_eq!(
+            ticket_body(0),
+            json!({"use_stateless_ticket": true, "surface": 0})
         );
         let running = Running {
             application_id: "880".into(),

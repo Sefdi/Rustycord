@@ -1462,7 +1462,6 @@ fn mention_badge(count: u64) -> gpui::Div {
         format!("{}K+", (count / 1000).min(9))
     };
     div()
-        .ml(px(6.))
         .flex_none()
         .px(px(6.))
         .py(px(3.))
@@ -1812,8 +1811,33 @@ impl Root {
         };
         switcher.selected = Some(next);
         switcher.scroll.scroll_to_item(next);
+        // A result the selection rests on is asked for as a row the pointer rests on (`open_intent`).
+        let target = rows
+            .get(next)
+            .and_then(SwitcherRow::destination)
+            .and_then(|destination| self.switcher_open_target(destination));
+        self.hover_channel(target, true, cx);
         cx.notify();
         true
+    }
+
+    /// The channel a result opens whose newest page its open loads: a text channel, a group, the existing DM of a
+    /// person, or the channel a server opens on.
+    fn switcher_open_target(&self, destination: Destination) -> Option<Id> {
+        match destination {
+            Destination::User(user) => self.dm_channel_of(user),
+            Destination::GroupDm(id) => Some(id),
+            Destination::TextChannel {
+                id,
+                is_thread: false,
+                ..
+            } => Some(id),
+            Destination::Guild(guild) => self.guild_open_target(guild),
+            Destination::TextChannel { .. }
+            | Destination::VoiceChannel { .. }
+            | Destination::GameProfile(_)
+            | Destination::InAppNavigation(_) => None,
+        }
     }
 
     fn choose_switcher_result(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
@@ -2254,7 +2278,16 @@ impl Root {
                     switcher.selected = Some(index);
                     cx.notify();
                 }
+                let target = this.switcher_open_target(destination);
+                this.hover_channel(target, *inside, cx);
             }))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, _, _| {
+                    let target = this.switcher_open_target(destination);
+                    this.press_channel(target);
+                }),
+            )
             .on_click(
                 cx.listener(move |this, _, _, cx| this.choose_switcher_result(Some(index), cx)),
             )
@@ -2284,6 +2317,9 @@ impl Root {
                             .when(unread, |this| this.text_color(color("--text-strong")))
                             .child(name),
                     )
+                    // `renderName` of module 320264: the mention badge comes right after the name, before the
+                    // username, voice states or category.
+                    .children((mentions > 0).then(|| mention_badge(mentions)))
                     .children(username.map(|username| {
                         div()
                             .flex_none()
@@ -2316,7 +2352,6 @@ impl Root {
                     .opacity(0.6)
                     .child(misc)
             }))
-            .children((mentions > 0).then(|| mention_badge(mentions)))
             .into_any_element()
     }
 
@@ -2478,17 +2513,24 @@ impl Root {
                 .into_any_element()
         } else {
             div()
-                .id("switcher-results")
-                .track_scroll(&switcher.scroll)
+                .relative()
                 .h(px(236.))
                 .mr(px(-17.))
-                .pr(px(16.))
                 .mt(px(16.))
                 .mb(px(10.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .children(row_elements)
+                .child(
+                    div()
+                        .id("switcher-results")
+                        .size_full()
+                        .track_scroll(&switcher.scroll)
+                        .pr(px(16.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(row_elements),
+                )
+                // `scroller_a1DYes` (`475825.Ei`, `auto_tqapBM`).
+                .child(super::scrollbar::auto_vertical(switcher.scroll.clone()))
                 .into_any_element()
         };
 
@@ -2508,7 +2550,9 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(super::settings::client_theme::solid(
+                "--background-surface-high",
+            ))
             .shadow(vec![super::shadow_high()])
             .pt(px(8.))
             .pb(px(16.))

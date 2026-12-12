@@ -14,7 +14,7 @@
 //! `2026-05-frontier-tuning` experiment (module 474626) and AV1 through another; those are server-side experiments and
 //! stay out of this table.
 
-use crate::{Error, Result};
+use crate::{Error, Result, VideoCodec};
 
 /// The largest picture a share can send.
 pub const MAX_WIDTH: u32 = 3840;
@@ -229,6 +229,9 @@ pub struct Overrides {
     pub start_bitrate: Option<u32>,
     pub keyframe_interval_ms: Option<u64>,
     pub prevent_frame_drop: bool,
+    /// Use the standalone archival Clips encoder preset (`High` profile, non-low-latency PeakConstrainedVBR with
+    /// 2x peak bitrate and 2-second VBV buffer). Always `false` for live Go Live WebRTC streams.
+    pub clips_preset: bool,
 }
 
 /// One share. Build it with [`Settings::new`] and check it with [`Settings::validate`].
@@ -247,6 +250,8 @@ pub struct Settings {
     /// What the stream says it sends at most (`maxResolution` of the stream parameters): the preset's
     /// [`preset_box`], or `None` for the source's own size (`type: "source"`, 0 x 0).
     pub max_resolution: Option<(u32, u32)>,
+    /// Initial video codec for encoding (`VideoCodec::H264` by default; switched live when the SFU selects H.265/AV1).
+    pub codec: VideoCodec,
     pub overrides: Overrides,
 }
 
@@ -270,6 +275,7 @@ impl Settings {
             cursor,
             audio,
             max_resolution: preset_box(resolution),
+            codec: VideoCodec::H264,
             overrides: Overrides::default(),
         })
     }
@@ -296,6 +302,7 @@ impl Settings {
             cursor,
             audio,
             max_resolution: preset_box(resolution),
+            codec: VideoCodec::H264,
             overrides: Overrides::default(),
         })
     }
@@ -534,6 +541,7 @@ mod tests {
             cursor: true,
             audio: true,
             max_resolution: Some((1280, 720)),
+            codec: VideoCodec::H264,
             overrides: Overrides::default(),
         };
         good.validate().unwrap();
@@ -638,6 +646,7 @@ mod tests {
             start_bitrate: Some(12_000_000),
             keyframe_interval_ms: Some(1000),
             prevent_frame_drop: true,
+            ..Overrides::default()
         };
         settings.validate().unwrap();
         assert_eq!(settings.effective_min_bitrate(), 250_000);

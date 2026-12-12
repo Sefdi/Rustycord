@@ -173,6 +173,41 @@ and `--no-register` still override it, and shortcuts or keys the new record no l
 window does the same, with its desktop checkbox starting as the install chose. A hash mismatch, a wrong size, another host, a
 downgrade or an equal version are refused and the file is deleted. A portable folder or a development build never updates.
 
+### At launch
+
+An install also updates while it starts, before the main window opens (`app/src/updater/launch.rs`), as the official
+host's splash does:
+
+- A setup the hourly check staged in an earlier session is installed before any window. Its note `update\staged.json`
+  survives the restart; the file is found by its version (never by a path in the note), checked again from disk
+  (digest and release signature) and run with the same arguments as the button. A file that fails is deleted, never
+  run. No session or cache is started; the splash shows "Installing updates…".
+- Otherwise the release feed is asked with 1.5 s allowed from the start of the process (the official host has no short
+  deadline: `DESKTOP_TTI_UPDATE_CHECK_DEADLINE_MS` defaults to 0). No answer, a failure or nothing newer opens the main
+  window normally and leaves the hourly check as it was. An offered update downloads and verifies behind the update
+  splash (300 x 350, "Downloading update 1 of 1…" with its bar, then "Installing update 1 of 1…"); the setup is started
+  and the app quits. If the download fails, the main window opens and the hourly check tries again later; if the
+  setup does not start, or the start stopped waiting while the download ran, the verified update stays behind the
+  button. A stored login's session, started beside the check, stays connected behind the splash and goes to the main
+  window if it opens after all; quitting for the setup stops it.
+- Once a setup is started the splash stays until the setup closes it (it posts `WM_CLOSE` once it has checked
+  itself), 5 s at most, so the setup's own check is not a blank wait; the files are replaced after the app has quit,
+  with nothing on screen. Started minimized there is no splash and the app quits at once.
+- A version is tried once from a given version (`update\attempt.json`): if the app comes back still at the old version,
+  the update waits behind the title bar's button and the log says why. Capture runs, debug builds, portable or
+  development copies and a process without the single-instance claim never update at launch; a later launch while the
+  splash shows brings the splash forward, and a link it carried opens when the main window does.
+- The setup starts the new version with no arguments, so the launch's own (`--start-minimized`, `--start-inactive`, a
+  `discord://` link) are left in `update\relaunch.json` with the versions the install goes from and to. The new
+  version takes the note once at its first start (deleted whatever it says), only when it was written for that
+  version by an older version, within 10 minutes; a link is checked again. A start at boot that updates therefore
+  still opens minimized.
+- `--update-splash <checking|downloading|installing|launching>` in a capture build shows the splash in one state for
+  a capture (`tests/parity/update-splash.json`), with no updater behind it.
+- `RUSTYCORD_SCRIPTED_LAUNCH_UPDATE` in a capture build plays a download in the splash, then opens the main window;
+  nothing is checked or installed; `RUSTYCORD_SCRIPTED_LAUNCH_UPDATE=handover` starts as if a staged setup had just
+  been started (the splash holds, then the app quits; nothing runs).
+
 Open on startup writes the per-user `Run` value `rustycord` under `HKCU\Software\Microsoft\Windows\CurrentVersion`
 (`"<exe>" --start-inactive [--start-minimized]`). The uninstaller does not remove it: after an uninstall it points at a
 file that is gone and Windows ignores it. The app rewrites its path at each launch only when the value already exists.
@@ -181,9 +216,10 @@ file that is gone and Windows ignores it. The app rewrites its path at each laun
 
 `cargo xtask package-linux` builds the release on Linux and writes to `rustycord-dist/linux` (`rustycord-dist/nightly/linux` with `--channel nightly`, stamped as the Windows nightly is). The source checks are the Windows package's. Every artifact is the same build and carries the same desktop entry, `packaging/linux/rustycord.desktop`, which also makes Rustycord the handler of `discord://` links.
 
+- **Everything** (`--release`): `--arch` and `--appimage` together. Each run ends with a `SHA256SUMS` file in the output folder for the files it made (`sha256sum -c SHA256SUMS` checks them).
 - **Tarball** (always): `rustycord-<version>-x86_64-linux.tar.gz`, a folder with `rustycord`, `app/assets` beside it, the icon, the desktop entry, the licence and `install.sh`, which adds the folder to the user's menu.
 - **Arch package** (`--arch`): `rustycord-<version>-1-x86_64.pkg.tar.zst`, made by makepkg from `packaging/arch/PKGBUILD` in its prebuilt mode (`RUSTYCORD_PREBUILT` names the tarball's folder, `RUSTYCORD_PKGVER` its version; a nightly's `-` becomes `.`). It installs the program to `/usr/lib/rustycord` with a `/usr/bin/rustycord` link, the desktop entry, the icons and the licence, and depends on the GStreamer, PipeWire and portal packages the Linux features need. Without makepkg on `PATH` the command to run is printed instead.
 - **From source**: the same PKGBUILD, without those variables, builds a branch of the repository with the pinned, patched Zed checkout (`RUSTYCORD_REPO`, `RUSTYCORD_BRANCH`), incrementally across runs. It is the one to publish to the AUR.
-- **AppImage** (`--appimage`): `rustycord-<version>-x86_64.AppImage` and `.zsync`, made with [Anylinux](https://github.com/pkgforge-dev/Anylinux-AppImages)'s `quick-sharun` in Anylinux's Arch container (`ghcr.io/pkgforge-dev/archlinux`, through podman or docker). `packaging/appimage/get-dependencies.sh` installs the libraries Rustycord loads and Anylinux's debloated Mesa there (its drivers need no LLVM and work on older kernels; the tools are pinned by commit and checksum), then `make-appimage.sh` bundles them: sharun carries every library the app loads, glibc, Vulkan and VA-API drivers, GStreamer plugins, PipeWire and PulseAudio's clients included, so it runs on any distribution, and the uruntime falls back to namespaces, then to extracting, where FUSE is missing. `RUSTYCORD_APPIMAGE_CONTAINER` names the engine, or `none` to run the scripts directly in a CI job already in that container.
+- **AppImage** (`--appimage`): `rustycord-<version>-x86_64.AppImage` and `.zsync`, made with [Anylinux](https://github.com/pkgforge-dev/Anylinux-AppImages)'s `quick-sharun` in Anylinux's Arch container (`ghcr.io/pkgforge-dev/archlinux`, through podman or docker). `packaging/appimage/get-dependencies.sh` installs the libraries rustycord loads and Anylinux's debloated Mesa there (its drivers need no LLVM and work on older kernels; the tools are pinned by commit and checksum), then `make-appimage.sh` bundles them: sharun carries every library the app loads, glibc, Vulkan and VA-API drivers, GStreamer plugins, PipeWire and PulseAudio's clients included, so it runs on any distribution, and the uruntime falls back to namespaces, then to extracting, where FUSE is missing. `RUSTYCORD_APPIMAGE_CONTAINER` names the engine, or `none` to run the scripts directly in a CI job already in that container.
 
 The AppImage updates itself through the app's own updater, as the Windows setup does: Settings > Updates, the hourly check on the channel's release (`latest`, or `nightly` for a tester build) of the updater's repository (`RUSTYCORD_UPDATE_REPOSITORY`, else the workspace's), and the title bar's green button. A copy started from an AppImage (`$APPIMAGE`) takes the release's `rustycord-<version>-x86_64.AppImage` with its `.zsync` and `.manifest`. The manifest is the AppImage's update manifest, signed with the release key as the setup's is (`cargo xtask package-linux --appimage` needs that key, `RUSTYCORD_RELEASE_KEYS` or `~/rustycord-release-keys`), and it is checked first: version, name, size and SHA-256. Then only the blocks the running AppImage lacks are downloaded by range (zsync), each checked, into the data folder's `update` folder, and the whole file is checked against the manifest. The button puts it in place of the AppImage (copied beside it and renamed over it) and starts it once the running copy has quit. Nothing outside the app is needed. The AppImage also carries `gh-releases-zsync|<owner>|<repo>|<tag>|rustycord-*-x86_64.AppImage.zsync`, so AppImage managers (AM, Gear Lever) can update it too. Publishing an AppImage release is attaching the AppImage, its `.zsync` and its `.manifest` to the same GitHub release as the Windows setup, without renaming them. Other Linux copies (the tarball, the Arch package, a source build) show that their package updates them.

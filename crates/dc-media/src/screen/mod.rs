@@ -7,10 +7,14 @@
 //! PipeWire stream, encoded with openh264. Other platforms compile to stubs that return
 //! [`crate::Error::Unsupported`].
 
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+mod app_audio;
 pub mod audio;
 #[cfg(target_os = "linux")]
 mod audio_linux;
 mod settings;
+#[cfg(windows)]
+mod soundshare;
 mod sources;
 
 #[cfg(windows)]
@@ -19,11 +23,7 @@ mod capture;
 #[path = "capture_linux.rs"]
 mod capture;
 #[cfg(windows)]
-mod desktop_cursor;
-#[cfg(windows)]
-mod desktop_duplication;
-#[cfg(windows)]
-mod desktop_gdi;
+mod duplication;
 #[cfg(windows)]
 mod enumerate;
 #[cfg(target_os = "linux")]
@@ -37,6 +37,7 @@ mod worker;
 use crate::convert::{PixelOrder, Raw, downscale_rgba};
 use crate::{Error, Picture, Result};
 
+pub use app_audio::{EmbeddedProcess, Lane as AppAudio};
 pub use audio::{
     AudioApplication, AudioCapture, AudioChunk, AudioMode, AudioSelection, CHOOSES_APPLICATIONS,
     audio_applications, describe_application, set_audio_selection,
@@ -179,8 +180,13 @@ impl Worker {
 
     pub fn set_bitrate(&self, _bitrate: u32) {}
     pub fn hold(&self, _held: bool) {}
+    pub fn drop_every(&self, _interval: Option<u32>) {}
     pub fn force_keyframe(&self) {}
     pub fn set_local_sink(&self, _sink: Option<LocalSink>) {}
+    pub fn set_local_preview_enabled(&self, _enabled: bool) {}
+    pub fn local_bt709_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+    }
     pub fn take_preview(&self) -> Option<Picture> {
         None
     }
@@ -195,6 +201,12 @@ impl Worker {
     }
     pub fn captured(&self) -> u64 {
         0
+    }
+    pub fn hdr_frames(&self) -> u64 {
+        0
+    }
+    pub fn hdr_capable(&self) -> bool {
+        false
     }
     pub fn encoded(&self) -> u64 {
         0
@@ -226,8 +238,9 @@ mod tests {
         }
         let small = thumbnail_from(&bgra, 4, 2, 2, 2).unwrap();
         assert_eq!((small.width, small.height), (2, 1));
-        assert_eq!(&small.data[..4], &[0, 0, 255, 255]);
-        assert_eq!(&small.data[4..8], &[255, 0, 0, 255]);
+        let small_bytes = small.cpu_bytes().unwrap();
+        assert_eq!(&small_bytes[..4], &[0, 0, 255, 255]);
+        assert_eq!(&small_bytes[4..8], &[255, 0, 0, 255]);
         let same = thumbnail_from(&bgra, 4, 2, 100, 100).unwrap();
         assert_eq!((same.width, same.height), (4, 2));
     }

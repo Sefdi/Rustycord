@@ -1,4 +1,5 @@
 //! Member channel browser: 624186, 406997, 543465 and 816662.
+pub(super) mod customize;
 mod preview;
 use super::{Root, color, editor_style, icon};
 use crate::ui::motion::Transitions as _;
@@ -7,6 +8,7 @@ use crate::{
     net::Request,
     parity::Parity,
 };
+pub(in crate::ui) use customize::Section;
 use dc_state::{Channel, ChannelKind, Guild, Id, permissions};
 use gpui::{
     AnyElement, Context, Entity, Focusable, FontWeight, IntoElement, ScrollHandle, SharedString,
@@ -35,6 +37,13 @@ pub(super) struct Browser {
     preview_width: f32,
     resize_from: Option<(f32, f32)>,
     action_focus: BTreeMap<Id, gpui::FocusHandle>,
+    /// The tab of Channels & Roles (`nb`'s `selectedSection`).
+    pub(super) section: Section,
+    /// `nf`'s `o`: the options picked on this visit, per prompt, for the help line.
+    picked: BTreeMap<Id, Vec<Id>>,
+    /// `nf`'s `s`: prompts whose last answer was refused removal (the asterisk is underlined).
+    refused: std::collections::BTreeSet<Id>,
+    customize_scroll: ScrollHandle,
 }
 
 fn has_prompts(guild: &Guild) -> bool {
@@ -50,6 +59,42 @@ fn label(guild: &Guild) -> &'static str {
     } else {
         dc_intl::tr("Browse Channels")
     }
+}
+
+/// `nv`: the page header, the channel list icon and the page's name.
+fn browser_header(guild: &Guild) -> gpui::Div {
+    div()
+        .parity_below("browser-header", 1.)
+        .h(px(50.))
+        .flex_none()
+        .relative()
+        .pt(px(1.))
+        // `.header_xTP3zy` (`container_ybUK7Z`): a 1px `--app-frame-border` top border over the page's background.
+        .child(super::settings::client_theme::frame_border_overlay(
+            super::settings::client_theme::BorderOver::Painted,
+        ))
+        .px(px(20.))
+        .border_b_1()
+        .border_color(color("--border-subtle"))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .size(px(32.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon("channel_browse", 20., "--icon-muted")),
+        )
+        .child(
+            div()
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-strong"))
+                .child(label(guild)),
+        )
 }
 
 fn follows(flags: u64) -> bool {
@@ -77,7 +122,10 @@ fn follow_flags(flags: u64, on: bool) -> u64 {
     }
 }
 
-fn legacy_selection(guild: &Guild, settings: &dc_state::guild_settings::GuildSettings) -> bool {
+pub(super) fn legacy_selection(
+    guild: &Guild,
+    settings: &dc_state::guild_settings::GuildSettings,
+) -> bool {
     settings.flags & OPT_IN_GUILD == 0
         && guild.my_flags & 2 == 0
         && !settings
@@ -164,6 +212,68 @@ pub(super) fn sidebar_channel_visible(
         return false;
     }
     me.is_none_or(|me| permissions::can_in_channel(guild, channel, me, permissions::VIEW_CHANNEL))
+}
+
+/// Whether a channel of a collapsed category keeps its row (`eA.computeState` of module 791513, render level 4 against
+/// 3). It stays when it is open, holds the call or has a mention (`attention`), or lists threads (its unread joined
+/// ones). Otherwise it leaves when it or its category is muted, when it is a voice, Stage or store channel, and when
+/// it is a readable channel (`ig` of module 95701) with nothing unread.
+pub(super) fn collapsed_category_keeps(
+    kind: ChannelKind,
+    attention: bool,
+    lists_threads: bool,
+    muted: bool,
+    category_muted: bool,
+    unread: bool,
+) -> bool {
+    if attention || lists_threads {
+        return true;
+    }
+    let readable = matches!(
+        kind,
+        ChannelKind::Text | ChannelKind::Other(5 | 14 | 15 | 16)
+    ) || kind.is_guild_app();
+    let vocal_or_store = matches!(
+        kind,
+        ChannelKind::Voice | ChannelKind::Other(13) | ChannelKind::Other(6)
+    );
+    !(muted || category_muted || vocal_or_store || (readable && !unread))
+}
+
+/// Whether the channel is pinned to the top of the list (`FAVORITED`, the `favoritesCategory` of module 791513).
+pub(super) fn sidebar_pinned(stores: &dc_state::Stores, guild: Id, channel: Id) -> bool {
+    stores.guild_settings.channel(guild, channel).flags & FAVORITE != 0
+}
+
+/// Whether the channel's own category is collapsed and hides it ([`collapsed_category_keeps`]). Pinned channels sit
+/// outside their category. `attention` and `lists_threads` are asked only for a channel of a collapsed category.
+pub(super) fn collapse_hides(
+    stores: &dc_state::Stores,
+    guild: &Guild,
+    channel: &Channel,
+    attention: impl FnOnce() -> bool,
+    lists_threads: impl FnOnce() -> bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Some(category) = channel.parent_id else {
+        return false;
+    };
+    if channel.kind == ChannelKind::Category
+        || sidebar_pinned(stores, guild.id, channel.id)
+        || !stores.guild_settings.channel(guild.id, category).collapsed
+    {
+        return false;
+    }
+    let muted = |id| stores.guild_settings.channel_muted(guild.id, id, now);
+    let unread_kept = collapsed_category_keeps(
+        channel.kind,
+        false,
+        false,
+        muted(channel.id),
+        muted(category),
+        stores.is_unread(channel.id),
+    );
+    !(unread_kept || attention() || lists_threads())
 }
 
 /// Whether `channel_id` is an accessible non-category guild channel or thread that may be selected or opened.
@@ -337,6 +447,23 @@ impl Root {
             })
     }
 
+    /// Whether the channel is pinned to the top of the list (`FAVORITED`, the `favoritesCategory` of module 791513).
+    pub(in crate::ui) fn sidebar_pinned(&self, guild: Id, channel: Id) -> bool {
+        sidebar_pinned(&self.stores, guild, channel)
+    }
+
+    /// Whether the channel's own category is collapsed and hides it ([`collapse_hides`]).
+    pub(in crate::ui) fn sidebar_collapse_hides(&self, guild: &Guild, channel: &Channel) -> bool {
+        collapse_hides(
+            &self.stores,
+            guild,
+            channel,
+            || self.sidebar_channel_attention(guild, channel),
+            || !self.sidebar_threads_in(guild, channel.id).is_empty(),
+            chrono::Utc::now(),
+        )
+    }
+
     /// Whether the sidebar lists the channel at all (modules 808728 and 791513).
     pub(super) fn sidebar_can_view(&self, guild: &Guild, channel: &Channel) -> bool {
         sidebar_channel_visible(
@@ -426,7 +553,15 @@ impl Root {
         }
     }
 
+    /// The sidebar's Channels & Roles row: `CUSTOMIZE_COMMUNITY` when the server has prompts, `CHANNEL_BROWSER`
+    /// otherwise (`h` of the row in module 616740); both open `nb` on its matching tab.
     pub(super) fn open_channel_browser(&mut self, cx: &mut Context<Self>) {
+        self.open_channels_and_roles(Section::Customize, cx);
+    }
+
+    /// Channels & Roles on `section` (`selectedSection` of the route; Customize falls back to Browse Channels
+    /// without prompts).
+    pub(super) fn open_channels_and_roles(&mut self, section: Section, cx: &mut Context<Self>) {
         if !self.has_channel_browser() {
             return;
         }
@@ -442,8 +577,14 @@ impl Root {
         self.guild_guide_open = false;
         self.channel_browser_open = true;
         self.member_view = None;
+        // Another route: the onboarding flow (`GUILD_ONBOARDING`) is left.
+        self.onboarding_flow = None;
         self.dismiss_browser_content(NEW_BADGE);
         self.prepare_channel_browser(cx);
+        let prompts = self.current_guild().is_some_and(has_prompts);
+        if let Some(browser) = self.channel_browser.as_mut() {
+            browser.section = if prompts { section } else { Section::Browse };
+        }
         cx.notify();
     }
 
@@ -464,9 +605,9 @@ impl Root {
                 style.size = 16.;
                 style.line_height = 20.;
                 style.font.weight = FontWeight(400.);
-                style.text = super::hsla("--input-text-default");
-                style.caret = super::hsla("--input-text-default");
-                style.placeholder = super::hsla("--input-placeholder-text-default");
+                style.text = "--input-text-default".into();
+                style.caret = "--input-text-default".into();
+                style.placeholder = "--input-placeholder-text-default".into();
                 let mut editor = Editor::new(style, cx);
                 editor.set_placeholder(dc_intl::tr("Search Channels").into());
                 editor.set_reports_all_edits(true);
@@ -501,6 +642,14 @@ impl Root {
                     .map_or(480., |width| (width as f32).clamp(450., 600.)),
                 resize_from: None,
                 action_focus: BTreeMap::new(),
+                section: if self.current_guild().is_some_and(has_prompts) {
+                    Section::Customize
+                } else {
+                    Section::Browse
+                },
+                picked: BTreeMap::new(),
+                refused: Default::default(),
+                customize_scroll: ScrollHandle::new(),
             });
         }
         if !self.stores.content_dismissed(INTRO) {
@@ -531,13 +680,7 @@ impl Root {
                     .unwrap_or_default(),
             )
         }) {
-            let key = format!("{ONBOARDING}{guild}");
-            if self.requested.insert(key.clone()) {
-                let _ = self.requests.send(Request::Fetch {
-                    key,
-                    route: format!("/guilds/{guild}/onboarding"),
-                });
-            }
+            self.fetch_onboarding_prompts(guild);
         }
     }
 
@@ -1030,10 +1173,10 @@ impl Root {
                             .font_weight(FontWeight(500.))
                             .text_color(color("--black"))
                             .flex()
-                            .hidden()
-                            .when(focused, |button| button.flex())
+                            .invisible()
+                            .when(focused, |button| button.visible())
                             .when_some(focus.clone(), |button, focus| button.track_focus(&focus))
-                            .group_hover(group, |style| style.flex())
+                            .group_hover(group, |style| style.visible())
                             .items_center()
                             .justify_center()
                             .child(action)
@@ -1097,6 +1240,21 @@ impl Root {
             return div().into_any_element();
         };
         let guild_id = guild.id;
+        // `nb`: with prompts, the tab bar sits under the header and the Customize tab replaces the list.
+        let tabs = has_prompts(guild).then(|| self.channels_roles_tabs(guild, browser.section, cx));
+        if tabs.is_some() && browser.section == Section::Customize {
+            return div()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(color("--background-base-lower"))
+                .child(browser_header(guild))
+                .children(tabs)
+                .child(self.customize_tab(guild, window, cx))
+                .into_any_element();
+        }
         let mut groups: Vec<(Option<&Channel>, Vec<&Channel>)> = vec![(None, Vec::new())];
         for channel in guild.sidebar_rows() {
             if channel.kind == ChannelKind::Category {
@@ -1119,9 +1277,6 @@ impl Root {
         let mut list = div().px(px(8.)).pb(px(4.)).flex().flex_col();
         if !self.stores.content_dismissed(INTRO) {
             list = list.child(self.browser_intro(cx));
-        }
-        if let Some(connections) = self.onboarding_connections_section(guild_id, cx) {
-            list = list.child(connections);
         }
         let mut first_heading = true;
         let mut first_row = true;
@@ -1219,34 +1374,8 @@ impl Root {
             .flex()
             .flex_col()
             .bg(color("--background-base-lower"))
-            .child(
-                div()
-                    .parity_below("browser-header", 1.)
-                    .h(px(50.))
-                    .flex_none()
-                    .px(px(20.))
-                    .border_b_1()
-                    .border_color(color("--border-subtle"))
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .size(px(32.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("channel_browse", 20., "--icon-muted")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .line_height(px(20.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--text-strong"))
-                            .child(label(guild)),
-                    ),
-            )
+            .child(browser_header(guild))
+            .children(tabs)
             .child(
                 div()
                     .flex_1()
@@ -1582,5 +1711,197 @@ mod tests {
             pick_default_guild_channel(&hidden_only, me, None, false),
             None
         );
+    }
+
+    /// A snowflake for `ms_ago` milliseconds before now.
+    fn snowflake_ago(ms_ago: i64) -> u64 {
+        ((chrono::Utc::now().timestamp_millis() - ms_ago - 1_420_070_400_000) as u64) << 22
+    }
+
+    /// The threads the list shows under `parent` with nothing open, from the same parts as `Root::sidebar_threads_in`.
+    fn listed_threads(stores: &dc_state::Stores, guild: &Guild, parent: Id) -> Vec<u64> {
+        use dc_state::thread_list::{Query, Standing, sidebar_threads};
+        let now = chrono::Utc::now();
+        let row = guild.channels.iter().find(|row| row.id == parent).unwrap();
+        let collapsed = row
+            .parent_id
+            .is_some_and(|category| stores.guild_settings.channel(guild.id, category).collapsed);
+        let source = super::super::threads::sidebar_thread_source(
+            sidebar_pinned(stores, guild.id, parent),
+            false,
+            collapsed,
+            stores.guild_settings.channel_muted(guild.id, parent, now),
+        );
+        sidebar_threads(&Query {
+            threads: &guild.threads,
+            parent,
+            source,
+            selected_thread: None,
+            parent_selected: false,
+            hide_muted: false,
+            standing: |thread: &dc_state::Thread| Standing {
+                has_unread: stores.is_unread(thread.id),
+                mentions: stores.read_states.mentions(thread.id),
+                in_voice: false,
+            },
+            now,
+        })
+    }
+
+    /// A community with many categories, two of them collapsed (one also muted), forum channels with joined threads,
+    /// a pinned forum, and permission overwrites on a channel; "Show all channels" is on (no opt-in flag).
+    fn collapsed_guild() -> dc_state::Stores {
+        let new = snowflake_ago(60_000).to_string();
+        let old = snowflake_ago(3_600_000).to_string();
+        let channel = |id: &str, kind: u64, parent: &str, last: &str| {
+            json!({"id": id, "type": kind, "name": format!("c{id}"), "parent_id": parent,
+                "position": id.parse::<u64>().unwrap(), "last_message_id": last})
+        };
+        let mut channels = vec![
+            json!({"id": "10", "type": 4, "name": "forum-gtid", "position": 1}),
+            json!({"id": "20", "type": 4, "name": "open", "position": 2}),
+            json!({"id": "30", "type": 4, "name": "muted", "position": 3}),
+            channel("11", 0, "10", &new),
+            channel("12", 0, "10", &old),
+            channel("13", 15, "10", &new),
+            channel("14", 0, "10", &new),
+            json!({"id": "15", "type": 2, "name": "voice", "parent_id": "10", "position": 15}),
+            channel("16", 15, "10", &old),
+            channel("17", 15, "10", &old),
+            channel("18", 5, "10", &old),
+            channel("21", 0, "20", &old),
+            channel("31", 0, "30", &new),
+        ];
+        // Members may not see channel 19; the list leaves it out on permissions, before any collapse rule.
+        let mut hidden = channel("19", 0, "10", &new);
+        hidden["permission_overwrites"] =
+            json!([{"id": "100", "type": 0, "allow": "0", "deny": "1024"}]);
+        channels.push(hidden);
+        // Old messages read up to `old`; the threads were joined a minute ago and stay active for a day.
+        let read = [
+            "11", "12", "13", "14", "16", "17", "18", "19", "21", "31", "161", "171",
+        ]
+        .map(|id| json!({"id": id, "last_message_id": old}));
+        let thread = |id: &str, parent: &str, last: &str| {
+            json!({"id": id, "type": 11, "parent_id": parent, "name": format!("t{id}"),
+                "last_message_id": last, "thread_metadata": {"archived": false,
+                "auto_archive_duration": 1440}, "member": {"flags": 1,
+                "join_timestamp": chrono::Utc::now().to_rfc3339()}})
+        };
+        let mut stores = dc_state::Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({"user": {"id": "3", "username": "me"}, "users": [],
+                "guilds": [{"id": "100", "name": "fixture", "features": ["COMMUNITY"],
+                    "roles": [{"id": "100", "name": "@everyone", "permissions": "1024"}],
+                    "channels": channels,
+                    "threads": [thread("161", "16", &new), thread("171", "17", &old)]}],
+                "read_state": {"entries": read},
+                "user_guild_settings": {"entries": [{"guild_id": "100",
+                    "channel_overrides": [
+                    {"channel_id": "10", "collapsed": true, "flags": OPT_IN},
+                    {"channel_id": "30", "collapsed": true, "muted": true, "flags": OPT_IN},
+                    {"channel_id": "20", "flags": OPT_IN},
+                    {"channel_id": "14", "muted": true},
+                    {"channel_id": "17", "flags": FAVORITE}]}]}}),
+        );
+        stores
+    }
+
+    #[test]
+    fn a_collapsed_category_keeps_unread_channels_and_those_listing_unread_threads() {
+        let stores = collapsed_guild();
+        let guild = &stores.guilds[0];
+        let now = chrono::Utc::now();
+        let hides = |id: Id, attention: bool| {
+            let channel = guild.channels.iter().find(|row| row.id == id).unwrap();
+            collapse_hides(
+                &stores,
+                guild,
+                channel,
+                || attention,
+                || !listed_threads(&stores, guild, id).is_empty(),
+                now,
+            )
+        };
+        let visible = |id: Id| {
+            let channel = guild.channels.iter().find(|row| row.id == id).unwrap();
+            sidebar_channel_visible(guild, channel, stores.me(), None)
+        };
+        assert!(visible(11) && visible(13) && !visible(19));
+        // Unread text and forum channels stay under the collapsed header.
+        assert!(!hides(11, false));
+        assert!(!hides(13, false));
+        // A read forum stays while it lists one of its joined unread threads.
+        assert_eq!(listed_threads(&stores, guild, 16), vec![161]);
+        assert!(!hides(16, false));
+        // Read, muted and voice channels leave, as does everything under a muted collapsed category.
+        assert!(hides(12, false));
+        assert!(hides(14, false));
+        assert!(hides(15, false));
+        assert!(hides(31, false));
+        // An open or mentioned channel stays whatever its state.
+        assert!(!hides(18, true));
+        assert!(!hides(31, true));
+        // Categories and channels of an open category are never hidden by a collapse.
+        assert!(!hides(10, false));
+        assert!(!hides(21, false));
+        // A pinned channel is outside its collapsed category and lists its read but active threads.
+        assert!(!hides(17, false));
+        assert_eq!(listed_threads(&stores, guild, 17), vec![171]);
+    }
+
+    #[test]
+    fn the_collapsed_category_rule_follows_the_render_levels() {
+        // (kind, muted, category muted, unread) -> kept without attention or threads.
+        let text = ChannelKind::Text;
+        let forum = ChannelKind::Other(15);
+        assert!(collapsed_category_keeps(
+            text, false, false, false, false, true
+        ));
+        assert!(!collapsed_category_keeps(
+            text, false, false, false, false, false
+        ));
+        assert!(collapsed_category_keeps(
+            forum, false, false, false, false, true
+        ));
+        assert!(!collapsed_category_keeps(
+            forum, false, false, false, false, false
+        ));
+        assert!(!collapsed_category_keeps(
+            text, false, false, true, false, true
+        ));
+        assert!(!collapsed_category_keeps(
+            text, false, false, false, true, true
+        ));
+        for vocal_or_store in [
+            ChannelKind::Voice,
+            ChannelKind::Other(13),
+            ChannelKind::Other(6),
+        ] {
+            assert!(!collapsed_category_keeps(
+                vocal_or_store,
+                false,
+                false,
+                false,
+                false,
+                true
+            ));
+            assert!(collapsed_category_keeps(
+                vocal_or_store,
+                true,
+                false,
+                false,
+                false,
+                false
+            ));
+        }
+        // Attention and listed threads win over mute and read state.
+        assert!(collapsed_category_keeps(
+            text, true, false, true, true, false
+        ));
+        assert!(collapsed_category_keeps(
+            forum, false, true, true, true, false
+        ));
     }
 }

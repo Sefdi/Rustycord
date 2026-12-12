@@ -143,6 +143,9 @@ fn vulkan_encodes() -> bool {
 
 impl Encoder {
     pub(super) fn new_with_gop(config: Config, gop_override: Option<u32>) -> Result<Self> {
+        if config.codec != crate::VideoCodec::H264 {
+            return Err(Error::Unsupported("hardware H.265/AV1 GStreamer encoder"));
+        }
         gst::init().map_err(|_| Error::unavailable("GStreamer is unavailable"))?;
         let gop = gop_override.unwrap_or_else(|| config.gop()).max(1);
         let chosen = std::env::var("RUSTYCORD_H264_ENCODER").ok();
@@ -197,6 +200,7 @@ impl Encoder {
         let profile = match config.profile {
             Profile::Baseline => "constrained-baseline",
             Profile::Main => "main",
+            Profile::High => "high",
         };
         let profiles =
             gst::List::new([profile, "constrained-baseline", "baseline", "main", "high"]);
@@ -377,6 +381,7 @@ mod tests {
             return;
         }
         let config = Config {
+            codec: crate::VideoCodec::H264,
             width: 320,
             height: 240,
             fps: 30,

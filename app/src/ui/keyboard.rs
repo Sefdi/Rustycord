@@ -28,7 +28,8 @@ pub(super) use focus::State;
 pub(super) use grid::{first as grid_first, reveal_row, step as grid_step};
 pub(super) use layers::{Layer, outside};
 pub(super) use stops::{
-    Nav, Stops, focusable, hollow_ring, inset_ring_when_focused, ring_when_focused, tab_stop,
+    Nav, Stops, focusable, hollow_ring, inset_ring_when_focused, keyboard_mode_on,
+    ring_when_focused, tab_stop,
 };
 
 /// One action of the official table (`IWg` in module 652215).
@@ -90,6 +91,8 @@ pub(super) enum Action {
     OpenSettings,
     /// Desktop menu "Toggle Full Screen" (`F11`).
     ToggleFullscreen,
+    /// Desktop menu "Reload" (`Ctrl+R`).
+    Reload,
 }
 
 /// The official guard some actions start with: `hasLayers()` (module 186111) returns without doing anything while a
@@ -537,6 +540,13 @@ pub(super) const TABLE: &[Entry] = &[
         Open,
         "desktop menu",
     ))),
+    layer_too(always(entry(
+        A::Reload,
+        "MENU_RELOAD",
+        &["ctrl+r"],
+        Open,
+        "desktop menu",
+    ))),
 ];
 
 /// A parsed bind: its modifiers and the key it needs.
@@ -610,7 +620,13 @@ pub(super) struct Hit {
 }
 
 /// The active table entry a key press matches.
+#[cfg(test)]
 pub(super) fn lookup(keystroke: &Keystroke) -> Option<Hit> {
+    lookup_where(keystroke, |_, _| true)
+}
+
+/// The active table entry a key press matches among the binds `bound` keeps (an entry and one of its parsed binds).
+fn lookup_where(keystroke: &Keystroke, bound: impl Fn(&Entry, &Combo) -> bool) -> Option<Hit> {
     TABLE
         .iter()
         .filter(|entry| entry.availability == Availability::Active)
@@ -621,7 +637,7 @@ pub(super) fn lookup(keystroke: &Keystroke) -> Option<Hit> {
                     return None;
                 }
                 parse(bind)
-                    .filter(|combo| combo.matches(keystroke))
+                    .filter(|combo| combo.matches(keystroke) && bound(entry, combo))
                     .map(|_| Hit { entry, bind })
             })
         })
@@ -658,9 +674,22 @@ pub(super) enum Route {
 /// The order in which the layers see a key: an open dialog or menu first, the focused text field next, the global
 /// table last (module 775121 binds every action with `bindGlobal`, so a key that names an action reaches it even
 /// from a text field). Plain printable keys are not in the table: they belong to the field, or start typing.
+#[cfg(test)]
 pub(super) fn route(keystroke: &Keystroke, facts: Facts) -> Route {
+    route_where(keystroke, facts, |_, _| true)
+}
+
+/// [`route`] over the binds `bound` keeps: module 775121 leaves out the binds a keybind has the keys of
+/// (`getRegistrableBinds`, `validateKeybind`), and binds nothing while it is disabled.
+pub(super) fn route_where(
+    keystroke: &Keystroke,
+    facts: Facts,
+    bound: impl Fn(&Entry, &Combo) -> bool,
+) -> Route {
     // Under a settings layer the page's layout is not registered: its keys reach the layer and the focused field.
-    if let Some(hit) = lookup(keystroke).filter(|hit| !facts.layers || hit.entry.in_layers) {
+    if let Some(hit) =
+        lookup_where(keystroke, bound).filter(|hit| !facts.layers || hit.entry.in_layers)
+    {
         if facts.modal && !hit.entry.under_modal {
             return Route::Overlay;
         }
@@ -848,6 +877,15 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_r_is_the_desktop_menu_reload() {
+        let hit = lookup(&stroke("ctrl-r")).unwrap();
+        assert_eq!(hit.entry.action, Action::Reload);
+        assert!(hit.entry.under_modal && hit.entry.in_layers);
+        assert!(lookup(&stroke("ctrl-shift-r")).is_none());
+        assert!(lookup(&stroke("r")).is_none());
+    }
+
+    #[test]
     fn a_repeated_modifier_never_matches() {
         assert!(parse("mod+ctrl+a").is_none());
         assert!(lookup(&stroke("ctrl-a")).is_none());
@@ -873,6 +911,27 @@ mod tests {
         // Mute and deafen are not about the dialog.
         assert!(matches!(
             route(&stroke("ctrl-shift-m"), modal),
+            Route::Global(hit) if hit.entry.action == Action::ToggleMute
+        ));
+    }
+
+    /// A bind the layout leaves out (a keybind has its keys) is not run from the window: the keybind alone acts.
+    #[test]
+    fn a_bind_left_out_of_the_layout_reaches_nobody_in_the_table() {
+        let idle = Facts::default();
+        let without_mute = |entry: &Entry, combo: &Combo| {
+            !(entry.action == Action::ToggleMute && combo.ctrl && combo.shift && combo.key == "m")
+        };
+        assert!(matches!(
+            route_where(&stroke("ctrl-shift-m"), idle, without_mute),
+            Route::Pass
+        ));
+        assert!(matches!(
+            route_where(&stroke("ctrl-shift-d"), idle, without_mute),
+            Route::Global(hit) if hit.entry.action == Action::ToggleDeafen
+        ));
+        assert!(matches!(
+            route(&stroke("ctrl-shift-m"), idle),
             Route::Global(hit) if hit.entry.action == Action::ToggleMute
         ));
     }

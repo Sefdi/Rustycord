@@ -4,6 +4,7 @@
 
 use super::{Kind, Mode, Open, label, picker, servers, styles, text};
 use crate::parity::Parity;
+use crate::ui::settings::client_theme::solid;
 use crate::ui::{Root, color, icon, name_styles};
 use dc_state::User;
 use gpui::{
@@ -138,13 +139,23 @@ impl Root {
         } else {
             geometry.radius
         };
+        let start_border = if geometry.panel_width > 241. { 1. } else { 0. };
+        let edge_border = if geometry.tall && !geometry.panel_over {
+            1.
+        } else {
+            0.
+        };
         div()
-            .parity("profile-editor-panel")
+            // Measured over the borders this element draws itself.
+            .probe(
+                "profile-editor-panel",
+                [edge_border, 0., edge_border, start_border],
+            )
             .w(px(geometry.panel_width))
             .h_full()
             .flex_none()
             .rounded_l(px(radius))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .pt(px(geometry.system_bar))
             .relative()
             .when(geometry.panel_width > 241., |this| this.border_l_1())
@@ -277,7 +288,7 @@ impl Root {
             || matches!(open.pending.avatar, Some(None)))
         .then(|| avatar_image.clone())
         .flatten();
-        let banner = banner_color(open, user);
+        let banner = self.profile_editor_banner_color(open, user);
         let effect = open
             .pending
             .profile_effect
@@ -484,6 +495,7 @@ impl Root {
             .on_click(cx.listener(|this, _, _, cx| this.profile_editor_pick(Kind::Decoration, cx)));
         let banner_tile = tile("profile-editor-tile-banner", 208., 42.)
             .bg(rgba((banner << 8) | 0xff))
+            .child(self.anchor_probe("profile-editor-tile-banner"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.profile_editor_open_banner_color(cx);
             }));
@@ -499,7 +511,7 @@ impl Root {
                     .w(px(60.))
                     .h(px(88.))
                     .rounded(px(4.))
-                    .bg(color("--background-base-low"))
+                    .bg(solid("--background-base-low"))
                     .overflow_hidden()
                     .children(
                         skeleton
@@ -524,7 +536,7 @@ impl Root {
                     .top(px(20.))
                     .size(px(60.))
                     .rounded(px(4.))
-                    .bg(color("--background-base-low"))
+                    .bg(solid("--background-base-low"))
                     .overflow_hidden()
                     .children(
                         skeleton
@@ -1043,7 +1055,7 @@ impl Root {
             .profile_editor
             .as_ref()
             .zip(self.stores.current_user.as_ref())
-            .map(|(open, user)| banner_color(open, user))
+            .map(|(open, user)| self.profile_editor_banner_color(open, user))
             .unwrap_or(0x5c64f4);
         if let Some(open) = self.profile_editor.as_mut() {
             open.banner_color = Some(super::colour::State::new(
@@ -1082,11 +1094,16 @@ impl Root {
         }
         cx.notify();
     }
+    /// The banner colour the profile shows: the pending choice, the saved accent/theme colour,
+    /// or the avatar's extracted dominant colour (matching `dm_profile::profile_banner_fill`).
+    pub(super) fn profile_editor_banner_color(&self, open: &Open, user: &User) -> u32 {
+        banner_color_with_fallback(open, self.avatar_palette_pair(user).map(|[first, _]| first))
+    }
 }
 
-/// The banner colour the profile shows: the pending choice, the saved accent colour, or the colour of the default
-/// avatar (module 927071 suggests a colour from the avatar when none is set).
-pub(super) fn banner_color(open: &Open, user: &User) -> u32 {
+/// The banner colour the profile shows: the pending choice, the saved accent/theme colour, or `fallback`
+/// (module 927071 suggests a colour from the avatar when none is set).
+pub(super) fn banner_color_with_fallback(open: &Open, fallback: Option<u32>) -> u32 {
     open.pending
         .accent_color
         .flatten()
@@ -1098,11 +1115,8 @@ pub(super) fn banner_color(open: &Open, user: &User) -> u32 {
                 .or(open.saved.theme_colors)
                 .map(|pair| pair[0])
         })
-        .unwrap_or_else(|| default_banner_color(user))
-}
-
-fn default_banner_color(_user: &User) -> u32 {
-    0x5c64f4
+        .or(fallback)
+        .unwrap_or(0x5c64f4)
 }
 
 #[cfg(test)]

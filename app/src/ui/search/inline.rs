@@ -32,32 +32,6 @@ fn active_at(text: &str, caret: usize) -> Option<Active<'_>> {
     })
 }
 
-pub(super) fn token_ranges(text: &str) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut offset = 0;
-    for token in text.split_inclusive(char::is_whitespace) {
-        let word = token.trim_end();
-        if let Some((key, _)) = word.split_once(':')
-            && matches!(
-                key,
-                "from"
-                    | "mentions"
-                    | "in"
-                    | "has"
-                    | "pinned"
-                    | "authorType"
-                    | "before"
-                    | "after"
-                    | "during"
-            )
-        {
-            ranges.push(offset..offset + word.len());
-        }
-        offset += token.len();
-    }
-    ranges
-}
-
 pub(super) fn insert_operator(editor: &mut Editor, operator: &str, cx: &mut Context<Editor>) {
     let caret = editor.collapsed_caret().unwrap_or(editor.text().len());
     let space = if editor.text()[..caret].ends_with(|c: char| !c.is_whitespace()) {
@@ -126,11 +100,25 @@ impl Root {
     pub(in crate::ui) fn search_channel_id(&self, value: &str) -> Option<Id> {
         let name = value.to_lowercase();
         if let Some(guild) = self.current_guild() {
-            return guild
-                .channels
-                .iter()
-                .find(|ch| ch.name.to_lowercase() == name || value.parse() == Ok(ch.id))
-                .map(|ch| ch.id);
+            // The name as Ctrl+F writes it (`general~1` for the second of a name), then any case, then a thread.
+            return super::prefill::guild_channel_names(guild)
+                .into_iter()
+                .find(|(_, known)| known == value)
+                .map(|(id, _)| id)
+                .or_else(|| {
+                    guild
+                        .channels
+                        .iter()
+                        .find(|ch| ch.name.to_lowercase() == name || value.parse() == Ok(ch.id))
+                        .map(|ch| ch.id)
+                })
+                .or_else(|| {
+                    guild
+                        .threads
+                        .iter()
+                        .find(|thread| thread.name == value || value.parse() == Ok(thread.id))
+                        .map(|thread| thread.id)
+                });
         }
         self.stores
             .private_channels
@@ -397,12 +385,27 @@ impl Root {
             rows.push(
                 row("search-current-query".into())
                     .child(icon("search", 18., "--text-subtle"))
-                    .child(dc_intl::t!("WoiGrV", suggestion = text.trim()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.run_search(query.clone(), cx);
-                        if this.search.as_ref().is_some_and(|search| !search.focused) {
-                            window.focus(&this.focus, cx);
+                    // `rCnaoo`: the typed text in bold, without quotes (`WoiGrV` is the row's aria label).
+                    .child({
+                        let mut label = String::new();
+                        let mut highlights = Vec::new();
+                        for (part, tag) in dc_intl::format_runs("rCnaoo", &[("value", text.trim().into())]) {
+                            let start = label.len();
+                            label.push_str(&part);
+                            if tag.as_deref() == Some("$b") {
+                                highlights.push((
+                                    start..label.len(),
+                                    gpui::HighlightStyle {
+                                        font_weight: Some(gpui::FontWeight::BOLD),
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
                         }
+                        gpui::StyledText::new(label).with_highlights(highlights)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_search(query.clone(), cx);
                     }))
                     .into_any_element(),
             );
@@ -433,9 +436,6 @@ impl Root {
                             });
                         }
                         this.run_search(query, cx);
-                        if this.search.as_ref().is_some_and(|search| !search.focused) {
-                            window.focus(&this.focus, cx);
-                        }
                     }
                 }))
                 .into_any_element()

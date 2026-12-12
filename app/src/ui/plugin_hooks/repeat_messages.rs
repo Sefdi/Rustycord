@@ -49,11 +49,11 @@ impl Root {
         let composer = if let Some(side) = self
             .thread_side
             .as_mut()
-            .filter(|side| side.thread == message.channel_id)
+            .filter(|side| side.channel == message.channel_id)
         {
             if reply {
-                side.replying = Some(message.clone());
-                side.reply_ping = false;
+                side.draft.replying = Some(message.clone());
+                side.draft.reply_ping = false;
             }
             &side.composer
         } else if self.channel == Some(message.channel_id) {

@@ -367,6 +367,8 @@ struct Art {
 ///   paths); rasterlottie draws the untrimmed path instead. See `hide_empty_trims`.
 /// * A solid-color matte layer (`ty: 1`) is rejected by rasterlottie's support checker; rewriting it to an equivalent
 ///   shape layer (`ty: 4`) with a filled rectangle of `(sw, sh)` preserves its track-matte coverage.
+/// * Paths that share a fill are one compound path in lottie-web and separate fills in rasterlottie. See
+///   `merge_group_paths`.
 fn for_rasterlottie(value: &mut serde_json::Value) {
     use serde_json::Value;
     match value {
@@ -379,6 +381,14 @@ fn for_rasterlottie(value: &mut serde_json::Value) {
             }
             if map.get("ty").and_then(Value::as_i64) == Some(4) {
                 hide_empty_trims(map);
+            }
+            let items = match map.get("ty") {
+                Some(Value::String(kind)) if kind == "gr" => "it",
+                Some(Value::Number(kind)) if kind.as_i64() == Some(4) => "shapes",
+                _ => "",
+            };
+            if let Some(Value::Array(items)) = map.get_mut(items) {
+                merge_group_paths(items);
             }
             if let Some(Value::Object(position)) = map.get_mut("p")
                 && let Some(Value::Bool(split)) = position.get("s").cloned()
@@ -398,6 +408,54 @@ fn for_rasterlottie(value: &mut serde_json::Value) {
         Value::Array(items) => items.iter_mut().for_each(for_rasterlottie),
         _ => {}
     }
+}
+
+/// lottie-web's SVG renderer draws every path of a group into the single `<path>` of each style that applies to it
+/// (module 883885: `s.styles[p].d += o`), so a nonzero fill of a gear outline and a circle wound the other way leaves
+/// the circle as a hole. rasterlottie fills each path on its own and the circle comes out filled. A merge item in
+/// mode 1 after the paths makes rasterlottie join them into one path filled with the nonzero rule, as lottie-web
+/// does. Only groups whose items are paths followed by styles and a transform are rewritten, which is the shape
+/// rasterlottie merges; an even-odd fill (`r: 2`) is left alone, as rasterlottie fills a merged path nonzero.
+fn merge_group_paths(items: &mut Vec<serde_json::Value>) {
+    use serde_json::Value;
+    let kind = |item: &Value| -> Option<String> {
+        if item.get("hd").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        item.get("ty").and_then(Value::as_str).map(str::to_owned)
+    };
+    let kinds: Vec<Option<String>> = items.iter().map(kind).collect();
+    let is_path =
+        |kind: &Option<String>| matches!(kind.as_deref(), Some("sh" | "rc" | "el" | "sr"));
+    let paths = kinds.iter().filter(|kind| is_path(kind)).count();
+    let Some(last_path) = kinds.iter().rposition(is_path) else {
+        return;
+    };
+    let before_ok = kinds[..last_path]
+        .iter()
+        .all(|kind| kind.is_none() || is_path(kind));
+    let after_ok = kinds[last_path + 1..].iter().all(|kind| {
+        matches!(
+            kind.as_deref(),
+            None | Some("fl" | "st" | "gf" | "gs" | "tr" | "rp")
+        )
+    });
+    let fills: Vec<&Value> = items
+        .iter()
+        .zip(&kinds)
+        .filter(|(_, kind)| matches!(kind.as_deref(), Some("fl" | "gf")))
+        .map(|(item, _)| item)
+        .collect();
+    let nonzero = fills
+        .iter()
+        .all(|fill| fill.get("r").and_then(Value::as_i64).unwrap_or(1) != 2);
+    if paths < 2 || !before_ok || !after_ok || fills.is_empty() || !nonzero {
+        return;
+    }
+    items.insert(
+        last_path + 1,
+        serde_json::json!({ "ty": "mm", "mm": 1, "nm": "Merge" }),
+    );
 }
 
 fn parse_solid_hex(hex: Option<&serde_json::Value>) -> [f64; 4] {
@@ -569,16 +627,25 @@ fn load(anim: Anim) -> Option<Art> {
     {
         json["op"] = serde_json::Value::from(last + 1);
     }
-    let animation = Animation::from_json_str(&json.to_string()).ok()?;
-    let prepared = Renderer::default().prepare(&animation).ok()?;
+    let serialized = json.to_string();
+    drop(json);
+    let animation = Animation::from_json_str(&serialized).ok()?;
+    drop(serialized);
+    let width = animation.width;
+    let height = animation.height;
+    #[cfg(test)]
+    let in_point = animation.in_point.max(0.) as u32;
+    #[cfg(test)]
+    let fps = f64::from(animation.frame_rate);
+    let prepared = Renderer::default().prepare_owned(animation).ok()?;
     Some(Art {
         prepared,
-        width: animation.width,
-        height: animation.height,
+        width,
+        height,
         #[cfg(test)]
-        in_point: animation.in_point.max(0.) as u32,
+        in_point,
         #[cfg(test)]
-        fps: f64::from(animation.frame_rate),
+        fps,
     })
 }
 
@@ -601,6 +668,7 @@ fn render_mask(art: &Art, frame: u32, side: u32) -> Option<Mask> {
         height: rendered.height,
         alpha,
         used: 0,
+        last_used: std::time::Instant::now(),
     })
 }
 
@@ -609,6 +677,7 @@ struct Mask {
     height: u32,
     alpha: Vec<u8>,
     used: u64,
+    last_used: std::time::Instant,
 }
 
 fn channel(value: f32) -> u8 {
@@ -664,6 +733,9 @@ const IN_POINT: u32 = 0;
 const FPS: f64 = 60.;
 /// Idle prepared animation ASTs are released after this window once playback finishes.
 const ART_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+/// Idle intermediate (non-resting) frame masks and tinted `RenderImage`s are released after this window once playback
+/// settles; every mounted player's current resting frame stays intact so cached regions never lose a drawn icon tile.
+const FRAME_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 
 struct CachedArt {
     art: Option<Art>,
@@ -675,8 +747,8 @@ struct Store {
     players: HashMap<u64, Player>,
     arts: HashMap<Anim, CachedArt>,
     masks: HashMap<MaskKey, Mask>,
-    images: HashMap<ImageKey, (Arc<RenderImage>, u64)>,
-    /// Evicted images, released from the atlas at the next draw.
+    images: HashMap<ImageKey, (Arc<RenderImage>, u64, std::time::Instant)>,
+    /// Evicted images, released from the atlas at the next draw or deferred trim.
     retired: Vec<Arc<RenderImage>>,
     tick: u64,
     rendered: u64,
@@ -709,17 +781,82 @@ impl Store {
             .any(|player| player.anim == anim && matches!(player.run, Run::Playing { .. }))
     }
 
-    /// Releases prepared Lottie ASTs for animations that are no longer playing and have been idle past `ART_IDLE`.
-    fn trim_idle(&mut self, now: std::time::Instant) {
-        let playing: Vec<Anim> = self
-            .players
-            .values()
-            .filter(|player| matches!(player.run, Run::Playing { .. }))
-            .map(|player| player.anim)
-            .collect();
+    fn active_frames(&self) -> (Vec<Anim>, Vec<(Anim, u32)>) {
+        let mut playing = Vec::new();
+        let mut resting = Vec::new();
+        for player in self.players.values() {
+            match player.run {
+                Run::Playing { .. } => {
+                    if !playing.contains(&player.anim) {
+                        playing.push(player.anim);
+                    }
+                }
+                Run::Rest(frame) => {
+                    let key = (player.anim, frame);
+                    if !resting.contains(&key) {
+                        resting.push(key);
+                    }
+                }
+            }
+        }
+        (playing, resting)
+    }
+
+    fn shrink_sparse(&mut self) {
+        if self.masks.capacity() > self.masks.len().saturating_mul(4) && self.masks.capacity() > 64
+        {
+            self.masks.shrink_to_fit();
+        }
+        if self.images.capacity() > self.images.len().saturating_mul(4)
+            && self.images.capacity() > 64
+        {
+            self.images.shrink_to_fit();
+        }
+    }
+
+    /// Releases prepared Lottie ASTs past `ART_IDLE` and intermediate (non-resting) frame masks/images past
+    /// `FRAME_IDLE`, returning retired `RenderImage`s to drop from window atlases.
+    fn trim_idle(&mut self, now: std::time::Instant) -> Vec<Arc<RenderImage>> {
+        let (playing, resting) = self.active_frames();
         self.arts.retain(|anim, cached| {
             playing.contains(anim) || now.saturating_duration_since(cached.last_used) < ART_IDLE
         });
+        let retired = &mut self.retired;
+        self.images.retain(|&(anim, _, frame, _, _), (image, _, last_used)| {
+            let keep = playing.contains(&anim)
+                || resting.contains(&(anim, frame))
+                || now.saturating_duration_since(*last_used) < FRAME_IDLE;
+            if !keep {
+                retired.push(image.clone());
+            }
+            keep
+        });
+        self.masks.retain(|&(anim, _, frame), mask| {
+            playing.contains(&anim)
+                || resting.contains(&(anim, frame))
+                || now.saturating_duration_since(mask.last_used) < FRAME_IDLE
+        });
+        self.shrink_sparse();
+        std::mem::take(&mut self.retired)
+    }
+
+    /// Releases every non-playing AST and every non-playing, non-resting cached frame immediately, keeping mounted
+    /// players' current resting frames intact.
+    fn release_unused(&mut self) -> Vec<Arc<RenderImage>> {
+        let (playing, resting) = self.active_frames();
+        self.arts.retain(|anim, _| playing.contains(anim));
+        let retired = &mut self.retired;
+        self.images.retain(|&(anim, _, frame, _, _), (image, _, _)| {
+            let keep = playing.contains(&anim) || resting.contains(&(anim, frame));
+            if !keep {
+                retired.push(image.clone());
+            }
+            keep
+        });
+        self.masks
+            .retain(|&(anim, _, frame), _| playing.contains(&anim) || resting.contains(&(anim, frame)));
+        self.shrink_sparse();
+        std::mem::take(&mut self.retired)
     }
 
     /// The player of `id`, mounted on first use.
@@ -748,16 +885,18 @@ impl Store {
     ) -> Option<Arc<RenderImage>> {
         self.tick += 1;
         let tick = self.tick;
+        let now = std::time::Instant::now();
         let key = (anim, side, frame, tint, panel);
-        if let Some((image, used)) = self.images.get_mut(&key) {
+        if let Some((image, used, last_used)) = self.images.get_mut(&key) {
             *used = tick;
+            *last_used = now;
             return Some(image.clone());
         }
         let mask_key = (anim, side, frame);
         if !self.masks.contains_key(&mask_key) {
-            let started = std::time::Instant::now();
-            let mask = render_mask(self.art(anim, started)?, frame, side)?;
-            self.render_us += started.elapsed().as_micros() as u64;
+            let mut mask = render_mask(self.art(anim, now)?, frame, side)?;
+            mask.last_used = now;
+            self.render_us += now.elapsed().as_micros() as u64;
             self.rendered += 1;
             self.masks.insert(mask_key, mask);
             // Once a static resting frame is cached as a tiny alpha mask (~2.3 KiB), release the prepared AST
@@ -782,17 +921,18 @@ impl Store {
         }
         let mask = self.masks.get_mut(&mask_key)?;
         mask.used = tick;
+        mask.last_used = now;
         let image = tinted(mask, tint, panel);
-        self.images.insert(key, (image.clone(), tick));
+        self.images.insert(key, (image.clone(), tick, now));
         while self.images.len() > IMAGE_LIMIT {
             let oldest = self
                 .images
                 .iter()
                 .filter(|(other, _)| **other != key)
-                .min_by_key(|(_, (_, used))| *used)
+                .min_by_key(|(_, (_, used, _))| *used)
                 .map(|(key, _)| *key);
             match oldest.and_then(|oldest| self.images.remove(&oldest)) {
-                Some((image, _)) => self.retired.push(image),
+                Some((image, _, _)) => self.retired.push(image),
                 None => break,
             }
         }
@@ -800,9 +940,28 @@ impl Store {
     }
 }
 
-/// Releases prepared Lottie ASTs for animations that have finished playing and gone idle (`memory_trim.rs`).
-pub(crate) fn trim_idle(now: std::time::Instant) {
-    with(|store| store.trim_idle(now));
+fn drop_retired(retired: Vec<Arc<RenderImage>>, cx: &mut gpui::App) {
+    if retired.is_empty() {
+        return;
+    }
+    cx.defer(move |cx| {
+        for image in retired {
+            cx.drop_image(image, None);
+        }
+    });
+}
+
+/// Releases prepared Lottie ASTs and idle non-resting icon frames (`memory_trim.rs`).
+pub(crate) fn trim_idle(now: std::time::Instant, cx: &mut gpui::App) {
+    let retired = with(|store| store.trim_idle(now));
+    drop_retired(retired, cx);
+}
+
+/// Releases the prepared Lottie ASTs and non-resting cached frames of animations not playing now (`memory_release.rs`).
+/// Mounted players' current resting frames stay cached; a later play prepares its file again.
+pub(crate) fn release_unused(cx: &mut gpui::App) {
+    let retired = with(|store| store.release_unused());
+    drop_retired(retired, cx);
 }
 
 fn tint_bytes(tint: Rgba) -> [u8; 4] {
@@ -1315,6 +1474,84 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_gear_keeps_its_hole_at_rest_and_while_spinning() {
+        // The official rest frame (DOM dump of the user panel): the gear outline and a radius 4 circle in one `d`,
+        // nonzero, so the circle is a hole.
+        let art = load(Anim::Settings).expect("loads");
+        for frame in [0, 31, 65] {
+            let mask = render_mask(&art, frame, 48).expect("renders");
+            let at = |x: usize, y: usize| mask.alpha[y * 48 + x];
+            assert_eq!(at(24, 24), 0, "frame {frame}: centre of the hole");
+            assert_eq!(at(23, 23), 0, "frame {frame}: centre of the hole");
+            // 5.75 units from the centre: between the hole (4) and the roots of the teeth (about 7.4).
+            assert!(at(35, 24) > 250, "frame {frame}: the ring, {}", at(35, 24));
+            assert!(at(12, 24) > 250, "frame {frame}: the ring, {}", at(12, 24));
+        }
+    }
+
+    #[test]
+    fn paths_sharing_a_fill_are_merged_as_lottie_web_draws_them() {
+        let path = serde_json::json!({ "ty": "sh", "ks": { "a": 0, "k": {} } });
+        let fill = serde_json::json!({ "ty": "fl", "r": 1 });
+        let transform = serde_json::json!({ "ty": "tr" });
+        let kinds = |items: &[serde_json::Value]| -> Vec<String> {
+            items
+                .iter()
+                .map(|item| item["ty"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        };
+        let mut two = vec![path.clone(), path.clone(), fill.clone(), transform.clone()];
+        merge_group_paths(&mut two);
+        assert_eq!(kinds(&two), ["sh", "sh", "mm", "fl", "tr"]);
+        assert_eq!(two[2]["mm"], 1);
+        // One path, an even-odd fill, a trim, a nested group or no fill: left as they are.
+        let mut one = vec![path.clone(), fill.clone(), transform.clone()];
+        merge_group_paths(&mut one);
+        assert_eq!(kinds(&one), ["sh", "fl", "tr"]);
+        let even_odd = serde_json::json!({ "ty": "fl", "r": 2 });
+        let mut odd = vec![path.clone(), path.clone(), even_odd, transform.clone()];
+        merge_group_paths(&mut odd);
+        assert_eq!(kinds(&odd), ["sh", "sh", "fl", "tr"]);
+        let trim = serde_json::json!({ "ty": "tm" });
+        let mut trimmed = vec![path.clone(), path.clone(), trim, fill.clone()];
+        merge_group_paths(&mut trimmed);
+        assert_eq!(kinds(&trimmed), ["sh", "sh", "tm", "fl"]);
+        let group = serde_json::json!({ "ty": "gr", "it": [] });
+        let mut nested = vec![path.clone(), group, path.clone(), fill.clone()];
+        merge_group_paths(&mut nested);
+        assert_eq!(kinds(&nested), ["sh", "gr", "sh", "fl"]);
+        let stroke = serde_json::json!({ "ty": "st" });
+        let mut stroked = vec![path.clone(), path, stroke, transform];
+        merge_group_paths(&mut stroked);
+        assert_eq!(kinds(&stroked), ["sh", "sh", "st", "tr"]);
+    }
+
+    #[test]
+    fn only_the_groups_with_several_filled_paths_are_merged() {
+        fn merges(value: &serde_json::Value) -> usize {
+            match value {
+                serde_json::Value::Object(map) => {
+                    usize::from(map.get("ty").and_then(serde_json::Value::as_str) == Some("mm"))
+                        + map.values().map(merges).sum::<usize>()
+                }
+                serde_json::Value::Array(items) => items.iter().map(merges).sum(),
+                _ => 0,
+            }
+        }
+        for anim in Anim::ALL {
+            let mut json: serde_json::Value = serde_json::from_str(anim.json()).expect("parses");
+            assert_eq!(merges(&json), 0, "{} has no merge of its own", anim.name());
+            for_rasterlottie(&mut json);
+            let expected = match anim {
+                Anim::Settings | Anim::Gift | Anim::Soundboard => 1,
+                Anim::Sticker => 3,
+                _ => 0,
+            };
+            assert_eq!(merges(&json), expected, "{}", anim.name());
+        }
+    }
+
+    #[test]
     fn a_running_segment_changes_the_picture() {
         let art = load(Anim::ScreenShare).expect("loads");
         let start = render_mask(&art, 0, 48).expect("renders");
@@ -1329,6 +1566,7 @@ mod tests {
             height: 1,
             alpha: vec![255, 128],
             used: 0,
+            last_used: std::time::Instant::now(),
         };
         let image = tinted(&mask, [10, 20, 30, 255], false);
         let bytes = image.as_bytes(0).expect("one frame");
@@ -1345,6 +1583,7 @@ mod tests {
             height: 20,
             alpha: vec![255; 400],
             used: 0,
+            last_used: std::time::Instant::now(),
         };
         let picture = tinted(&mask, [255; 4], true);
         let bytes = picture.as_bytes(0).unwrap();
@@ -1430,9 +1669,31 @@ mod tests {
         store.trim_idle(now + ART_IDLE + std::time::Duration::from_secs(1));
         assert!(store.arts.contains_key(&Anim::Microphone));
 
-        // Once settled, trim_idle drops the AST past ART_IDLE.
+        // Once settled, trim_idle drops the AST past ART_IDLE, drops intermediate frames past FRAME_IDLE, and keeps
+        // the mounted player's current resting frame intact.
         store.players.get_mut(&1).unwrap().run = Run::Rest(69);
-        store.trim_idle(now + ART_IDLE + std::time::Duration::from_secs(1));
+        assert!(
+            store
+                .image(Anim::Microphone, 69, 20, [255; 4], false)
+                .is_some()
+        );
+        let retired = store.trim_idle(now + ART_IDLE + std::time::Duration::from_secs(1));
         assert!(store.arts.is_empty());
+        assert!(retired.is_empty(), "intermediate frames within FRAME_IDLE stay warm");
+
+        let retired = store.trim_idle(now + FRAME_IDLE + std::time::Duration::from_secs(1));
+        assert!(!retired.is_empty(), "intermediate frame 5 and unmounted frame 0 retire");
+        assert!(
+            store
+                .images
+                .contains_key(&(Anim::Microphone, 20, 69, [255; 4], false)),
+            "mounted player's current resting frame stays cached"
+        );
+        assert!(
+            !store
+                .images
+                .contains_key(&(Anim::Microphone, 20, 5, [255; 4], false))
+        );
+        assert!(!store.masks.contains_key(&(Anim::Microphone, 20, 5)));
     }
 }

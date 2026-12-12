@@ -36,8 +36,9 @@ pub(super) struct Layout {
 
 /// The sidebar `clipForm` is 340 wide.
 pub(super) const SIDEBAR: f32 = 340.;
-/// Header 16 + 24 + 6 + 16 (title `heading-lg` line, gap, meta row).
-pub(super) const HEADER: f32 = 62.;
+/// Header (`header_wRblFq`, `titleBlockWithBack_wRblFq`): 16 padding, then the taller of the 40 px Back button and the
+/// title block (8 padding, the 24 px `heading-lg` line, the `space-8` gap, the 16 px meta row).
+pub(super) const HEADER: f32 = 16. + 8. + 24. + 8. + 16.;
 /// Timeline card: 46 header, 16 padding, 24 ruler, 32 waveform, 56 strip, 16 padding, 1 px borders.
 pub(super) const CARD: f32 = 46. + 16. + 24. + super::waveform::HEIGHT + 56. + 16. + 2.;
 pub(super) const STRIP_HEIGHT: f32 = 56.;
@@ -75,16 +76,22 @@ pub(in crate::ui) struct Editor {
     /// Tells a polling task which editor it belongs to.
     pub generation: u64,
     serial: u64,
+    /// Lowest frame serial matching the current playhead intent (a pure resize bumps `serial` without advancing this,
+    /// so an in-flight frame for the same position is still shown while `self.frame` is empty).
+    min_accept_serial: u64,
     pub position: f64,
     pub playing: bool,
     resume: bool,
     drag: Option<Drag>,
     pub focus: Option<Drag>,
     loaded: bool,
+    audio_loaded: bool,
     pub failed: Option<String>,
     pub frame: Option<Arc<RenderImage>>,
     pub thumbs: Vec<Option<Arc<RenderImage>>>,
     thumbs_asked: Option<(u32, usize, u32)>,
+    /// The newest strip request: cells answering an older one are not shown.
+    thumbs_request: u64,
     sent_size: (u32, u32),
     pub strip: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub scale: Cell<f32>,
@@ -102,12 +109,12 @@ pub(in crate::ui) struct Editor {
 
 fn mix_editor_audio(
     tracks: &[(String, Vec<f32>)],
-    keep: &[&str],
+    edit: &Edit,
 ) -> Option<Arc<dc_voice::voice_player::Clip>> {
     let mut mixed: Vec<f32> = Vec::new();
     let mut any = false;
     for (name, pcm) in tracks {
-        if !keep.contains(&name.as_str()) || pcm.is_empty() {
+        if !edit.keeps_track(name) || pcm.is_empty() {
             continue;
         }
         any = true;
@@ -160,23 +167,28 @@ impl Editor {
         let events = cx.subscribe(&title, |this, field, event: &EditorEvent, cx| {
             this.clips_title_event(&field, event, cx);
         });
+        let initial_seek_ms = (position * 1000.).round() as u64;
+        crate::latency::clip_open();
         Self {
-            player: Player::open(&clip.filepath, (1280, 720)),
+            player: Player::open_at(&clip.filepath, (1280, 720), Some(initial_seek_ms)),
             clip: clip.clone(),
             edit,
             preset,
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),
             serial: 1,
+            min_accept_serial: 1,
             position,
             playing: false,
             resume: false,
             drag: None,
             focus: None,
             loaded: false,
+            audio_loaded: false,
             failed: None,
             frame: None,
             thumbs: Vec::new(),
             thumbs_asked: None,
+            thumbs_request: 0,
             sent_size: (0, 0),
             strip: Rc::new(Cell::new(None)),
             scale: Cell::new(1.),
@@ -188,6 +200,10 @@ impl Editor {
             waveform: None,
             _title_events: events,
         }
+    }
+
+    pub(super) fn is_dragging(&self) -> bool {
+        self.drag.is_some()
     }
 
     fn audio_engine() -> &'static dc_voice::voice_player::Engine {
@@ -202,12 +218,11 @@ impl Editor {
     }
 
     pub(super) fn rebuild_audio_clip(&mut self) {
-        let Some(loaded) = self.player.shared.loaded.get() else {
+        let Some(tracks) = self.player.shared.audio_tracks.get() else {
             self.audio_clip = None;
             return;
         };
-        let keep = self.edit.kept_tracks();
-        self.audio_clip = mix_editor_audio(&loaded.audio_tracks, &keep);
+        self.audio_clip = mix_editor_audio(tracks, &self.edit);
     }
 
     pub(super) fn duration(&self) -> f64 {
@@ -215,16 +230,46 @@ impl Editor {
     }
 
     pub(super) fn aspect(&self) -> f32 {
-        match self.player.shared.loaded.get() {
-            Some(loaded) if loaded.height > 0 => loaded.width as f32 / loaded.height as f32,
+        match self.player.shared.probe.get() {
+            Some(probe) if probe.height > 0 => probe.width as f32 / probe.height as f32,
             _ => 16. / 9.,
         }
+    }
+
+    /// The picture a strip cell shows: its own thumbnail, else the nearest one already cut, else the video frame.
+    pub(super) fn cell_picture(&self, slot: usize) -> Option<Arc<RenderImage>> {
+        if let Some(Some(own)) = self.thumbs.get(slot) {
+            return Some(own.clone());
+        }
+        self.thumbs
+            .iter()
+            .enumerate()
+            .filter_map(|(at, thumb)| Some((at.abs_diff(slot), thumb.as_ref()?)))
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, thumb)| thumb.clone())
+            .or_else(|| self.frame.clone())
+    }
+
+    /// Whether an incoming decoded frame should be accepted into `Editor::frame`.
+    /// Matches exact `current_serial`, and while paused with no frame shown yet (`!has_frame`) also accepts an
+    /// in-flight frame for the same playhead position (`frame_serial >= min_accept_serial`) so a concurrent modal/DPI
+    /// resize does not discard the initial picture while still rejecting stale frames from prior seeks or `play()`.
+    fn accept_frame(
+        frame_serial: u64,
+        current_serial: u64,
+        min_accept_serial: u64,
+        has_frame: bool,
+        playing: bool,
+    ) -> bool {
+        frame_serial == current_serial
+            || (!playing && !has_frame && frame_serial >= min_accept_serial)
     }
 
     /// Shows the picture at `seconds`: the playhead moves and the player is asked for it.
     pub(super) fn seek(&mut self, seconds: f64) {
         self.position = self.edit.crop.keep_inside(seconds);
         self.serial += 1;
+        self.min_accept_serial = self.serial;
         self.player.send(Command::Seek {
             ms: (self.position * 1000.).round() as u64,
             serial: self.serial,
@@ -235,13 +280,26 @@ impl Editor {
         }
     }
 
+    /// Re-requests the picture at the current `self.position` after a viewport or scale change without discarding an
+    /// in-flight frame for the same position while `self.frame` is still empty.
+    fn reseek_for_size(&mut self) {
+        self.serial += 1;
+        self.player.send(Command::Seek {
+            ms: (self.position * 1000.).round() as u64,
+            serial: self.serial,
+        });
+    }
+
     pub(super) fn play(&mut self) {
+        self.drag = None;
+        self.resume = false;
         let crop = self.edit.crop;
         // Playing outside the range, or from its very end, starts at the start (module 923904 `play`).
         if self.position < crop.start || self.position >= crop.end - 0.001 {
             self.position = crop.start;
         }
         self.serial += 1;
+        self.min_accept_serial = self.serial;
         self.playing = true;
         self.player.send(Command::Play {
             from: (self.position * 1000.).round() as u64,
@@ -318,7 +376,9 @@ impl Editor {
         self.pause();
         self.drag = Some(drag);
         self.focus = (drag != Drag::Playhead).then_some(drag);
-        self.drag_to(x);
+        if drag == Drag::Playhead {
+            self.drag_to(x);
+        }
     }
 
     /// An arrow key: the focused handle or the playhead moves by a step (Shift: a tenth of it).
@@ -342,16 +402,14 @@ impl Editor {
         let mut changed = false;
         let shared = self.player.shared.clone();
         if !self.loaded {
-            if let Some(loaded) = shared.loaded.get() {
+            if let Some(probe) = shared.probe.get() {
                 self.loaded = true;
-                let duration = loaded.duration_ms as f64 / 1000.;
+                let duration = probe.duration_ms as f64 / 1000.;
                 if (duration - self.duration()).abs() > 0.001 {
                     let (edit, position) = Edit::of(&self.clip.meta, duration);
                     self.edit.crop = edit.crop;
                     self.position = position;
                 }
-                self.rebuild_audio_clip();
-                self.seek(self.position);
                 changed = true;
             } else if let Some(error) = shared.failed.lock().ok().and_then(|failed| failed.clone())
                 && self.failed.as_deref() != Some(error.as_str())
@@ -360,9 +418,31 @@ impl Editor {
                 changed = true;
             }
         }
+        if !self.audio_loaded && shared.audio_tracks.get().is_some() {
+            self.audio_loaded = true;
+            self.rebuild_audio_clip();
+            self.waveform = None;
+            if self.playing {
+                let engine = Self::audio_engine();
+                let key = self.audio_key();
+                if let Some(clip) = self.audio_clip.clone() {
+                    engine.set_speed(1.0);
+                    engine.set_volume(1.0);
+                    engine.set_muted(false);
+                    engine.play(&key, clip, self.position);
+                }
+            }
+            changed = true;
+        }
         let frame = shared.frame.lock().ok().and_then(|mut frame| frame.take());
         if let Some(frame) = frame
-            && frame.serial == self.serial
+            && Self::accept_frame(
+                frame.serial,
+                self.serial,
+                self.min_accept_serial,
+                self.frame.is_some(),
+                self.playing,
+            )
             && let Some(buffer) = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
         {
             let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
@@ -380,7 +460,8 @@ impl Editor {
             .map(|mut thumbs| std::mem::take(&mut *thumbs))
             .unwrap_or_default();
         for thumb in thumbs {
-            if thumb.slot < self.thumbs.len()
+            if thumb.request == self.thumbs_request
+                && thumb.slot < self.thumbs.len()
                 && let Some(buffer) =
                     image::RgbaImage::from_raw(thumb.width, thumb.height, thumb.bgra)
             {
@@ -390,6 +471,13 @@ impl Editor {
                 }
                 changed = true;
             }
+        }
+        if changed && crate::latency::enabled() {
+            crate::latency::clip_polled(
+                self.thumbs.iter().flatten().count(),
+                self.thumbs.len(),
+                self.frame.is_some(),
+            );
         }
         if shared.ended.swap(false, Ordering::AcqRel) && self.playing {
             self.playing = false;
@@ -404,7 +492,7 @@ impl Editor {
     }
 
     /// Tells the player the size pictures are drawn at and asks for the strip's cells once both are known.
-    fn sizes(&mut self, modal: (f32, f32)) -> bool {
+    fn sizes(&mut self, modal: (f32, f32), cx: &mut Context<Root>) -> bool {
         if !self.loaded {
             return false;
         }
@@ -412,8 +500,8 @@ impl Editor {
         let aspect = self.aspect();
         let layout = layout(modal, aspect);
         let size = (
-            (layout.video.0 * scale).ceil() as u32,
-            (layout.video.1 * scale).ceil() as u32,
+            ((layout.video.0 * scale).ceil() as u32).max(1),
+            ((layout.video.1 * scale).ceil() as u32).max(1),
         );
         if size != self.sent_size {
             self.sent_size = size;
@@ -421,15 +509,21 @@ impl Editor {
                 width: size.0,
                 height: size.1,
             });
-            // The picture on screen is of the old size: ask for it again.
+            // Re-request the current position at the exact display size without invalidating the
+            // initial frame already decoded by `open_at` (serial 1).
             if !self.playing {
-                self.seek(self.position);
+                self.reseek_for_size();
             }
         }
         let (width, count) = thumb_cells(layout.strip, aspect);
         let height = (STRIP_HEIGHT * scale).ceil() as u32;
         if self.thumbs_asked != Some((width, count, height)) {
             self.thumbs_asked = Some((width, count, height));
+            self.thumbs_request += 1;
+            // Cells of the old layout stand in until the new ones arrive.
+            for old in self.thumbs.drain(count.min(self.thumbs.len())..).flatten() {
+                cx.drop_image(old, None);
+            }
             self.thumbs.resize(count, None);
             let duration_ms = self.duration() * 1000.;
             let times = (0..count)
@@ -439,19 +533,24 @@ impl Editor {
                         .clamp(0., duration_ms) as u64
                 })
                 .collect();
-            self.player.send(Command::Thumbs { times, height });
+            crate::latency::clip_thumbs_asked(count);
+            self.player.send(Command::Thumbs {
+                times,
+                height,
+                focus_ms: (self.position * 1000.).round() as u64,
+                request: self.thumbs_request,
+            });
         }
-        // The waveform is computed again when the row's width changes.
+        // The waveform is computed once audio tracks finish decoding (or when the row width changes).
         let row = layout.strip.floor() as u32;
-        if self.waveform.as_ref().is_none_or(|(width, _)| *width != row) {
+        if self.audio_loaded && self.waveform.as_ref().is_none_or(|(width, _)| *width != row) {
             let voice: Vec<&[f32]> = self
                 .player
                 .shared
-                .loaded
+                .audio_tracks
                 .get()
-                .map(|loaded| {
-                    loaded
-                        .audio_tracks
+                .map(|tracks| {
+                    tracks
                         .iter()
                         .filter(|(name, _)| waveform::is_voice(name))
                         .map(|(_, samples)| samples.as_slice())
@@ -530,7 +629,7 @@ impl Root {
                             return false;
                         }
                         let changed = editor.poll(cx);
-                        let resized = editor.sizes(modal);
+                        let resized = editor.sizes(modal, cx);
                         if changed || resized {
                             cx.notify();
                         }
@@ -543,6 +642,51 @@ impl Root {
             }
         })
         .detach();
+    }
+
+    /// Closes the open editor without spawning a background `replace_metadata` write; returns a
+    /// deferred `(path, metadata)` closure if there were unsaved edits (used when sharing a clip so
+    /// `export_trimmed` reads the source file before `replace_metadata` renames over it on Windows).
+    pub(super) fn clips_detach_editor_for_share(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(PathBuf, Box<dyn FnOnce() -> dc_clips::ClipMetadata + Send>)> {
+        let mut editor = self
+            .clips
+            .engine
+            .ui
+            .modal
+            .as_mut()
+            .and_then(|modal| modal.editor.take())?;
+        editor.pause();
+        if let Some(old) = editor.frame.take() {
+            cx.drop_image(old, None);
+        }
+        for old in editor.thumbs.drain(..).flatten() {
+            cx.drop_image(old, None);
+        }
+        if !editor.edit.differs_from(&editor.clip.meta, &editor.preset) {
+            return None;
+        }
+        let units = editor
+            .player
+            .shared
+            .loaded
+            .get()
+            .map(|loaded| loaded.units.clone());
+        let edit = editor.edit.clone();
+        let meta = editor.clip.meta.clone();
+        let preset = editor.preset.clone();
+        let start_ms = (edit.crop.start * 1000.).round() as u64;
+        Some((
+            editor.clip.filepath.clone(),
+            Box::new(move || {
+                let thumbnail = units
+                    .as_ref()
+                    .and_then(|units| player::still_data_url(units, start_ms, (640, 360)));
+                edit.apply(&meta, &preset, thumbnail)
+            }),
+        ))
     }
 
     /// Writes an edit that changed something into the clip and drops the editor.
@@ -603,7 +747,17 @@ impl Root {
                 .background_executor()
                 .spawn(async move {
                     let meta = build();
-                    dc_clips::mp4::replace_metadata(&path, meta.to_json().as_bytes()).map(|()| meta)
+                    let strips = super::strip_cache::folder();
+                    let before = strips.as_ref().and_then(|_| super::strip_cache::key(&path));
+                    let written = dc_clips::mp4::replace_metadata(&path, meta.to_json().as_bytes());
+                    // The pictures did not change: the strip cut for the old file stays valid.
+                    if written.is_ok()
+                        && let (Some(folder), Some(before), Some(after)) =
+                            (strips, before, super::strip_cache::key(&path))
+                    {
+                        super::strip_cache::rekey(&folder, &before, &after);
+                    }
+                    written.map(|()| meta)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| match result {
@@ -617,6 +771,7 @@ impl Root {
                     {
                         cx.drop_image(old, None);
                     }
+                    this.clips.engine.ui.thumb_fallback.borrow_mut().forget(&id);
                     cx.notify();
                 }
                 Err(error) => {
@@ -792,6 +947,29 @@ impl Root {
             cx.notify();
         }
     }
+
+    /// Mutes or unmutes an individual voice participant (`{userId}:voice`) in the open clip editor.
+    pub(super) fn clips_toggle_user_audio(&mut self, user_id: String, cx: &mut Context<Self>) {
+        if let Some(editor) = self.clips_editor_mut() {
+            if !editor.edit.muted_users.remove(&user_id) {
+                editor.edit.muted_users.insert(user_id);
+            }
+            editor.rebuild_audio_clip();
+            if editor.playing {
+                let engine = Editor::audio_engine();
+                let key = editor.audio_key();
+                if let Some(clip) = editor.audio_clip.clone() {
+                    engine.set_speed(1.0);
+                    engine.set_volume(1.0);
+                    engine.set_muted(false);
+                    engine.play(&key, clip, editor.position);
+                } else if engine.status().key.as_deref() == Some(key.as_str()) {
+                    engine.pause();
+                }
+            }
+            cx.notify();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -815,5 +993,22 @@ mod tests {
         let (width, count) = thumb_cells(794., 16. / 9.);
         assert_eq!(width, 100);
         assert_eq!(count, 8);
+    }
+
+    #[test]
+    fn accept_frame_keeps_in_flight_first_frame_across_resize_but_rejects_stale_seeks() {
+        // Initial frame arrived at serial 2 after a resize bumped serial to 3 without changing position (`min = 2`).
+        assert!(Editor::accept_frame(2, 3, 2, false, false));
+        // Once the resized serial 3 arrives, it replaces the initial frame.
+        assert!(Editor::accept_frame(3, 3, 2, true, false));
+        // After a frame is already visible, an older resize serial is ignored.
+        assert!(!Editor::accept_frame(2, 3, 2, true, false));
+        // A real user seek bumps both `serial` and `min_accept_serial` to 4: serial 2 and 3 are rejected even when blank.
+        assert!(!Editor::accept_frame(2, 4, 4, false, false));
+        assert!(!Editor::accept_frame(3, 4, 4, false, false));
+        assert!(Editor::accept_frame(4, 4, 4, false, false));
+        // During playback, only exact `current_serial` is accepted.
+        assert!(!Editor::accept_frame(4, 5, 4, false, true));
+        assert!(Editor::accept_frame(5, 5, 5, false, true));
     }
 }

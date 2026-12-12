@@ -10,6 +10,10 @@
 //!   game with an account to link shows Connect Account). With no icon but an activity that is not a custom
 //!   status, the default activity glyph stands there instead. Bots get nothing. `hideTooltip` drops the icons where
 //!   a caller passes `hideTooltip`; neither of these two places does.
+//!   The plugin's `Tooltip` is module 664343 with its defaults: it closes on the icon's `mouseleave` and lets the
+//!   pointer through, so the card's buttons cannot be reached there. Here the card behaves as module 502572's
+//!   tooltip instead (`hover_popout::INTERACTIVE_TOOLTIP`): the icon, the card and its caret keep it open, and it
+//!   closes 100ms after the pointer has left them all, so its actions can be used.
 //! - `userPopout`: the profile popout's activity cards (module 646986) become every activity, as a carousel (one
 //!   card, then the arrows and a dot for each) or a list (`allActivitiesStyle`); a card after the first has no
 //!   buttons (in the carousel: unless it is of the same application as the first).
@@ -26,7 +30,7 @@
 //! the arrows' tooltips use the app's tooltip colour, not `--background-secondary-alt`.
 
 use super::super::live_activity::{Surface, asset_url};
-use super::super::{Root, color, icon, tooltip};
+use super::super::{Root, color, hover_popout, icon, tooltip};
 use crate::net::Request;
 use crate::plugins::State;
 use dc_state::{Id, User};
@@ -42,6 +46,18 @@ use std::collections::{HashMap, HashSet};
 const ID: &str = "BetterActivities";
 /// `xboxUrl` in `utils.tsx`.
 const XBOX: &str = "/assets/9a15d086141be29d9fcd.png";
+/// Cap visible circular icons on compact DM / member rows so 4+ simultaneous activities never crush
+/// the preview/status text or overflow the row; extra activities collapse into a compact `+N` badge.
+const MAX_ROW_ICONS: usize = 3;
+
+fn cap_row_icons(mut icons: Vec<ActivityIcon>, max_visible: usize) -> (Vec<ActivityIcon>, usize) {
+    if icons.len() <= max_visible {
+        return (icons, 0);
+    }
+    let extra = icons.len() - max_visible;
+    icons.truncate(max_visible);
+    (icons, extra)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Settings {
@@ -191,14 +207,19 @@ fn tail(activities: &[Value], pictures: Vec<(String, usize)>, special_first: boo
         {
             continue;
         }
-        let app_id = activities.get(activity).and_then(|a| text(a, "application_id"));
+        let app_id = activities
+            .get(activity)
+            .and_then(|a| text(a, "application_id"));
         if app_id.is_some_and(|id| seen_apps.contains(id)) {
             continue;
         }
         let name_key = activities.get(activity).and_then(|a| {
             text(a, "name").map(|name| (a["type"].as_u64(), name.to_ascii_lowercase()))
         });
-        if name_key.as_ref().is_some_and(|key| seen_names.contains(key)) {
+        if name_key
+            .as_ref()
+            .is_some_and(|key| seen_names.contains(key))
+        {
             continue;
         }
         if let Some(id) = app_id {
@@ -234,8 +255,7 @@ fn tail(activities: &[Value], pictures: Vec<(String, usize)>, special_first: boo
 }
 
 thread_local! {
-    /// The icon under the pointer, and where each drawn icon was last frame.
-    static HOVERED: RefCell<Option<SharedString>> = const { RefCell::new(None) };
+    /// Where each drawn icon was last frame.
     static ANCHORS: RefCell<HashMap<SharedString, Bounds<Pixels>>> = RefCell::new(HashMap::new());
     /// The applications already asked for.
     static ASKED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
@@ -314,26 +334,40 @@ impl Root {
             Some(Tail::Default) => {
                 Some(icon("inventory_unknown_game", 12., tint).into_any_element())
             }
-            Some(Tail::Icons(icons)) => Some(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(3.))
-                    .children(icons.into_iter().enumerate().map(|(index, entry)| {
-                        self.better_activities_icon(
-                            user.id,
-                            guild,
-                            activities,
-                            entry,
-                            format!("{place}-{}-{index}", user.id).into(),
-                            settings.icon_size,
-                            tint,
-                            cx,
-                        )
-                    }))
-                    .into_any_element(),
-            ),
+            Some(Tail::Icons(icons)) => {
+                let (visible, extra) = cap_row_icons(icons, MAX_ROW_ICONS);
+                Some(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(3.))
+                        .children(visible.into_iter().enumerate().map(|(index, entry)| {
+                            self.better_activities_icon(
+                                user.id,
+                                guild,
+                                activities,
+                                entry,
+                                format!("{place}-{}-{index}", user.id).into(),
+                                settings.icon_size,
+                                tint,
+                                cx,
+                            )
+                        }))
+                        .when(extra > 0, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .line_height(px(14.))
+                                    .font_weight(gpui::FontWeight(600.))
+                                    .text_color(color(tint))
+                                    .child(format!("+{extra}")),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            }
         };
         (element, remove_game)
     }
@@ -371,14 +405,19 @@ impl Root {
                 }
             },
         };
-        let hovered = HOVERED.with(|hovered| hovered.borrow().as_ref() == Some(&key));
-        let card = hovered
+        let card = self
+            .hover_popout_shown(&key)
             .then(|| ANCHORS.with(|anchors| anchors.borrow().get(&key).copied()))
             .flatten()
             .and_then(|anchor| {
-                let card =
-                    self.better_activities_card(user, guild, &activities[entry.activity], cx)?;
-                Some(tooltip::placed_card(anchor, card))
+                let card = self.better_activities_card(
+                    user,
+                    guild,
+                    key.clone(),
+                    &activities[entry.activity],
+                    cx,
+                )?;
+                Some(self.placed_card_reachable(key.clone(), anchor, card, cx))
             });
         let (stored, hover_key) = (key.clone(), key.clone());
         div()
@@ -397,16 +436,14 @@ impl Root {
                 .absolute()
                 .inset_0(),
             )
-            .on_hover(cx.listener(move |_, inside: &bool, _, cx| {
-                HOVERED.with(|hovered| {
-                    let mut hovered = hovered.borrow_mut();
-                    if *inside {
-                        *hovered = Some(hover_key.clone());
-                    } else if hovered.as_ref() == Some(&hover_key) {
-                        *hovered = None;
-                    }
-                });
-                cx.notify();
+            // The card holds its actions, so it stays open while the pointer crosses to it (module 502572).
+            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                this.hover_popout_trigger(
+                    hover_key.clone(),
+                    hover_popout::INTERACTIVE_TOOLTIP,
+                    *inside,
+                    cx,
+                );
             }))
             .children(card)
             .into_any_element()
@@ -417,6 +454,7 @@ impl Root {
         &self,
         user: Id,
         guild: Option<Id>,
+        hover_key: SharedString,
         activity: &Value,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -460,19 +498,27 @@ impl Root {
                 }
             }
         }
-        let palette = self.profile_palette(user, guild, false);
+        // `placed_card_reachable` mounts inside the viewer's `--background-surface-high` tooltip frame rather than
+        // the target user's Nitro profile gradient, so always use the viewer's foreground tokens for contrast.
         let card = self
-            .live_activity_cards_picked(
+            .live_activity_cards_in_hover(
                 user,
+                hover_key,
                 Surface::Popout,
-                palette.text,
-                palette.subtle,
+                color("--text-default").into(),
+                color("--interactive-text-default").into(),
                 Some(&[(index, true)]),
                 cx,
             )
             .into_iter()
             .next()?;
-        Some(div().w(px(252.)).overflow_hidden().child(card).into_any_element())
+        Some(
+            div()
+                .w(px(252.))
+                .overflow_hidden()
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     /// `showAllActivitiesComponent`: the popout's cards when the plugin takes them.
@@ -755,10 +801,7 @@ mod tests {
         assert_eq!(
             found,
             vec![
-                (
-                    "https://i.scdn.co/image/ab67616d0000b2731234".to_owned(),
-                    0
-                ),
+                ("https://i.scdn.co/image/ab67616d0000b2731234".to_owned(), 0),
                 ("https://cdn.example/cover.png".to_owned(), 1),
             ]
         );
@@ -803,5 +846,22 @@ mod tests {
                 "https://cdn.discordapp.com/app-assets/432980957394370572/rpc_hash.png".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn row_icons_cap_at_three_and_count_overflow() {
+        let make = |n: usize| -> Vec<ActivityIcon> {
+            (0..n)
+                .map(|i| ActivityIcon {
+                    glyph: Glyph::Picture(format!("https://cdn.example/{i}.png")),
+                    activity: i,
+                })
+                .collect()
+        };
+        let (vis3, extra3) = super::cap_row_icons(make(3), super::MAX_ROW_ICONS);
+        assert_eq!((vis3.len(), extra3), (3, 0));
+
+        let (vis5, extra5) = super::cap_row_icons(make(5), super::MAX_ROW_ICONS);
+        assert_eq!((vis5.len(), extra5), (3, 2));
     }
 }

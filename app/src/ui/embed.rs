@@ -720,9 +720,15 @@ impl Root {
         if super::plugin_hooks::image_link_keeps_url() {
             return false;
         }
-        self.pref_on("chat_embeds_render_embeds", true)
+        if !(self.pref_on("chat_embeds_render_embeds", true)
             && self.pref_on("chat_inline_media_links", true)
-            && content_is_inline_media(message)
+            && content_is_inline_media(message))
+        {
+            return false;
+        }
+        // FakeNitro draws the lone link as the emoji or sticker itself, and hides its image embed
+        // (`plugin_hooks/fake_nitro.rs`), so the text must stay. Read last: it parses the message.
+        !super::plugin_hooks::fake_nitro::transforms_message(message, &self.stores)
     }
 
     pub(super) fn embeds(&self, message: &Message, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -739,6 +745,10 @@ impl Root {
             .embeds
             .iter()
             .enumerate()
+            // FakeNitro's `shouldIgnoreEmbed`: the image embed of a link drawn as a fake emoji or sticker stays out.
+            .filter(|(_, embed)| {
+                !super::plugin_hooks::fake_nitro::should_ignore_embed(embed, message, &self.stores)
+            })
             .filter(|(_, embed)| !embed_layout::left_out(embed))
             .filter_map(|(index, embed)| self.embed(message, index, embed, suppress, cx))
             .collect();
@@ -1210,10 +1220,18 @@ impl Root {
                     .into_any_element(),
             );
         }
-        let player_src = super::provider_player::player_url(
-            &video.url,
-            embed.provider.as_deref().unwrap_or_default(),
-        );
+        let provider = embed.provider.as_deref().unwrap_or_default();
+        let player_source = match embed.url.as_deref() {
+            Some(page)
+                if provider == "YouTube"
+                    && dc_webhost::youtube::embed_url(&video.url).is_none()
+                    && dc_webhost::youtube::embed_url(page).is_some() =>
+            {
+                page
+            }
+            _ => video.url.as_str(),
+        };
+        let player_src = super::provider_player::player_url(player_source, provider);
         let play_icon = || {
             gpui::svg()
                 .path("icons/clips_play.svg")
@@ -1714,10 +1732,16 @@ impl Root {
                 });
         }
         let visible = reason.is_none_or(|_| is_embed_revealed(message_id, index));
+        let focused = super::motion::effective_focus(
+            !super::voice_video::client_unfocused(cx),
+            super::motion::window_visible(),
+            super::plugin_hooks::always_animate_enabled()
+                && !super::voice_video::is_fake_unfocused(),
+        );
         let animate_icons = visible
             && self.pref_on("animate_gifs", true)
             && !super::motion::reduced()
-            && !super::voice_video::client_unfocused(cx);
+            && focused;
         let max_width = embed.max_width().map(|width| width as f32);
         let fixed = embed_layout::fixed_width(embed)
             .map(|width| (width as f32).min(self.effective_content_width()));
@@ -2228,7 +2252,7 @@ mod tests {
                 "url": "https://example.com/loop.GIF?key=value",
                 "thumbnail": {
                     "url": "https://example.com/loop.GIF?key=value",
-                    "proxy_url": "https://images-ext-1.discordapp.net/preview.webp?format=webp",
+                    "proxy_url": "https://images-ext-1.discordapp.net/external/sig/https/example.com/preview.webp?format=webp",
                     "width": 360,
                     "height": 300
                 }
@@ -2239,7 +2263,7 @@ mod tests {
             wanted(&message, true),
             vec![(
                 image_key(message.id, 0, "image"),
-                "https://images-ext-1.discordapp.net/preview.webp?width=360&height=300".to_owned()
+                "https://images-ext-1.discordapp.net/external/sig/https/example.com/preview.webp?animated=true&width=360&height=300".to_owned()
             )]
         );
     }

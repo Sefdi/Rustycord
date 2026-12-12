@@ -399,6 +399,20 @@ pub(crate) fn def(id: &str) -> Option<&'static Def> {
     map.get(id).copied()
 }
 
+const MEDIA_SIZES: &[(&str, Lit)] = &[
+    ("16px", Lit::Int(16)),
+    ("32px", Lit::Int(32)),
+    ("48px", Lit::Int(48)),
+    ("56px", Lit::Int(56)),
+    ("64px", Lit::Int(64)),
+    ("96px", Lit::Int(96)),
+    ("128px", Lit::Int(128)),
+    ("160px", Lit::Int(160)),
+    ("256px", Lit::Int(256)),
+    ("512px", Lit::Int(512)),
+    ("1024px", Lit::Int(1024)),
+];
+
 const RPC_ACTIVITY_TYPES: &[(&str, Lit)] = &[
     ("Keep original", Lit::Int(-1)),
     ("Playing", Lit::Int(0)),
@@ -817,29 +831,14 @@ pub(crate) const IDLE_SETTINGS: &[(&str, &str, &str)] = &[
         "the server Members list does not draw active-Quest icons beside members in the main app yet",
     ),
     (
-        "SpotifyCrack",
-        "keepSpotifyActivityOnIdle",
-        "this client does not put your Spotify listening activity into your presence yet (shouldShowActivity's          place), so there is no idle check to lift",
-    ),
-    (
-        "StreamingCodecDisabler",
-        "disableAv1Codec",
-        "this client offers H264 only in a voice connection's codec list, so there is no AV1 entry to take out",
-    ),
-    (
-        "StreamingCodecDisabler",
-        "disableH265Codec",
-        "this client offers H264 only in a voice connection's codec list, so there is no H265 entry to take out",
-    ),
-    (
         "StreamingCodecDisabler",
         "disableVP8Codec",
-        "this client offers H264 only in a voice connection's codec list, so there is no VP8 entry to take out",
+        "this client offers AV1, H265, and H264 in a voice connection's codec list, so there is no VP8 entry to take out",
     ),
     (
         "StreamingCodecDisabler",
         "disableVP9Codec",
-        "this client offers H264 only in a voice connection's codec list, so there is no VP9 entry to take out",
+        "this client offers AV1, H265, and H264 in a voice connection's codec list, so there is no VP9 entry to take out",
     ),
     (
         "MoreCommands",
@@ -4922,6 +4921,107 @@ pub(crate) const DEFS: &[Def] = &[
                 label: "Recents",
                 description: "Add \"Remove from Recents\" option to the context menu of frequently used expressions",
                 kind: Kind::Switch { default: true },
+            },
+        ],
+    },
+    Def {
+        id: "FakeNitro",
+        name: "FakeNitro",
+        description: "Allows you to send fake emojis/stickers, use nitro themes, and stream in nitro quality",
+        origin: Origin::Vencord,
+        source: "src/plugins/fakeNitro/index.tsx",
+        authors: &[
+            "ArjixWasTaken",
+            "D3SOX",
+            "V",
+            "fawn",
+            "Captain",
+            "Nuckyz",
+            "AutumnVN",
+            "sadan",
+        ],
+        default_on: false,
+        settings: &[
+            Setting {
+                key: "enableEmojiBypass",
+                label: "Emoji bypass",
+                description: "Allows sending fake emojis (also bypasses missing permission to use custom emojis)",
+                kind: Kind::Switch { default: true },
+            },
+            Setting {
+                key: "emojiSize",
+                label: "Emoji size",
+                description: "Size of the emojis when sending",
+                kind: Kind::Select {
+                    options: MEDIA_SIZES,
+                    default: 2,
+                },
+            },
+            Setting {
+                key: "transformEmojis",
+                label: "Transform emojis",
+                description: "Whether to transform fake emojis into real ones",
+                kind: Kind::Switch { default: true },
+            },
+            Setting {
+                key: "enableStickerBypass",
+                label: "Sticker bypass",
+                description: "Allows sending fake stickers (also bypasses missing permission to use stickers)",
+                kind: Kind::Switch { default: true },
+            },
+            Setting {
+                key: "stickerSize",
+                label: "Sticker size",
+                description: "Size of the stickers when sending",
+                kind: Kind::Select {
+                    options: MEDIA_SIZES,
+                    default: 7,
+                },
+            },
+            Setting {
+                key: "transformStickers",
+                label: "Transform stickers",
+                description: "Whether to transform fake stickers into real ones",
+                kind: Kind::Switch { default: true },
+            },
+            Setting {
+                key: "transformCompoundSentence",
+                label: "Transform compound sentences",
+                description: "Whether to transform fake stickers and emojis in compound sentences (sentences with more content than just the fake emoji or sticker link)",
+                kind: Kind::Switch { default: false },
+            },
+            Setting {
+                key: "enableStreamQualityBypass",
+                label: "Stream quality bypass",
+                description: "Every Go Live resolution and frame rate, Source and 1440p 60 included, whatever the account and the server's boosts.",
+                kind: Kind::Switch { default: true },
+            },
+            Setting {
+                key: "useStickerHyperLinks",
+                label: "Sticker hyperlinks",
+                description: "Whether to use hyperlinks when sending fake stickers",
+                kind: Kind::Switch { default: true },
+            },
+            Setting {
+                key: "useEmojiHyperLinks",
+                label: "Emoji hyperlinks",
+                description: "Whether to use hyperlinks when sending fake emojis",
+                kind: Kind::Switch { default: true },
+            },
+            Setting {
+                key: "hyperLinkText",
+                label: "Hyperlink text",
+                description: "What text the hyperlink should use. {{NAME}} will be replaced with the emoji/sticker name.",
+                kind: Kind::Text {
+                    default: "{{NAME}}",
+                    max_len: 200,
+                },
+            },
+            Setting {
+                key: "disableEmbedPermissionCheck",
+                label: "No embed permission check",
+                description: "Whether to disable the embed permission check when sending fake emojis and stickers",
+                kind: Kind::Switch { default: false },
             },
         ],
     },

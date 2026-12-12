@@ -7,14 +7,15 @@
 //! without an audio stream advance cleanly on a monotonic [`Instant`] clock.
 
 use crate::video_container::{ContainerError, VideoTrack};
+use crate::video_source::{self, Index, ReadError, Source};
 use dc_media::{
     Picture,
-    decode::{VodConfig, VodDecoder},
+    decode::{VideoCodec, VodConfig, VodDecoder},
 };
 use dc_voice::voice_player::{self, Clip};
 use gpui::RenderImage;
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
@@ -27,6 +28,9 @@ const PREVIEW_AHEAD_100NS: i64 = 1_000_000;
 /// Maximum downloadable VOD MP4 size (100 MiB).
 pub(crate) const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
 const DEFAULT_FRAME_SECS: f64 = 1.0 / 30.0;
+/// How much of a downloading video's sound is decoded before it starts playing (48 kHz samples): half a second, so the
+/// sound runs ahead of what is heard.
+const SOUND_HEAD_SAMPLES: usize = 24_000;
 const SEEK_END_EPSILON: f64 = 0.02;
 /// How long a Play waits for the audio engine to apply it before its status is believed anyway (a stuck engine). The
 /// first sound of a session opens the output device, which takes a few hundred milliseconds on some machines.
@@ -124,16 +128,64 @@ pub(crate) struct MediaInfo {
     pub file_size: usize,
 }
 
+/// A single decoded VOD picture, either a CPU-converted BGRA `RenderImage` or (on Windows) an NV12 frame drawn by
+/// GPUI's DirectX YUV shader (zero-copy `SharedD3d11` when backed by D3D11VA, or `Cpu` NV12 for CPU/10-bit decode).
+#[derive(Clone)]
+pub(crate) enum VodFrame {
+    Image(Arc<RenderImage>),
+    #[cfg(windows)]
+    Nv12(Arc<gpui::Nv12Frame>),
+}
+
+#[cfg(test)]
+impl VodFrame {
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Image(img) => {
+                let sz = img.size(0);
+                (sz.width.0.max(0) as u32, sz.height.0.max(0) as u32)
+            }
+            #[cfg(windows)]
+            Self::Nv12(nv12) => (nv12.width, nv12.height),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct CpuNv12Bytes(Arc<[u8]>);
+
+#[cfg(windows)]
+impl AsRef<[u8]> for CpuNv12Bytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+fn retire_frame(retired: &mut Vec<Arc<RenderImage>>, frame: VodFrame) {
+    match frame {
+        VodFrame::Image(image) => retired.push(image),
+        #[cfg(windows)]
+        VodFrame::Nv12(_) => {}
+    }
+}
+
+fn push_unique_surface(retired_surfaces: &mut Vec<u64>, surface: u64) {
+    if !retired_surfaces.contains(&surface) {
+        retired_surfaces.push(surface);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct DecodedFrame {
     pub pts_secs: f64,
     pub duration_secs: f64,
-    pub image: Arc<RenderImage>,
+    pub frame: VodFrame,
 }
 
 pub(crate) struct TickResult {
-    pub frame: Option<Arc<RenderImage>>,
+    pub frame: Option<VodFrame>,
     pub retired: Vec<Arc<RenderImage>>,
+    pub retired_surfaces: Vec<u64>,
     pub status: LoadStatus,
     pub dimensions: Option<(u32, u32)>,
     pub duration: Option<f64>,
@@ -146,12 +198,53 @@ pub(crate) struct TickResult {
     pub needs_redraw: bool,
 }
 
+/// When each step of the worker's load was first reached, for the start's latency span.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LoadTimeline {
+    pub container: &'static str,
+    pub codec: &'static str,
+    pub backend: &'static str,
+    pub first_byte: Option<Instant>,
+    pub indexed: Option<Instant>,
+    pub decoder_open: Option<Instant>,
+    pub first_picture: Option<Instant>,
+    pub downloaded: Option<Instant>,
+    pub audio_ready: Option<Instant>,
+}
+
+/// A start being timed: from the play that began a load to its first picture on screen and its sound moving.
+#[derive(Clone, Copy, Debug)]
+struct StartSpan {
+    asked: Instant,
+    shown: Option<Instant>,
+    audio: Option<Instant>,
+}
+
+/// How long a start span waits for its picture and sound before it is reported with what it reached.
+const START_SPAN_GIVE_UP: Duration = Duration::from_secs(120);
+
 struct WorkerShared {
     status: LoadStatus,
+    timeline: LoadTimeline,
+    /// The file the worker plays, as it arrives.
+    source: Option<Arc<Source>>,
+    /// The file has a sound track: the picture waits for the sound before its clock runs.
+    audio_expected: bool,
     preloaded: Option<Arc<Vec<u8>>>,
+    /// Weak reference to the worker's downloaded file buffer so another player for the same URL (e.g. Lightbox)
+    /// can reuse the bytes without re-downloading or extending their lifetime.
+    live_bytes: std::sync::Weak<Vec<u8>>,
+    adapter_luid: Option<u64>,
+    #[cfg(windows)]
+    nv12_surface: Option<u64>,
+    #[cfg(windows)]
+    nv12_generation: u64,
+    #[cfg(windows)]
+    used_shared_nv12: bool,
     dimensions: Option<(u32, u32)>,
     duration_secs: Option<f64>,
     audio: Option<Arc<Clip>>,
+    audio_done: bool,
     /// What "Stats for Nerds" shows of the file, read once its bytes are in.
     media: Option<Arc<MediaInfo>>,
     /// Frames decoded into the ring (`getVideoPlaybackQuality().totalVideoFrames`).
@@ -163,6 +256,7 @@ struct WorkerShared {
     loaded_at: Option<Instant>,
     ring: VecDeque<DecodedFrame>,
     retired: Vec<Arc<RenderImage>>,
+    retired_surfaces: Vec<u64>,
     pending_seek_secs: Option<f64>,
     seek_generation: u64,
     eof_decoded: bool,
@@ -175,10 +269,22 @@ impl WorkerShared {
     fn new(preloaded: Option<Arc<Vec<u8>>>) -> Self {
         Self {
             status: LoadStatus::Idle,
+            timeline: LoadTimeline::default(),
+            source: None,
+            audio_expected: false,
             preloaded,
+            live_bytes: std::sync::Weak::new(),
+            adapter_luid: None,
+            #[cfg(windows)]
+            nv12_surface: None,
+            #[cfg(windows)]
+            nv12_generation: 0,
+            #[cfg(windows)]
+            used_shared_nv12: false,
             dimensions: None,
             duration_secs: None,
             audio: None,
+            audio_done: false,
             media: None,
             decoded_frames: 0,
             dropped_frames: 0,
@@ -186,6 +292,7 @@ impl WorkerShared {
             loaded_at: None,
             ring: VecDeque::with_capacity(RING_CAPACITY),
             retired: Vec::new(),
+            retired_surfaces: Vec::new(),
             pending_seek_secs: None,
             seek_generation: 0,
             eof_decoded: false,
@@ -195,9 +302,17 @@ impl WorkerShared {
         }
     }
 
+    /// Counts a picture put in the ring, and stamps the first.
+    fn picture_pushed(&mut self) {
+        self.decoded_frames += 1;
+        if self.timeline.first_picture.is_none() {
+            self.timeline.first_picture = Some(Instant::now());
+        }
+    }
+
     fn clear_ring(&mut self) {
         while let Some(frame) = self.ring.pop_front() {
-            self.retired.push(frame.image);
+            retire_frame(&mut self.retired, frame.frame);
         }
         self.eof_decoded = false;
     }
@@ -214,6 +329,8 @@ pub(crate) struct VodPlayer {
     url: String,
     sync: Arc<SyncState>,
     started: bool,
+    /// `true` after [`Self::suspend_idle`] stopped the worker while keeping the displayed paused frame and position.
+    suspended: bool,
     playing: bool,
     ended: bool,
     position_secs: f64,
@@ -237,10 +354,13 @@ pub(crate) struct VodPlayer {
     av: AvClock,
     epoch: Instant,
     worker: Option<std::thread::JoinHandle<()>>,
+    start_span: Option<StartSpan>,
     #[cfg(test)]
     test_engine: Option<Arc<voice_player::Engine>>,
     #[cfg(test)]
     last_applied_output: Option<(f32, bool)>,
+    #[cfg(test)]
+    last_start: Option<(StartSpan, LoadTimeline)>,
 }
 
 impl VodPlayer {
@@ -257,6 +377,7 @@ impl VodPlayer {
                 wake: Condvar::new(),
             }),
             started: false,
+            suspended: false,
             playing: false,
             ended: false,
             position_secs: 0.0,
@@ -273,10 +394,20 @@ impl VodPlayer {
             av: AvClock::default(),
             epoch: Instant::now(),
             worker: None,
+            start_span: None,
             #[cfg(test)]
             test_engine: None,
             #[cfg(test)]
             last_applied_output: None,
+            #[cfg(test)]
+            last_start: None,
+        }
+    }
+
+    /// Targets subsequent [`VodDecoder::new_gpu`] worker opens at the window's DXGI adapter LUID.
+    pub(crate) fn set_gpu_adapter_luid(&mut self, luid: Option<u64>) {
+        if let Ok(mut shared) = self.sync.shared.lock() {
+            shared.adapter_luid = luid;
         }
     }
 
@@ -331,6 +462,7 @@ impl VodPlayer {
             shared.shutdown = false;
         }
         self.started = true;
+        self.suspended = false;
         let sync = self.sync.clone();
         let url = self.url.clone();
         let key = self.key.clone();
@@ -425,8 +557,207 @@ impl VodPlayer {
         self.playing
     }
 
+    pub(crate) fn has_worker(&self) -> bool {
+        self.started && self.worker.is_some()
+    }
+
     pub(crate) fn ended(&self) -> bool {
         self.ended
+    }
+
+    pub(crate) fn live_bytes(&self) -> Option<Arc<Vec<u8>>> {
+        self.sync
+            .shared
+            .lock()
+            .ok()
+            .and_then(|shared| {
+                shared
+                    .live_bytes
+                    .upgrade()
+                    .or_else(|| shared.source.as_ref()?.whole())
+            })
+    }
+
+    /// Shuts down an idle paused `dc-video-vod` worker, its decoder, decoded lookahead ring, and decoded audio clip
+    /// while preserving `current_frame`, `position_secs`, duration, dimensions, and `media_info` so the paused tile
+    /// keeps painting without a blank flash and transparently restarts on Play or Seek.
+    ///
+    /// On Windows, any GPU-backed `SharedD3d11` paused frame is demoted to CPU NV12 (releasing `SharedNv12Handle` ->
+    /// `SharedNv12Pool` -> `D3d11Core`) and its old NV12 surface id is returned so the caller drops GPUI's opened
+    /// shared textures and fences immediately via `window.drop_nv12_surface`.
+    pub(crate) fn suspend_idle(&mut self) -> (bool, Vec<Arc<RenderImage>>, Vec<u64>) {
+        if self.playing || !self.has_worker() {
+            return (false, Vec::new(), Vec::new());
+        }
+        let mut retired = Vec::new();
+        let mut retired_surfaces = Vec::new();
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut preserved = match self.sync.shared.lock() {
+            Ok(mut shared) => {
+                shared.shutdown = true;
+                shared.clear_ring();
+                retired.append(&mut shared.retired);
+                for surface in shared.retired_surfaces.drain(..) {
+                    push_unique_surface(&mut retired_surfaces, surface);
+                }
+                shared.audio = None;
+                let status = match &shared.status {
+                    LoadStatus::Loading => LoadStatus::Idle,
+                    other => other.clone(),
+                };
+                WorkerShared {
+                    status,
+                    timeline: LoadTimeline::default(),
+                    source: None,
+                    audio_expected: false,
+                    preloaded: shared.preloaded.clone(),
+                    live_bytes: std::sync::Weak::new(),
+                    adapter_luid: shared.adapter_luid,
+                    #[cfg(windows)]
+                    nv12_surface: shared.nv12_surface,
+                    #[cfg(windows)]
+                    nv12_generation: shared.nv12_generation,
+                    #[cfg(windows)]
+                    used_shared_nv12: shared.used_shared_nv12,
+                    dimensions: shared.dimensions,
+                    duration_secs: shared.duration_secs,
+                    audio: None,
+                    audio_done: false,
+                    media: shared.media.clone(),
+                    decoded_frames: shared.decoded_frames,
+                    dropped_frames: shared.dropped_frames,
+                    late_before: None,
+                    loaded_at: shared.loaded_at,
+                    ring: VecDeque::new(),
+                    retired: Vec::new(),
+                    retired_surfaces: Vec::new(),
+                    pending_seek_secs: None,
+                    seek_generation: shared.seek_generation,
+                    eof_decoded: false,
+                    shutdown: false,
+                    #[cfg(feature = "capture")]
+                    forced_clock_secs: shared.forced_clock_secs,
+                }
+            }
+            Err(_) => return (false, retired, retired_surfaces),
+        };
+        #[cfg(windows)]
+        {
+            let tracked_surface = preserved.nv12_surface;
+            match self.current_frame.take() {
+                Some(DecodedFrame {
+                    pts_secs,
+                    duration_secs,
+                    frame: VodFrame::Nv12(nv12),
+                }) => {
+                    let old_surface = nv12.surface;
+                    match &nv12.source {
+                        gpui::Nv12Source::SharedD3d11(shared) => {
+                            let width = nv12.width;
+                            let height = nv12.height;
+                            let colour = nv12.colour;
+                            let cpu_bytes = shared.to_cpu_nv12();
+                            // Drop `nv12` right away so `SharedNv12Handle` lease releases immediately.
+                            drop(nv12);
+                            push_unique_surface(&mut retired_surfaces, old_surface);
+                            if let Some(s) = tracked_surface {
+                                push_unique_surface(&mut retired_surfaces, s);
+                            }
+                            if let Some(bytes) = cpu_bytes
+                                && bytes.len() == gpui::Nv12Frame::len(width, height)
+                            {
+                                let fresh_surface = gpui::Nv12Frame::new_surface();
+                                preserved.nv12_generation =
+                                    preserved.nv12_generation.wrapping_add(1);
+                                preserved.nv12_surface = Some(fresh_surface);
+                                preserved.used_shared_nv12 = false;
+                                self.current_frame = Some(DecodedFrame {
+                                    pts_secs,
+                                    duration_secs,
+                                    frame: VodFrame::Nv12(Arc::new(gpui::Nv12Frame {
+                                        surface: fresh_surface,
+                                        generation: preserved.nv12_generation,
+                                        width,
+                                        height,
+                                        source: gpui::Nv12Source::Cpu(Arc::new(CpuNv12Bytes(
+                                            bytes,
+                                        ))),
+                                        colour,
+                                    })),
+                                });
+                            } else {
+                                // Device lost / readback unavailable: fall back to static poster cleanly.
+                                preserved.nv12_surface = None;
+                                preserved.used_shared_nv12 = false;
+                            }
+                        }
+                        gpui::Nv12Source::Cpu(cpu) => {
+                            if preserved.used_shared_nv12 {
+                                // Earlier frames on `old_surface` used shared D3D11 slots: rotate surface id so GPUI
+                                // drops cached opened NT textures and fences for `old_surface` right away.
+                                let fresh_surface = gpui::Nv12Frame::new_surface();
+                                preserved.nv12_generation =
+                                    preserved.nv12_generation.wrapping_add(1);
+                                preserved.nv12_surface = Some(fresh_surface);
+                                preserved.used_shared_nv12 = false;
+                                push_unique_surface(&mut retired_surfaces, old_surface);
+                                if let Some(s) = tracked_surface {
+                                    push_unique_surface(&mut retired_surfaces, s);
+                                }
+                                self.current_frame = Some(DecodedFrame {
+                                    pts_secs,
+                                    duration_secs,
+                                    frame: VodFrame::Nv12(Arc::new(gpui::Nv12Frame {
+                                        surface: fresh_surface,
+                                        generation: preserved.nv12_generation,
+                                        width: nv12.width,
+                                        height: nv12.height,
+                                        source: gpui::Nv12Source::Cpu(Arc::clone(cpu)),
+                                        colour: nv12.colour,
+                                    })),
+                                });
+                            } else {
+                                self.current_frame = Some(DecodedFrame {
+                                    pts_secs,
+                                    duration_secs,
+                                    frame: VodFrame::Nv12(nv12),
+                                });
+                            }
+                        }
+                    }
+                }
+                other => {
+                    self.current_frame = other;
+                    if let Some(surface) = preserved.nv12_surface.take() {
+                        push_unique_surface(&mut retired_surfaces, surface);
+                    }
+                    preserved.used_shared_nv12 = false;
+                }
+            }
+        }
+        let old_sync = std::mem::replace(
+            &mut self.sync,
+            Arc::new(SyncState {
+                shared: Mutex::new(preserved),
+                wake: Condvar::new(),
+            }),
+        );
+        old_sync.wake.notify_all();
+        drop(self.worker.take());
+        self.started = false;
+        self.suspended = true;
+        if self.audio_started {
+            let engine = self.audio_engine();
+            let status = engine.status();
+            let still_ours = status.key.as_deref() == Some(&self.key)
+                || self.engine_asked.is_some_and(|(seq, _)| status.play_seq < seq);
+            if still_ours {
+                engine.stop();
+            }
+            self.audio_started = false;
+            self.engine_asked = None;
+        }
+        (true, retired, retired_surfaces)
     }
 
     pub(crate) fn play(&mut self, volume: f32, muted: bool) {
@@ -455,7 +786,7 @@ impl VodPlayer {
             }
             self.started = false;
         }
-        self.start_load();
+        let was_suspended = self.suspended;
         let (audio, duration) = self
             .sync
             .shared
@@ -465,6 +796,25 @@ impl VodPlayer {
         let restart = self.ended
             || duration
                 .is_some_and(|dur| dur > 0.0 && self.position_secs >= dur - SEEK_END_EPSILON);
+        if was_suspended && !restart {
+            if self.position_secs > 0.0
+                && let Ok(mut shared) = self.sync.shared.lock()
+            {
+                shared.seek_generation = shared.seek_generation.wrapping_add(1);
+                self.active_seek_generation = shared.seek_generation;
+                shared.pending_seek_secs = Some(self.position_secs);
+                shared.late_before = None;
+            }
+            self.frame_stale = self.current_frame.is_some();
+        }
+        if self.current_frame.is_none() && self.start_span.is_none() {
+            self.start_span = Some(StartSpan {
+                asked: Instant::now(),
+                shown: None,
+                audio: None,
+            });
+        }
+        self.start_load();
         if restart {
             self.seek(0.0);
         }
@@ -661,10 +1011,11 @@ impl VodPlayer {
         }
     }
 
-    /// Advances playback state for the current UI frame, pulling ready textures and returning retired GPU images for
-    /// `cx.drop_image(...)`.
+    /// Advances playback state for the current UI frame, pulling ready frames and returning retired GPU images (for
+    /// `cx.drop_image(...)`) and retired NV12 surface ids (for `window.drop_nv12_surface(...)`).
     pub(crate) fn tick(&mut self) -> TickResult {
         let mut retired = Vec::new();
+        let mut retired_surfaces = Vec::new();
         let (
             status,
             dimensions,
@@ -675,9 +1026,13 @@ impl VodPlayer {
             seek_gen,
             pending_seek,
             forced_clock,
+            sound_pending,
         ) = match self.sync.shared.lock() {
             Ok(mut shared) => {
                 retired.append(&mut shared.retired);
+                for surface in shared.retired_surfaces.drain(..) {
+                    push_unique_surface(&mut retired_surfaces, surface);
+                }
                 let forced = {
                     #[cfg(feature = "capture")]
                     {
@@ -698,12 +1053,14 @@ impl VodPlayer {
                     shared.seek_generation,
                     shared.pending_seek_secs.is_some(),
                     forced,
+                    shared.audio_expected && !shared.audio_done && shared.audio.is_none(),
                 )
             }
             Err(_) => {
                 return TickResult {
-                    frame: self.current_frame.as_ref().map(|f| f.image.clone()),
+                    frame: self.current_frame.as_ref().map(|f| f.frame.clone()),
                     retired,
+                    retired_surfaces,
                     status: LoadStatus::Failed("state lock poisoned".to_owned()),
                     dimensions: None,
                     duration: None,
@@ -791,9 +1148,9 @@ impl VodPlayer {
                 }
             }
         } else if self.playing {
-            if !matches!(status, LoadStatus::Ready) {
-                // Still loading: whether there is sound is not known yet, and nothing plays, so time stands still
-                // until the media is ready instead of skipping its start.
+            if !matches!(status, LoadStatus::Ready) || sound_pending {
+                // Still loading (or the file's sound is still on its way): nothing plays, so time stands still until
+                // the media is ready instead of skipping its start or playing it silent.
                 self.clock_base_secs = self.position_secs;
                 self.clock_anchor = Some(Instant::now());
             } else if let Some(anchor) = self.clock_anchor {
@@ -825,7 +1182,7 @@ impl VodPlayer {
         if seek_gen != self.active_seek_generation {
             self.active_seek_generation = seek_gen;
             if let Some(old) = self.current_frame.take() {
-                retired.push(old.image);
+                retire_frame(&mut retired, old.frame);
             }
         }
 
@@ -839,7 +1196,7 @@ impl VodPlayer {
                     if let Some(frame) = shared.ring.pop_front()
                         && let Some(skipped) = newest.replace(frame)
                     {
-                        retired.push(skipped.image);
+                        retire_frame(&mut retired, skipped.frame);
                         if self.playing {
                             shared.dropped_frames += 1;
                         }
@@ -847,7 +1204,7 @@ impl VodPlayer {
                 }
                 if let Some(frame) = newest {
                     if let Some(old) = self.current_frame.replace(frame) {
-                        retired.push(old.image);
+                        retire_frame(&mut retired, old.frame);
                     }
                     self.frame_stale = false;
                 }
@@ -857,7 +1214,7 @@ impl VodPlayer {
                     && let Some(frame) = shared.ring.pop_front()
                 {
                     if let Some(old) = self.current_frame.replace(frame) {
-                        retired.push(old.image);
+                        retire_frame(&mut retired, old.frame);
                     }
                     self.frame_stale = false;
                 }
@@ -882,6 +1239,9 @@ impl VodPlayer {
         if wake_worker {
             self.sync.wake.notify_all();
         }
+        if self.start_span.is_some() {
+            self.update_start_span(has_audio, &status);
+        }
 
         let buffered = loaded_at.is_some_and(|at| {
             duration.is_some_and(|d| d >= 1.0) && at.elapsed() >= Duration::from_millis(400)
@@ -894,8 +1254,9 @@ impl VodPlayer {
             || pending_seek;
 
         TickResult {
-            frame: self.current_frame.as_ref().map(|f| f.image.clone()),
+            frame: self.current_frame.as_ref().map(|f| f.frame.clone()),
             retired,
+            retired_surfaces,
             status,
             dimensions,
             duration,
@@ -909,19 +1270,93 @@ impl VodPlayer {
         }
     }
 
-    /// Drains all GPU textures held by this player so the caller can drop them via `cx.drop_image(...)`.
-    pub(crate) fn take_all_images(&mut self) -> Vec<Arc<RenderImage>> {
-        let mut out = Vec::new();
+    /// Stamps the start span's picture and sound, and reports it to the latency spans once both are in (or the sound
+    /// is known to be missing), when the load failed, or after [`START_SPAN_GIVE_UP`].
+    fn update_start_span(&mut self, has_audio: bool, status: &LoadStatus) {
+        let Some(mut span) = self.start_span else {
+            return;
+        };
+        let now = Instant::now();
+        if span.shown.is_none() && self.current_frame.is_some() {
+            span.shown = Some(now);
+        }
+        if span.audio.is_none() && has_audio && self.audio_started && self.engine_asked.is_none() {
+            let engine = self.audio_engine().status();
+            if engine.key.as_deref() == Some(&self.key) && engine.playing && engine.rendered > 0 {
+                span.audio = Some(now);
+            }
+        }
+        let (timeline, audio_done) = self
+            .sync
+            .shared
+            .lock()
+            .map(|shared| {
+                let mut timeline = shared.timeline;
+                if let Some(at) = shared.source.as_ref().and_then(|source| source.completed_at()) {
+                    timeline.downloaded = Some(at);
+                }
+                (timeline, shared.audio_done)
+            })
+            .unwrap_or_default();
+        let silent = audio_done && !has_audio;
+        let done = span.shown.is_some() && (span.audio.is_some() || silent);
+        let failed = matches!(status, LoadStatus::Failed(_));
+        if !(done || failed || now.saturating_duration_since(span.asked) >= START_SPAN_GIVE_UP) {
+            self.start_span = Some(span);
+            return;
+        }
+        self.start_span = None;
+        let since = |at: Option<Instant>| {
+            at.map(|at| at.saturating_duration_since(span.asked).as_secs_f64() * 1000.0)
+        };
+        crate::latency::video_started(crate::latency::VideoRecord {
+            seq: 0,
+            container: timeline.container,
+            codec: timeline.codec,
+            backend: timeline.backend,
+            first_byte_ms: since(timeline.first_byte),
+            indexed_ms: since(timeline.indexed),
+            decoder_ms: since(timeline.decoder_open),
+            first_picture_ms: since(timeline.first_picture),
+            shown_ms: since(span.shown),
+            audio_ms: since(span.audio),
+            downloaded_ms: since(timeline.downloaded),
+        });
+        #[cfg(test)]
+        {
+            self.last_start = Some((span, timeline));
+        }
+    }
+
+    /// Drains all GPU images and NV12 surface ids held by this player so the caller can release them via
+    /// `cx.drop_image(...)` and `window.drop_nv12_surface(...)`.
+    pub(crate) fn take_all_images(&mut self) -> (Vec<Arc<RenderImage>>, Vec<u64>) {
+        let mut images = Vec::new();
+        let mut surfaces = Vec::new();
         if let Some(frame) = self.current_frame.take() {
-            out.push(frame.image);
+            match frame.frame {
+                VodFrame::Image(img) => images.push(img),
+                #[cfg(windows)]
+                VodFrame::Nv12(nv12) => push_unique_surface(&mut surfaces, nv12.surface),
+            }
         }
         if let Ok(mut shared) = self.sync.shared.lock() {
             shared.shutdown = true;
             shared.clear_ring();
-            out.append(&mut shared.retired);
+            images.append(&mut shared.retired);
+            for surface in shared.retired_surfaces.drain(..) {
+                push_unique_surface(&mut surfaces, surface);
+            }
+            #[cfg(windows)]
+            {
+                if let Some(surface) = shared.nv12_surface.take() {
+                    push_unique_surface(&mut surfaces, surface);
+                }
+                shared.used_shared_nv12 = false;
+            }
         }
         self.sync.wake.notify_all();
-        out
+        (images, surfaces)
     }
 
     #[cfg(test)]
@@ -949,38 +1384,195 @@ impl Drop for VodPlayer {
     }
 }
 
-fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
-    let bytes = {
-        let preloaded = sync
-            .shared
-            .lock()
-            .ok()
-            .and_then(|shared| shared.preloaded.clone());
-        match preloaded {
-            Some(bytes) => Ok(bytes),
-            None => fetch_video_bytes(&url).map(Arc::new),
-        }
+/// Closes a worker's file when the worker ends, so its fetches stop.
+struct CloseOnExit(Arc<Source>);
+
+impl Drop for CloseOnExit {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Ends the load with `reason`, letting go of the part of the file that arrived.
+fn fail(sync: &SyncState, reason: String) {
+    if let Ok(mut shared) = sync.shared.lock() {
+        shared.status = LoadStatus::Failed(reason);
+        shared.source = None;
+    }
+}
+
+/// The file a worker plays: in memory already (seeded bytes, a test or capture file), or fetched from `url` as it plays.
+fn open_source(url: &str, sync: &SyncState) -> Result<Arc<Source>, String> {
+    let preloaded = sync
+        .shared
+        .lock()
+        .ok()
+        .and_then(|shared| shared.preloaded.clone());
+    if let Some(bytes) = preloaded {
+        return Ok(Source::complete(bytes));
+    }
+    #[cfg(any(test, feature = "capture"))]
+    if (cfg!(test) || crate::storage::is_capture_run())
+        && let Some(path) = url.strip_prefix("file:")
+    {
+        let local = path.trim_start_matches("//");
+        return std::fs::read(local)
+            .map(|bytes| Source::complete(Arc::new(bytes)))
+            .map_err(|error| format!("file read failed: {error}"));
+    }
+    let source = Source::pending();
+    video_source::fetch(url, &source, MAX_VIDEO_BYTES)?;
+    Ok(source)
+}
+
+/// The number of sound tracks in an MP4 header.
+fn sound_tracks(header: &[u8]) -> usize {
+    use crate::spinner::{boxes, child, path};
+    let Some(moov) = child(header, b"moov") else {
+        return 0;
     };
-    let bytes = match bytes {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            if let Ok(mut shared) = sync.shared.lock() {
-                shared.status = LoadStatus::Failed(error);
+    boxes(moov)
+        .into_iter()
+        .filter(|entry| &entry.kind == b"trak")
+        .filter(|trak| {
+            path(trak.payload, &[b"mdia", b"hdlr"]).and_then(|hdlr| hdlr.get(8..12)) == Some(b"soun")
+        })
+        .count()
+}
+
+/// Gives the decoded sound to the player.
+fn publish_sound(sync: &SyncState, clip: &Arc<Clip>) {
+    if let Ok(mut shared) = sync.shared.lock()
+        && !shared.shutdown
+    {
+        shared.timeline.audio_ready.get_or_insert_with(Instant::now);
+        shared.audio = Some(Arc::clone(clip));
+    }
+}
+
+/// Decodes a video's sound on its own thread: as the file downloads when it is an MP4 with one AAC track (the clip
+/// grows while it plays), else from the whole file once it is in. Opening the picture never waits for it.
+fn decode_sound(source: Arc<Source>, progressive: bool, capacity: usize, sync: Arc<SyncState>) {
+    let stopped = {
+        let sync = Arc::clone(&sync);
+        move || sync.shared.lock().map_or(true, |shared| shared.shutdown)
+    };
+    let mut done = false;
+    if progressive {
+        let capacity = capacity.min(dc_voice::sound::ATTACHMENT_MAX_SECONDS * 48_000);
+        let (clip, writer) = Clip::growing(capacity);
+        let clip = Arc::new(clip);
+        let mut published = false;
+        let reader = video_source::Reader::new(Arc::clone(&source), Arc::new(stopped.clone()));
+        let scanned = source.demux_len().map(|len| len as u64);
+        let decoded = dc_voice::sound::decode_stream(reader, scanned, |samples| {
+            writer.push(samples);
+            if !published && writer.len() >= SOUND_HEAD_SAMPLES {
+                publish_sound(&sync, &clip);
+                published = true;
             }
+            !stopped()
+        });
+        writer.finish();
+        if let Err(error) = decoded {
+            debug!("VOD streamed sound stopped: {error}");
+        }
+        if !writer.is_empty() {
+            if !published {
+                publish_sound(&sync, &clip);
+            }
+            done = true;
+        }
+    }
+    if !done
+        && let Ok(bytes) = source.whole_when_in(&stopped)
+    {
+        let audio = dc_clips::mp4::read_clip(&mut std::io::Cursor::new(bytes.as_slice()))
+            .ok()
+            .filter(|clip| !clip.audio.is_empty())
+            .map(|clip| clip.decode_mixed_mono(None))
+            .filter(|samples| !samples.is_empty())
+            .map(|samples| Arc::new(Clip::from_samples(samples)))
+            .or_else(|| Clip::from_shared_file(bytes).ok().map(Arc::new));
+        if let Some(clip) = audio {
+            publish_sound(&sync, &clip);
+        }
+    }
+    if let Ok(mut shared) = sync.shared.lock()
+        && !shared.shutdown
+    {
+        if let Some(clip_secs) = shared.audio.as_ref().map(|clip| clip.seconds())
+            && let Some(duration) = shared.duration_secs
+        {
+            shared.duration_secs = Some(duration.max(clip_secs));
+        }
+        shared.audio_done = true;
+    }
+}
+
+fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
+    let source = match open_source(&url, &sync) {
+        Ok(source) => source,
+        Err(error) => {
+            fail(&sync, error);
             return;
         }
     };
+    let _close = CloseOnExit(Arc::clone(&source));
     if let Ok(mut shared) = sync.shared.lock() {
-        shared.media = Some(Arc::new(MediaInfo {
-            codec: crate::mp4_info::read(&bytes),
-            file_size: bytes.len(),
-        }));
+        shared.source = Some(Arc::clone(&source));
+    }
+    let shutdown = || sync.shared.lock().map_or(true, |shared| shared.shutdown);
+    let index = match source.index(&shutdown) {
+        Ok(index) => index,
+        Err(ReadError::Cancelled) => return,
+        Err(ReadError::Failed(error)) => {
+            fail(&sync, error);
+            return;
+        }
+    };
+    // Exactly one of these holds what the track is read from: the whole file, or its head (`ftyp`, `moov`) while the
+    // rest arrives.
+    let (whole, header, file_size) = match index {
+        Index::Whole(bytes) => {
+            let size = bytes.len();
+            (Some(bytes), Vec::new(), size)
+        }
+        Index::Moov { header, total } => (None, header, total),
+    };
+    let info_bytes: &[u8] = whole.as_deref().map_or(&header, Vec::as_slice);
+    let codec = crate::mp4_info::read(info_bytes);
+    let progressive_sound = whole.is_none()
+        && codec
+            .audio_codec
+            .as_deref()
+            .is_some_and(|codec| codec.starts_with("mp4a"))
+        && sound_tracks(&header) == 1;
+    let audio_expected = codec.audio_codec.is_some();
+    if let Ok(mut shared) = sync.shared.lock() {
+        shared.timeline.first_byte = source.first_byte();
+        shared.audio_expected = audio_expected;
+        shared.media = Some(Arc::new(MediaInfo { codec, file_size }));
+        if let Some(bytes) = &whole {
+            shared.live_bytes = Arc::downgrade(bytes);
+        }
         if shared.shutdown {
             return;
         }
     }
-    let track = match VideoTrack::read(&bytes) {
-        Ok(track) => track,
+    let track = match whole.as_deref() {
+        Some(bytes) => VideoTrack::read(bytes),
+        None => VideoTrack::read_mp4_moov(&header, file_size),
+    };
+    let track = match track {
+        Ok(track) => {
+            if let Ok(mut shared) = sync.shared.lock() {
+                shared.timeline.indexed.get_or_insert_with(Instant::now);
+                shared.timeline.container = track.container().label();
+                shared.timeline.codec = track.codec().label();
+            }
+            track
+        }
         Err(error) => {
             let reason = match error {
                 ContainerError::UnsupportedCodec { container, codec } => {
@@ -991,11 +1583,47 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                 }
                 ContainerError::Malformed(msg) => format!("container error ({key}): {msg}"),
             };
-            if let Ok(mut shared) = sync.shared.lock() {
-                shared.status = LoadStatus::Failed(reason);
-            }
+            fail(&sync, reason);
             return;
         }
+    };
+    // The sound decodes on its own thread so opening the video decoder and rendering frame 0 never wait on it.
+    {
+        let capacity = {
+            let (_, total_100ns, _) = track.vod_timing();
+            usize::try_from(total_100ns.max(0) / 10_000_000 + 1).unwrap_or(0) * 48_000
+        };
+        let audio_source = Arc::clone(&source);
+        let audio_sync = Arc::clone(&sync);
+        let spawned = if audio_expected || whole.is_some() {
+            std::thread::Builder::new()
+                .name("dc-video-vod-audio".to_owned())
+                .spawn(move || decode_sound(audio_source, progressive_sound, capacity, audio_sync))
+                .is_ok()
+        } else {
+            false
+        };
+        if !spawned && let Ok(mut shared) = sync.shared.lock() {
+            shared.audio_done = true;
+        }
+    }
+    // A sample of the file: from memory, or once its bytes arrive. A newer seek or the player stopping cancels the
+    // wait.
+    let read_unit = |index: usize, generation: u64| -> Result<Vec<u8>, ReadError> {
+        if whole.is_some() {
+            return track.vod_sample(index).map_err(ReadError::Failed);
+        }
+        let (offset, len) = track
+            .sample_location(index)
+            .ok_or_else(|| ReadError::Failed("sample not found".to_owned()))?;
+        let cancel = || {
+            sync.shared.lock().map_or(true, |shared| {
+                shared.shutdown || shared.seek_generation != generation
+            })
+        };
+        source
+            .read(offset, len, &cancel, |raw| track.unit_from(index, raw))?
+            .map_err(ReadError::Failed)
     };
     let (samples, total_100ns, reorder_depth) = {
         let (samples, total_100ns, reorder_depth) = track.vod_timing();
@@ -1010,7 +1638,20 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         height: dimensions.map(|(_, h)| h),
         extra_data: track.extra_data(),
     };
-    let mut decoder = match VodDecoder::new(config) {
+    let mut colour = dc_media::Colour::default();
+    update_h264_colour(config.codec, &config.extra_data, &mut colour);
+    let adapter_luid = sync
+        .shared
+        .lock()
+        .ok()
+        .and_then(|shared| shared.adapter_luid);
+    let use_gpu_nv12 = crate::ui::Root::gpu_video() && transform.is_identity();
+    let opened = if use_gpu_nv12 {
+        VodDecoder::new_gpu(config, adapter_luid)
+    } else {
+        VodDecoder::new(config)
+    };
+    let mut decoder = match opened {
         Ok(decoder) => decoder,
         Err(error) => {
             if let Ok(mut shared) = sync.shared.lock() {
@@ -1023,6 +1664,13 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         }
     };
     decoder.set_reorder(reorder_depth);
+    if let Ok(mut shared) = sync.shared.lock() {
+        shared
+            .timeline
+            .decoder_open
+            .get_or_insert_with(Instant::now);
+        shared.timeline.backend = decoder.backend_name();
+    }
     debug!(
         key,
         container = track.container().label(),
@@ -1032,21 +1680,13 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         "VOD video decoder started"
     );
     let video_secs = (total_100ns as f64) / 10_000_000.0;
-    let audio = dc_clips::mp4::read_clip(&mut std::io::Cursor::new(bytes.as_slice()))
-        .ok()
-        .filter(|clip| !clip.audio.is_empty())
-        .map(|clip| clip.decode_mixed_mono(None))
-        .filter(|samples| !samples.is_empty())
-        .map(|samples| Arc::new(Clip::from_samples(samples)))
-        .or_else(|| Clip::from_file(bytes.as_ref().clone()).ok().map(Arc::new));
-    let duration_secs = audio
-        .as_ref()
-        .map_or(video_secs, |clip| video_secs.max(clip.seconds()));
-
     if let Ok(mut shared) = sync.shared.lock() {
+        let duration_secs = shared
+            .audio
+            .as_ref()
+            .map_or(video_secs, |clip| video_secs.max(clip.seconds()));
         shared.dimensions = display_dimensions;
         shared.duration_secs = Some(duration_secs);
-        shared.audio = audio;
         shared.loaded_at = Some(Instant::now());
         shared.status = LoadStatus::Ready;
     }
@@ -1141,9 +1781,23 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                 let batch = if decode_idx < samples.len() {
                     let sample = &samples[decode_idx];
                     decode_idx += 1;
-                    match track.vod_sample(sample.index) {
-                        Ok(au) => decoder.decode(&au, sample.pts_100ns, sample.is_sync),
-                        Err(error) => {
+                    match read_unit(sample.index, active_gen) {
+                        Ok(au) => {
+                            if sample.is_sync {
+                                update_h264_colour(track.codec(), &au, &mut colour);
+                            }
+                            decoder.decode(&au, sample.pts_100ns, sample.is_sync)
+                        }
+                        Err(ReadError::Cancelled) => {
+                            decode_idx -= 1;
+                            aborted = true;
+                            break;
+                        }
+                        Err(ReadError::Failed(error)) => {
+                            if let Some(reason) = source.failure() {
+                                fail(&sync, reason);
+                                return;
+                            }
                             debug!("VOD sample error at {}: {error}", sample.index);
                             continue;
                         }
@@ -1169,31 +1823,35 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                     if pts_100ns < target_100ns && lookahead.is_empty() {
                         if !previewed && target_100ns - pts_100ns > PREVIEW_AHEAD_100NS {
                             previewed = true;
-                            if let Some(image) = picture_to_render_image(&picture, transform) {
+                            if let Some(frame_visual) =
+                                picture_to_vod_frame(picture.clone(), transform, &sync, colour)
+                            {
                                 let frame = DecodedFrame {
                                     pts_secs: (pts_100ns as f64) / 10_000_000.0,
                                     duration_secs: lookup_duration(pts_100ns),
-                                    image,
+                                    frame: frame_visual,
                                 };
                                 if let Ok(mut shared) = sync.shared.lock() {
                                     if shared.seek_generation == active_gen && !shared.shutdown {
                                         shared.ring.push_back(frame);
-                                        shared.decoded_frames += 1;
+                                        shared.picture_pushed();
                                     } else {
-                                        shared.retired.push(frame.image);
+                                        retire_frame(&mut shared.retired, frame.frame);
                                     }
                                 }
                             }
                         }
                         pre_target = Some((pts_100ns, picture));
                     } else {
-                        let Some(image) = picture_to_render_image(&picture, transform) else {
+                        let Some(frame_visual) =
+                            picture_to_vod_frame(picture, transform, &sync, colour)
+                        else {
                             continue;
                         };
                         lookahead.push(DecodedFrame {
                             pts_secs: (pts_100ns as f64) / 10_000_000.0,
                             duration_secs: lookup_duration(pts_100ns),
-                            image,
+                            frame: frame_visual,
                         });
                         if lookahead.len() >= 2 {
                             seek_done = true;
@@ -1212,17 +1870,17 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                     Some(DecodedFrame {
                         pts_secs: (pts_100ns as f64) / 10_000_000.0,
                         duration_secs: lookup_duration(pts_100ns),
-                        image: picture_to_render_image(&picture, transform)?,
+                        frame: picture_to_vod_frame(picture, transform, &sync, colour)?,
                     })
                 })
             };
             if let Ok(mut shared) = sync.shared.lock() {
                 if aborted || shared.shutdown || shared.seek_generation != active_gen {
                     if let Some(old) = pre_target {
-                        shared.retired.push(old.image);
+                        retire_frame(&mut shared.retired, old.frame);
                     }
                     for old in lookahead {
-                        shared.retired.push(old.image);
+                        retire_frame(&mut shared.retired, old.frame);
                     }
                 } else {
                     if shared.dimensions.is_none() {
@@ -1230,11 +1888,11 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                     }
                     if let Some(frame) = pre_target {
                         shared.ring.push_back(frame);
-                        shared.decoded_frames += 1;
+                        shared.picture_pushed();
                     }
                     for frame in lookahead {
                         shared.ring.push_back(frame);
-                        shared.decoded_frames += 1;
+                        shared.picture_pushed();
                     }
                     if decode_idx > samples.len() {
                         shared.eof_decoded = true;
@@ -1251,9 +1909,23 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         let batch = if decode_idx < samples.len() {
             let sample = &samples[decode_idx];
             decode_idx += 1;
-            match track.vod_sample(sample.index) {
-                Ok(au) => decoder.decode(&au, sample.pts_100ns, sample.is_sync),
-                Err(error) => {
+            match read_unit(sample.index, active_gen) {
+                Ok(au) => {
+                    if sample.is_sync {
+                        update_h264_colour(track.codec(), &au, &mut colour);
+                    }
+                    decoder.decode(&au, sample.pts_100ns, sample.is_sync)
+                }
+                Err(ReadError::Cancelled) => {
+                    // A seek or the player stopping: the loop's top takes it up, and this sample is read again.
+                    decode_idx -= 1;
+                    continue;
+                }
+                Err(ReadError::Failed(error)) => {
+                    if let Some(reason) = source.failure() {
+                        fail(&sync, reason);
+                        return;
+                    }
                     debug!("VOD sample read error: {error}");
                     continue;
                 }
@@ -1307,11 +1979,11 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                 continue;
             }
             skipped_in_a_row = 0;
-            if let Some(image) = picture_to_render_image(&picture, transform) {
+            if let Some(frame_visual) = picture_to_vod_frame(picture, transform, &sync, colour) {
                 converted.push(DecodedFrame {
                     pts_secs,
                     duration_secs,
-                    image,
+                    frame: frame_visual,
                 });
             }
         }
@@ -1319,7 +1991,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         if let Ok(mut shared) = sync.shared.lock() {
             if shared.shutdown || shared.seek_generation != active_gen {
                 for old in converted {
-                    shared.retired.push(old.image);
+                    retire_frame(&mut shared.retired, old.frame);
                 }
                 continue;
             }
@@ -1330,7 +2002,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
             shared.dropped_frames += late;
             for frame in converted {
                 shared.ring.push_back(frame);
-                shared.decoded_frames += 1;
+                shared.picture_pushed();
             }
             if decode_idx > samples.len() {
                 shared.eof_decoded = true;
@@ -1359,6 +2031,69 @@ fn resumes_toward(
     decode_idx > key_idx
         && decode_idx <= samples
         && last_out_100ns.is_some_and(|last| last < target_100ns)
+}
+
+fn update_h264_colour(codec: VideoCodec, data: &[u8], colour: &mut dc_media::Colour) {
+    if codec != VideoCodec::H264 || data.is_empty() {
+        return;
+    }
+    if let Some(sps) =
+        dc_media::h264::nals(data).find(|nal| nal[0] & 31 == dc_media::h264::NAL_SPS)
+    {
+        *colour = dc_media::Colour::from_signal(dc_media::h264::video_signal(sps));
+    }
+}
+
+fn picture_to_vod_frame(
+    picture: Picture,
+    transform: crate::video_container::VideoTransform,
+    sync: &SyncState,
+    colour: dc_media::Colour,
+) -> Option<VodFrame> {
+    #[cfg(windows)]
+    if crate::ui::Root::gpu_video()
+        && transform.is_identity()
+        && crate::ui::Root::gpu_picture(&picture)
+    {
+        let (surface, generation) = {
+            let mut shared = sync.shared.lock().ok()?;
+            if shared.shutdown {
+                return None;
+            }
+            let surface = *shared
+                .nv12_surface
+                .get_or_insert_with(gpui::Nv12Frame::new_surface);
+            shared.nv12_generation = shared.nv12_generation.wrapping_add(1);
+            if picture.is_gpu() {
+                shared.used_shared_nv12 = true;
+            }
+            (surface, shared.nv12_generation)
+        };
+        let width = picture.width;
+        let height = picture.height;
+        return Some(VodFrame::Nv12(Arc::new(gpui::Nv12Frame {
+            surface,
+            generation,
+            width,
+            height,
+            source: crate::ui::Root::nv12_source(Arc::new(picture)),
+            colour: gpui::Nv12Colour {
+                bt709: colour.bt709,
+                full_range: colour.full_range,
+                chroma_centred: colour.chroma_centred,
+            },
+        })));
+    }
+    #[cfg(windows)]
+    if let Ok(mut shared) = sync.shared.lock()
+        && let Some(old_surface) = shared.nv12_surface.take()
+    {
+        push_unique_surface(&mut shared.retired_surfaces, old_surface);
+        shared.used_shared_nv12 = false;
+    }
+    #[cfg(not(windows))]
+    let _ = (sync, colour);
+    picture_to_render_image(&picture, transform).map(VodFrame::Image)
 }
 
 fn picture_to_render_image(
@@ -1391,50 +2126,6 @@ fn picture_to_render_image(
     Some(Arc::new(
         RenderImage::new(vec![image::Frame::new(buffer)]).transient(),
     ))
-}
-
-fn fetch_video_bytes(url: &str) -> Result<Vec<u8>, String> {
-    #[cfg(any(test, feature = "capture"))]
-    if (cfg!(test) || crate::storage::is_capture_run())
-        && let Some(path) = url.strip_prefix("file:")
-    {
-        let local = path.trim_start_matches("//");
-        return std::fs::read(local).map_err(|error| format!("file read failed: {error}"));
-    }
-    if url.is_empty() {
-        return Err("empty video URL".to_owned());
-    }
-    if !url.starts_with("https://") {
-        return Err("refusing non-HTTPS video URL".to_owned());
-    }
-    static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
-    let runtime = RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()
-                .ok()
-        })
-        .as_ref()
-        .ok_or("no HTTP runtime")?;
-    let url = url.to_owned();
-    runtime.block_on(async move {
-        let fetch = dc_http::download::Fetch {
-            max_bytes: MAX_VIDEO_BYTES,
-            timeout: Some(Duration::from_secs(60)),
-            redirects: 5,
-            https_redirects: true,
-        };
-        match dc_http::download::get(&url, fetch).await {
-            Ok(file) => Ok(file.bytes),
-            Err(dc_http::download::Failure::Status(code)) => Err(format!("HTTP {code}")),
-            Err(dc_http::download::Failure::TooLarge) => {
-                Err("video exceeds 100 MiB size limit".to_owned())
-            }
-            Err(error) => Err(error.to_string()),
-        }
-    })
 }
 
 /// Generates an offline multi-frame H.264 MP4 fixture with `stss` keyframes and distinct colored frames (`[R, G, B]`)
@@ -1658,7 +2349,12 @@ mod tests {
     fn wait_ready(player: &mut VodPlayer) -> TickResult {
         for _ in 0..200 {
             let tick = player.tick();
-            if matches!(tick.status, LoadStatus::Ready) && tick.frame.is_some() {
+            let audio_done = player
+                .sync
+                .shared
+                .lock()
+                .is_ok_and(|shared| shared.audio_done);
+            if matches!(tick.status, LoadStatus::Ready) && tick.frame.is_some() && audio_done {
                 return tick;
             }
             if let LoadStatus::Failed(ref err) = tick.status
@@ -1717,10 +2413,7 @@ mod tests {
         for _ in 0..100 {
             let tick = player.tick();
             if let Some(frame) = tick.frame.as_ref() {
-                assert_eq!(
-                    frame.size(0),
-                    gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(48))
-                );
+                assert_eq!(frame.dimensions(), (64, 48));
                 seek_tick = Some(tick);
                 break;
             }
@@ -1736,8 +2429,11 @@ mod tests {
         let playing_tick = player.tick();
         assert!(playing_tick.position > 2.1);
         player.pause();
-        let images = player.take_all_images();
-        assert!(!images.is_empty());
+        let (images, surfaces) = player.take_all_images();
+        assert!(
+            !images.is_empty() || !surfaces.is_empty(),
+            "take_all_images must return retired images or NV12 surfaces"
+        );
     }
 
     #[test]
@@ -1930,11 +2626,7 @@ mod tests {
             );
             assert_eq!(tick.has_audio, *expect_audio, "{name} audio");
             let frame = tick.frame.expect("first frame decoded");
-            assert_eq!(
-                frame.size(0),
-                gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(48)),
-                "{name}"
-            );
+            assert_eq!(frame.dimensions(), (64, 48), "{name}");
 
             // Seek into the second scene and confirm a decoded frame arrives cleanly.
             player.seek(0.75);
@@ -2259,4 +2951,225 @@ mod tests {
             engine.status().key
         );
     }
+
+    #[test]
+    fn suspend_idle_stops_worker_preserves_frame_and_resumes_at_saved_position() {
+        let palette = [
+            [220, 40, 40],
+            [220, 40, 40],
+            [40, 220, 40],
+            [40, 220, 40],
+            [40, 80, 220],
+            [40, 80, 220],
+        ];
+        let mp4 = Arc::new(synthetic_mp4(64, 48, 2, &palette, 2).expect("synthetic mp4"));
+        let engine = Arc::new(voice_player::Engine::start(true));
+        let mut player = VodPlayer::new(
+            "video:test-suspend-idle",
+            "https://example.invalid/suspend.mp4",
+            Some(mp4),
+        );
+        player.test_engine = Some(engine.clone());
+        player.start_load();
+        let ready = wait_ready(&mut player);
+        assert!(ready.frame.is_some());
+        assert!(player.has_worker());
+        let saved_duration = ready.duration;
+        let saved_media = player.media_info().expect("media info loaded").file_size;
+
+        player.attach_audio_for_test(Arc::new(Clip::from_samples(vec![0.1; 48_000 * 3])));
+        player.play(1.0, false);
+        for _ in 0..50 {
+            let _ = player.tick();
+            if player.audio_started
+                && engine.status().key.as_deref() == Some("video:test-suspend-idle")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Playing player must not be suspended.
+        let (suspended_while_playing, _, _) = player.suspend_idle();
+        assert!(!suspended_while_playing);
+        assert!(player.has_worker());
+
+        player.pause();
+        player.seek(1.0);
+        let seek_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < seek_deadline {
+            let tick = player.tick();
+            if !player.frame_stale && tick.frame.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (suspended, _retired, _retired_surfaces) = player.suspend_idle();
+        assert!(suspended);
+        assert!(!player.has_worker());
+        assert!(!player.suspend_idle().0, "second suspend is a no-op");
+
+        let paused_tick = player.tick();
+        assert!(paused_tick.frame.is_some(), "paused frame stays visible");
+        #[cfg(windows)]
+        if let Some(VodFrame::Nv12(nv12)) = paused_tick.frame.as_ref() {
+            assert!(
+                matches!(nv12.source, gpui::Nv12Source::Cpu(_)),
+                "paused frame after suspend_idle must not retain SharedD3d11 handle"
+            );
+        }
+        assert!((paused_tick.position - 1.0).abs() < 1e-6);
+        assert_eq!(paused_tick.duration, saved_duration);
+        assert_eq!(
+            player.media_info().map(|info| info.file_size),
+            Some(saved_media)
+        );
+        assert!(!paused_tick.needs_redraw);
+
+        // Shared audio engine clip is released when suspended.
+        let mut unloaded = false;
+        for _ in 0..40 {
+            if engine.status().key.is_none() {
+                unloaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(unloaded, "suspending must release engine audio clip");
+
+        // Resuming transparently spawns a fresh worker at the preserved position without dropping the frame.
+        player.play(1.0, false);
+        assert!(player.has_worker());
+        assert!(player.tick().frame.is_some());
+        let resumed = wait_ready(&mut player);
+        assert!(resumed.frame.is_some());
+        assert!(resumed.position >= 1.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn suspend_idle_demotes_shared_d3d11_nv12_and_releases_handle_and_surface() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FakeSharedNv12 {
+            bytes: Option<Arc<[u8]>>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for FakeSharedNv12 {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl gpui::SharedD3d11Nv12 for FakeSharedNv12 {
+            fn device_id(&self) -> u64 { 1 }
+            fn adapter_luid(&self) -> u64 { 0x1234 }
+            fn pool_id(&self) -> u64 { 1 }
+            fn slot_index(&self) -> u32 { 0 }
+            fn texture_nt_handle(&self) -> usize { 0 }
+            fn ready_fence_nt_handle(&self) -> usize { 0 }
+            fn release_fence_nt_handle(&self) -> usize { 0 }
+            fn ready_value(&self) -> u64 { 1 }
+            fn next_release_value(&self) -> u64 { 1 }
+            fn mark_released(&self, _release_value: u64) {}
+            fn report_device_error(&self) {}
+            fn to_cpu_nv12(&self) -> Option<Arc<[u8]>> {
+                self.bytes.clone()
+            }
+        }
+
+        let (w, h) = (4u32, 4u32);
+        let expected: Arc<[u8]> = Arc::from(vec![0x5Au8; gpui::Nv12Frame::len(w, h)]);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let old_surface = gpui::Nv12Frame::new_surface();
+
+        let mut player = VodPlayer::new("video:test-nv12-demote", "https://example.invalid/x.mp4", None);
+        player.started = true;
+        player.worker = Some(std::thread::spawn(|| {}));
+        {
+            let mut shared = player.sync.shared.lock().unwrap();
+            shared.status = LoadStatus::Ready;
+            shared.nv12_surface = Some(old_surface);
+            shared.nv12_generation = 7;
+            shared.used_shared_nv12 = true;
+        }
+        player.current_frame = Some(DecodedFrame {
+            pts_secs: 1.5,
+            duration_secs: 0.033,
+            frame: VodFrame::Nv12(Arc::new(gpui::Nv12Frame {
+                surface: old_surface,
+                generation: 7,
+                width: w,
+                height: h,
+                source: gpui::Nv12Source::SharedD3d11(Arc::new(FakeSharedNv12 {
+                    bytes: Some(Arc::clone(&expected)),
+                    dropped: Arc::clone(&dropped),
+                })),
+                colour: gpui::Nv12Colour::default(),
+            })),
+        });
+
+        let (did_suspend, retired_imgs, retired_surfaces) = player.suspend_idle();
+        assert!(did_suspend);
+        assert!(retired_imgs.is_empty());
+        assert_eq!(retired_surfaces, vec![old_surface]);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "SharedD3d11 handle must drop immediately on suspend_idle"
+        );
+
+        let tick = player.tick();
+        let Some(VodFrame::Nv12(paused)) = tick.frame else {
+            panic!("expected preserved CPU-backed Nv12Frame after suspend_idle");
+        };
+        assert_ne!(paused.surface, old_surface, "surface id must rotate on demotion");
+        assert_eq!(paused.generation, 8);
+        assert_eq!((paused.width, paused.height), (w, h));
+        match &paused.source {
+            gpui::Nv12Source::Cpu(cpu) => assert_eq!(cpu.as_ref().as_ref(), expected.as_ref()),
+            gpui::Nv12Source::SharedD3d11(_) => panic!("paused frame stayed SharedD3d11"),
+        }
+        let new_surface = paused.surface;
+        drop(paused);
+
+        let (teardown_imgs, teardown_surfaces) = player.take_all_images();
+        assert!(teardown_imgs.is_empty());
+        assert_eq!(teardown_surfaces, vec![new_surface]);
+        let (again_imgs, again_surfaces) = player.take_all_images();
+        assert!(again_imgs.is_empty() && again_surfaces.is_empty());
+
+        // Device-lost readback (`to_cpu_nv12() == None`): drops frame cleanly and still retires the surface id.
+        let lost_dropped = Arc::new(AtomicBool::new(false));
+        let lost_surface = gpui::Nv12Frame::new_surface();
+        let mut lost = VodPlayer::new("video:test-nv12-lost", "https://example.invalid/y.mp4", None);
+        lost.started = true;
+        lost.worker = Some(std::thread::spawn(|| {}));
+        lost.sync.shared.lock().unwrap().nv12_surface = Some(lost_surface);
+        lost.current_frame = Some(DecodedFrame {
+            pts_secs: 0.0,
+            duration_secs: 0.033,
+            frame: VodFrame::Nv12(Arc::new(gpui::Nv12Frame {
+                surface: lost_surface,
+                generation: 1,
+                width: w,
+                height: h,
+                source: gpui::Nv12Source::SharedD3d11(Arc::new(FakeSharedNv12 {
+                    bytes: None,
+                    dropped: Arc::clone(&lost_dropped),
+                })),
+                colour: gpui::Nv12Colour::default(),
+            })),
+        });
+        let (did_suspend, _, lost_surfaces) = lost.suspend_idle();
+        assert!(did_suspend);
+        assert!(lost_dropped.load(Ordering::SeqCst));
+        assert_eq!(lost_surfaces, vec![lost_surface]);
+        assert!(lost.tick().frame.is_none());
+    }
 }
+
+#[cfg(test)]
+#[path = "video_vod_bench.rs"]
+mod bench;

@@ -57,10 +57,36 @@ fn status_label_and_detail(key: &str) -> (&'static str, Option<&'static str>) {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ResolvedCustomStatus {
-    text: String,
-    emoji_id: Option<String>,
-    emoji_name: Option<String>,
-    animated: bool,
+    pub(super) text: String,
+    pub(super) emoji_id: Option<String>,
+    pub(super) emoji_name: Option<String>,
+    pub(super) animated: bool,
+}
+
+fn custom_status_from_activity(activity: &serde_json::Value) -> Option<ResolvedCustomStatus> {
+    let text = activity["state"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let eid = activity["emoji"]["id"]
+        .as_u64()
+        .or_else(|| activity["emoji"]["id"].as_str()?.parse().ok())
+        .filter(|&id| id != 0);
+    let emoji_name = activity["emoji"]["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    if text.is_empty() && eid.is_none() && emoji_name.is_none() {
+        return None;
+    }
+    let animated = eid.is_some_and(|_| activity["emoji"]["animated"].as_bool().unwrap_or(false));
+    Some(ResolvedCustomStatus {
+        text,
+        emoji_id: eid.map(|id| id.to_string()),
+        emoji_name,
+        animated,
+    })
 }
 
 /// When a status chosen at `now_ms` for `duration` lapses; zero for never.
@@ -130,6 +156,11 @@ impl Default for StatusPopout {
         }
     }
 }
+
+/// `DismissibleContent.DISPLAY_NAME_STYLES_FLYWHEEL_EDIT_PROFILE_NEW_BADGE`: the NEW on Edit Profile.
+const EDIT_PROFILE_NEW_BADGE: u16 = 773;
+/// The account popout's Orbs row (module 362862).
+const ORBCHIEVEMENTS: &str = "2026-07-orbchievements";
 
 pub(super) fn format_orbs_label(wallet: Option<u64>, currency: u64, shop: Option<i64>) -> String {
     let balance = wallet
@@ -334,6 +365,9 @@ impl Root {
     }
 
     pub(super) fn patch_settings(&mut self, patch: String) {
+        if patch.is_empty() {
+            return;
+        }
         // Headless runs set this so a scripted click can never change the account's visible status.
         #[cfg(feature = "capture")]
         if std::env::var_os("RUSTYCORD_NO_SETTINGS_WRITE").is_some() {
@@ -360,12 +394,21 @@ impl Root {
     ) {
         let state = self.stores.status_state();
         let current = state.as_ref().and_then(|state| state.custom.clone());
+        let resolved = self
+            .stores
+            .current_user
+            .as_ref()
+            .and_then(|user| self.resolve_custom_status(user.id));
+        if let Some(me) = self.stores.me().map(|user| user.id) {
+            self.fetch_user_profile(me, format!("/users/{me}/profile?type=popout&with_mutual_guilds=false&with_mutual_friends=false&with_mutual_friends_count=false"));
+            self.request_profile_images(me);
+        }
         let input = cx.new(|cx| {
             let mut editor = Editor::new(super::editor_style(), cx);
             editor.set_placeholder_message(prompt.unwrap_or(STATUS_HINT));
             editor.set_single_line(true);
             editor.set_max_utf16(STATUS_MAX);
-            if let Some(custom) = &current {
+            if let Some(custom) = &resolved {
                 editor.set_text(&custom.text);
             }
             editor
@@ -469,7 +512,15 @@ impl Root {
         cx.notify();
     }
 
-    fn resolve_custom_status(&self, user: dc_state::Id) -> Option<ResolvedCustomStatus> {
+    pub(super) fn resolve_custom_status(&self, user: dc_state::Id) -> Option<ResolvedCustomStatus> {
+        self.resolve_custom_status_in(user, None)
+    }
+
+    pub(super) fn resolve_custom_status_in(
+        &self,
+        user: dc_state::Id,
+        guild: Option<dc_state::Id>,
+    ) -> Option<ResolvedCustomStatus> {
         let guild_animated = |eid: u64| -> bool {
             self.stores
                 .guilds
@@ -478,15 +529,20 @@ impl Root {
                 .find(|emoji| emoji.id == eid)
                 .is_some_and(|emoji| emoji.animated)
         };
-        let live = self.stores.presence.get(user, None).and_then(|presence| {
-            presence
+        let live = [guild, None].into_iter().find_map(|scope| {
+            self.stores
+                .presence
+                .get(user, scope)?
                 .activities
                 .iter()
                 .find(|entry| entry["type"].as_u64() == Some(4))
         });
         let state_custom = self
             .stores
-            .status_state()
+            .current_user
+            .as_ref()
+            .filter(|current| current.id == user)
+            .and_then(|_| self.stores.status_state())
             .and_then(|state| state.custom)
             .filter(|custom| {
                 !custom.text.is_empty() || custom.emoji_id != 0 || !custom.emoji_name.is_empty()
@@ -506,32 +562,11 @@ impl Root {
                 animated,
             });
         }
-        let activity = live?;
-        let text = activity["state"]
-            .as_str()
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_owned();
-        let eid = activity["emoji"]["id"]
-            .as_u64()
-            .or_else(|| activity["emoji"]["id"].as_str()?.parse().ok())
-            .filter(|&id| id != 0);
-        let emoji_name = activity["emoji"]["name"]
-            .as_str()
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned);
-        if text.is_empty() && eid.is_none() && emoji_name.is_none() {
-            return None;
+        let mut status = custom_status_from_activity(live?)?;
+        if let Some(id) = status.emoji_id.as_deref().and_then(|id| id.parse().ok()) {
+            status.animated |= guild_animated(id);
         }
-        let animated = eid.is_some_and(|id| {
-            activity["emoji"]["animated"].as_bool().unwrap_or(false) || guild_animated(id)
-        });
-        Some(ResolvedCustomStatus {
-            text,
-            emoji_id: eid.map(|id| id.to_string()),
-            emoji_name,
-            animated,
-        })
+        Some(status)
     }
 
     fn status_row_label(&self) -> &'static str {
@@ -720,9 +755,12 @@ impl Root {
                                     .size(px(80.))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .child(self.profile_avatar_in(&user, None, &status, cx))
-                                    .child(super::profile::popout_avatar_hover_overlay(
+                                    .child(self.profile_avatar_hoverable(
+                                        &user,
+                                        None,
+                                        &status,
                                         "status-popout-avatar",
+                                        cx,
                                     ))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.status_popout = None;
@@ -746,8 +784,6 @@ impl Root {
             .filter(|bio| !bio.is_empty())
             .map(str::to_owned);
         let bio = super::dm_profile::shown_bio(user.id, bio);
-        let platform =
-            self.platform_icons(user.id, super::plugin_hooks::PlatformPlace::Profile, cx);
 
         let names = div()
             .flex()
@@ -781,7 +817,6 @@ impl Root {
                                 "profile-name-styled",
                             )),
                     )
-                    .when_some(platform, |row, icons| row.child(icons))
                     // `displayNameTrailing_C2XpHA` (frame rail/account-popout): Copy Username sits 4px after the display
                     // name, not after the username.
                     .when(!self.profile_username(&user).1, |row| {
@@ -882,12 +917,15 @@ impl Root {
                 "status-edit-profile",
                 pencil,
                 dc_intl::t!("s5vZlQ"),
-                Some(new_badge),
+                // `en` of module 680030: NEW until `DISPLAY_NAME_STYLES_FLYWHEEL_EDIT_PROFILE_NEW_BADGE` is dismissed,
+                // which opening the editor does (`TAKE_ACTION`).
+                (!self.stores.content_dismissed(EDIT_PROFILE_NEW_BADGE)).then_some(new_badge),
                 false,
                 &palette,
                 cx,
                 |this, _, cx| {
                     this.status_popout = None;
+                    this.dismiss_profile_content(EDIT_PROFILE_NEW_BADGE);
                     this.open_profile_editor(cx);
                 },
                 Submenu::None,
@@ -936,7 +974,9 @@ impl Root {
                 Submenu::PluginStatusPresets,
             ));
         }
-        if !super::plugin_hooks::declutter::hides_account_badges() {
+        // Module 680030: Badges needs `2026-08-badge-management` (module 643056) and the Orbs row
+        // `2026-07-orbchievements` (module 362862).
+        if self.badge_management() && !super::plugin_hooks::declutter::hides_account_badges() {
             let badge_target = user.id;
             let badge_username = display_name.clone();
             first_rows.extend([
@@ -963,7 +1003,9 @@ impl Root {
                 ),
             ]);
         }
-        if !super::plugin_hooks::declutter::hides_account_orbs() {
+        if self.stores.experiments.variant(ORBCHIEVEMENTS) == Some(1)
+            && !super::plugin_hooks::declutter::hides_account_orbs()
+        {
             let orbs_label = format_orbs_label(
                 self.orb_wallet.balance,
                 self.quests.currency.shown(),
@@ -1145,8 +1187,14 @@ impl Root {
                         )
                     })
                     .children(
-                        self.game_collection("status-popout", user.id, &palette, cx)
-                            .map(|row| div().mt(px(12.)).child(row)),
+                        self.game_collection(
+                            "status-popout",
+                            super::dm_profile::BreadcrumbSurface::Popout,
+                            user.id,
+                            &palette,
+                            cx,
+                        )
+                        .map(|row| div().mt(px(12.)).child(row)),
                     )
                     // Module 646986 (`ni` in 993382's body, after the bio): the account's own activity cards, the
                     // Spotify track among them, as the user popout draws them.
@@ -1160,6 +1208,10 @@ impl Root {
                         )
                         .into_iter()
                         .map(|card| div().mt(px(12.)).child(card)),
+                    )
+                    .children(
+                        self.checkpoint_status_menu_card(cx)
+                            .map(|card| div().mt(px(12.)).child(card)),
                     )
                     .child(div().mt(px(12.)).child(first))
                     .child(div().mt(px(12.)).child(second)),
@@ -1176,6 +1228,9 @@ impl Root {
                 this.profile_effect_hover("status-popout", *inside, cx);
             }))
             .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .relative()
             .w(px(304.))
             .max_h((window.viewport_size().height - px(80. + height_cut)).max(px(164.)))
@@ -1236,8 +1291,65 @@ impl Root {
         Some(deferred(layer).with_priority(1).into_any_element())
     }
 
+    pub(super) fn custom_status_actions(
+        &self,
+        group: &'static str,
+        palette: &super::dm_profile::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let surface = palette.token("--background-surface-highest");
+        let hover = palette.token("--background-mod-strong");
+        div()
+            .absolute()
+            .right_0()
+            .top(px(-18.))
+            .flex()
+            .rounded_full()
+            .px(px(3.))
+            .bg(surface)
+            .opacity(0.)
+            .group_hover(group, |style| style.opacity(1.))
+            .hover(|style| style.opacity(1.))
+            .children(
+                [
+                    ("edit-custom-status", "msg_edit", "Edit Status"),
+                    ("clear-custom-status", "msg_trash", "Clear Status"),
+                ]
+                .map(|(id, glyph, label)| {
+                    self.with_tip(
+                        id,
+                        super::tooltip::Tip::text(dc_intl::tr(label), super::tooltip::Side::Top),
+                        div()
+                            .id(id)
+                            .size(px(20.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .child(icon(glyph, 12., "--interactive-icon-default"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if id == "clear-custom-status" {
+                                    let patch = this.stores.set_custom_status(None, now_ms());
+                                    this.patch_settings(patch);
+                                    this.refresh_own_presence();
+                                    cx.notify();
+                                } else {
+                                    this.profile = None;
+                                    this.status_popout = None;
+                                    this.open_custom_status(window, cx);
+                                }
+                                cx.stop_propagation();
+                            })),
+                        cx,
+                    )
+                }),
+            )
+    }
+
     /// The custom status bubble beside the avatar: the status as set, or the prompt that opens the modal.
-    fn status_bubble(
+    pub(super) fn status_bubble(
         &self,
         custom: Option<ResolvedCustomStatus>,
         prompt: &'static str,
@@ -1277,6 +1389,7 @@ impl Root {
                 custom.emoji_id.as_deref(),
                 custom.emoji_name.as_deref(),
                 custom.animated,
+                // `statusEmoji_rmCN9_`: 32px alone, 16px before the text.
                 if emoji_only { 32. } else { 16. },
                 cx,
             )
@@ -1303,7 +1416,7 @@ impl Root {
                         .line_height(px(18.))
                         .text_color(text_color)
                         .children(emoji_el)
-                        .child(div().flex_1().min_w_0().child(custom.text))
+                        .child(div().flex_1().min_w_0().cursor_text().child(custom.text))
                         .into_any_element()
                 }
             }
@@ -1321,6 +1434,7 @@ impl Root {
             .child(
                 div()
                     .id("status-bubble")
+                    .group("own-custom-status")
                     .relative()
                     .rounded(px(16.))
                     .border_1()
@@ -1333,15 +1447,21 @@ impl Root {
                         spread_radius: px(0.),
                         inset: false,
                     }])
-                    .cursor_pointer()
+                    .when(!has_custom, |bubble| bubble.cursor_pointer())
                     .child(dot(20., 10., -8.))
                     .child(dot(10., -3., -15.))
                     .child(content)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.status_popout = None;
-                        this.open_custom_status_with(opens, window, cx);
-                        cx.stop_propagation();
-                    })),
+                    .when(has_custom, |bubble| {
+                        bubble.child(self.custom_status_actions("own-custom-status", palette, cx))
+                    })
+                    .when(!has_custom, |bubble| {
+                        bubble.on_click(cx.listener(move |this, _, window, cx| {
+                            this.profile = None;
+                            this.status_popout = None;
+                            this.open_custom_status_with(opens, window, cx);
+                            cx.stop_propagation();
+                        }))
+                    }),
             )
             .into_any_element()
     }
@@ -1364,21 +1484,31 @@ impl Root {
         let row = |index: usize| {
             let key = STATUS_KEYS[index];
             let (label, detail) = status_label_and_detail(key);
+            let shown_detail = detail.filter(|_| {
+                !(key == "invisible"
+                    && super::plugin_hooks::declutter::hides_invisible_warning())
+            });
+            let has_detail = shown_detail.is_some();
             let lit = open == Submenu::Durations(index);
-            let height = if detail.is_some() { 52. } else { 36. };
             div()
                 .id(SharedString::from(format!("set-status-submenu-{key}")))
-                .h(px(height))
-                .pl(px(13.))
-                .pr(px(8.))
-                .rounded(px(2.))
+                .min_h(px(36.))
+                .py(px(if has_detail { 8. } else { 6. }))
+                .px(px(10.))
+                .rounded(px(4.))
                 .flex()
-                .items_center()
-                .gap(px(13.))
+                .when(has_detail, |this| this.items_start())
+                .when(!has_detail, |this| this.items_center())
+                .gap(px(10.))
                 .cursor_pointer()
                 .when(lit, |this| this.bg(color("--interactive-background-hover")))
                 .hover(|style| style.bg(color("--interactive-background-hover")))
-                .child(icon(status_menu_icon(key), 10., status_tint(key)))
+                .child(
+                    div()
+                        .flex_none()
+                        .when(has_detail, |this| this.mt(px(4.)))
+                        .child(icon(status_menu_icon(key), 10., status_tint(key))),
+                )
                 .child(
                     // The text may shrink: the chevron keeps its place at the row's end on every row.
                     div()
@@ -1386,6 +1516,7 @@ impl Root {
                         .min_w_0()
                         .flex()
                         .flex_col()
+                        .gap(px(2.))
                         .child(
                             div()
                                 .text_size(px(14.))
@@ -1394,25 +1525,22 @@ impl Root {
                                 .text_color(color("--text-strong"))
                                 .child(label),
                         )
-                        .children(
-                            detail
-                                .filter(|_| {
-                                    !(key == "invisible"
-                                        && super::plugin_hooks::declutter::hides_invisible_warning(
-                                        ))
-                                })
-                                .map(|detail| {
-                                    div()
-                                        .text_size(px(12.))
-                                        .line_height(px(16.))
-                                        .font_weight(FontWeight(500.))
-                                        .text_color(color("--text-muted"))
-                                        .child(detail)
-                                }),
-                        ),
+                        .children(shown_detail.map(|detail| {
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight(400.))
+                                .text_color(color("--text-muted"))
+                                .child(detail)
+                        })),
                 )
                 .when(key != "online", |this| {
-                    this.child(icon("pm_chevron", 16., "--interactive-icon-default"))
+                    this.child(
+                        div()
+                            .flex_none()
+                            .when(has_detail, |this| this.mt(px(1.)))
+                            .child(icon("pm_chevron", 16., "--interactive-icon-default")),
+                    )
                 })
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if *hovered && let Some(popout) = this.status_popout.as_mut() {
@@ -1425,34 +1553,28 @@ impl Root {
                     }
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if key == "online" {
-                        this.choose_status(key, None, cx);
-                    } else if let Some(popout) = this.status_popout.as_mut() {
-                        popout.submenu = Submenu::Durations(index);
-                        cx.notify();
-                    }
+                    // Clicking any status row applies it immediately (Forever), matching official Discord;
+                    // hovering opens the timed duration submenu beside it.
+                    this.choose_status(key, None, cx);
                     cx.stop_propagation();
                 }))
         };
         let list = div()
             .id("status-menu")
             .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .absolute()
-            .left(px(300.))
+            .left(px(STATUS_MENU_LEFT))
             .bottom(px(79.))
-            .w(px(300.))
-            .p(px(9.))
+            .w(px(STATUS_MENU_WIDTH))
+            .p(px(MENU_PADDING))
             .rounded(px(8.))
             .bg(menu_bg)
             .border_1()
-            .border_color(color("--border-subtle"))
-            .shadow(vec![BoxShadow {
-                color: gpui::hsla(0., 0., 0., 0.24),
-                offset: point(px(0.), px(8.)),
-                blur_radius: px(16.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .border_color(color(super::settings::client_theme::menu_border()))
+            .shadow(vec![super::shadow_high()])
             .flex()
             .flex_col()
             .child(row(0))
@@ -1481,28 +1603,25 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = STATUS_KEYS[index];
-        // Hung 9px above the hovered row: anchored relative to `self.viewport.1` (483 at 720px height).
-        let top: f32 = (self.viewport.1 - 237. + [0., 36., 88.][index.saturating_sub(1)])
-            .clamp(8., (self.viewport.1 - 230.).max(8.));
-        div()
+        // Anchor cleanly beside `#status-menu` above the user panel so "Forever" is never clipped
+        // off the bottom edge of the window.
+        let bottom: f32 = match index {
+            1 => 115.,
+            _ => 79.,
+        };
+        let menu = div()
             .id("status-durations")
             .occlude()
-            .absolute()
-            .left(px(595.))
-            .top(px(top))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .w(px(188.))
-            .p(px(9.))
+            .p(px(MENU_PADDING))
             .rounded(px(8.))
             .bg(menu_bg)
             .border_1()
-            .border_color(color("--border-subtle"))
-            .shadow(vec![BoxShadow {
-                color: gpui::hsla(0., 0., 0., 0.24),
-                offset: point(px(0.), px(8.)),
-                blur_radius: px(16.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .border_color(color(super::settings::client_theme::menu_border()))
+            .shadow(vec![super::shadow_high()])
             .flex()
             .flex_col()
             .when_some(
@@ -1518,7 +1637,7 @@ impl Root {
                                 .h(px(34.))
                                 .flex_none()
                                 .px(px(8.))
-                                .rounded(px(2.))
+                                .rounded(px(4.))
                                 .flex()
                                 .items_center()
                                 .cursor_pointer()
@@ -1548,7 +1667,7 @@ impl Root {
                                 )))
                                 .h(px(34.))
                                 .px(px(8.))
-                                .rounded(px(2.))
+                                .rounded(px(4.))
                                 .flex()
                                 .items_center()
                                 .cursor_pointer()
@@ -1565,7 +1684,15 @@ impl Root {
                         },
                     ))
                 },
-            )
+            );
+        // Include a 4px transparent left bridge so sliding the pointer from `#status-menu` into
+        // `#status-durations` never hits the outside backdrop.
+        div()
+            .absolute()
+            .left(px(STATUS_MENU_LEFT + STATUS_MENU_WIDTH))
+            .bottom(px(bottom))
+            .pl(px(DURATIONS_LEFT - (STATUS_MENU_LEFT + STATUS_MENU_WIDTH)))
+            .child(menu)
             .into_any_element()
     }
 
@@ -1579,6 +1706,11 @@ impl Root {
         let avatar = self.images.get(&avatar_source(&user).0).cloned();
         let banner = self.banner_color(&user);
         let status = self.stores.status.clone();
+        let palette = self.profile_palette(user.id, None, false);
+        let profile = self.fetched.get(&format!("profile:{}", user.id));
+        let pronouns = profile
+            .and_then(|body| body["user_profile"]["pronouns"].as_str())
+            .filter(|text| !text.is_empty());
         let text = open.input.read(cx).text().to_owned();
         let emoji = open.emoji.clone();
         let hint = dc_intl::tr(open.prompt.unwrap_or(STATUS_HINT)).to_owned();
@@ -1588,7 +1720,7 @@ impl Root {
                 self.status_emoji(id.as_deref(), Some(&emoji.name), emoji.animated, size, cx)
             })
         };
-        let bubble_emoji = emoji_art(16., cx);
+        let bubble_emoji = emoji_art(if text.trim().is_empty() { 32. } else { 16. }, cx);
         let button_emoji = emoji_art(24., cx);
         let has_emoji = emoji.is_some();
         let showing_hint = text.is_empty() && !has_emoji;
@@ -1596,12 +1728,21 @@ impl Root {
             div()
                 .relative()
                 .w(px(300.))
-                .h(px(219.))
+                .h(px(239.))
                 .rounded(px(8.))
-                .bg(color("--background-surface-high"))
+                .bg(palette.top)
                 .border_1()
                 .border_color(color("--border-subtle"))
-                .child(div().h(px(105.)).rounded_t(px(8.)).bg(banner))
+                .child(
+                    div()
+                        .h(px(105.))
+                        .rounded_t(px(8.))
+                        .bg(banner)
+                        .overflow_hidden()
+                        .children(self.profile_banner_image(user.id).map(|picture| {
+                            img(picture).size_full().object_fit(gpui::ObjectFit::Cover)
+                        })),
+                )
                 .child(
                     div()
                         .absolute()
@@ -1665,16 +1806,40 @@ impl Root {
                                 .text_size(px(20.))
                                 .line_height(px(24.))
                                 .font_weight(FontWeight(600.))
-                                .text_color(color("--text-strong"))
+                                .text_color(palette.token("--text-strong"))
                                 .child(user.display_name().to_owned()),
                         )
                         .child(
                             div()
+                                .max_w(px(268.))
+                                .truncate()
                                 .h(px(24.))
                                 .text_size(px(14.))
                                 .line_height(px(24.))
-                                .text_color(color("--text-strong"))
-                                .child(user.username.clone()),
+                                .text_color(palette.text)
+                                .child(match pronouns {
+                                    Some(pronouns) => format!("{} · {pronouns}", user.username),
+                                    None => user.username.clone(),
+                                }),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(268.))
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.))
+                                .children(
+                                    user.tag
+                                        .as_ref()
+                                        .map(|tag| self.profile_server_tag_pill(tag, &palette)),
+                                )
+                                .children(self.badge_pill_in(
+                                    "status-preview",
+                                    user.id,
+                                    None,
+                                    &palette,
+                                    cx,
+                                )),
                         ),
                 ),
         );
@@ -1985,6 +2150,15 @@ fn status_tint(status: &str) -> &'static str {
     }
 }
 
+/// `menu_M3qk4j` of the status picker (`popouts/profile-status-durations`, `menus/status-menu`):
+/// left 296, width 300; durations submenu sits 4px to its right (600) with a transparent hover bridge
+/// so it never overlaps the parent menu's right border.
+const STATUS_MENU_LEFT: f32 = 296.;
+const STATUS_MENU_WIDTH: f32 = 300.;
+const DURATIONS_LEFT: f32 = STATUS_MENU_LEFT + STATUS_MENU_WIDTH + 4.;
+/// `scroller_M3qk4j`: 8px inside the 1px border.
+const MENU_PADDING: f32 = 8.;
+
 fn status_menu_icon(status: &str) -> &'static str {
     // Not in the pinned client: ColorSighted draws every status as the plain disk (`plugin_hooks.rs`).
     if super::plugin_hooks::color_sighted() {
@@ -2009,6 +2183,29 @@ mod tests {
             name: name.to_owned(),
             animated: false,
         }
+    }
+
+    #[test]
+    fn the_status_menu_rows_start_where_the_capture_has_them() {
+        // `item_M3qk4j` at x 305 (296 + 1px border + 8px padding); durations submenu sits strictly
+        // to the right of `#status-menu` without overlapping its right border.
+        assert_eq!(STATUS_MENU_LEFT + 1. + MENU_PADDING, 305.);
+        const { assert!(DURATIONS_LEFT > STATUS_MENU_LEFT + STATUS_MENU_WIDTH) };
+    }
+
+    #[test]
+    fn presence_status_keeps_the_emoji_when_text_is_added() {
+        use serde_json::json;
+        let emoji = json!({"id": "77", "name": "party", "animated": true});
+        let alone = super::custom_status_from_activity(&json!({"emoji": emoji})).unwrap();
+        let with_text =
+            super::custom_status_from_activity(&json!({"state": " busy ", "emoji": emoji}))
+                .unwrap();
+        assert_eq!(with_text.text, "busy");
+        assert_eq!(with_text.emoji_id, alone.emoji_id);
+        assert_eq!(with_text.emoji_name, alone.emoji_name);
+        assert!(with_text.animated);
+        assert!(super::custom_status_from_activity(&json!({"state": "  "})).is_none());
     }
 
     #[test]
@@ -2120,5 +2317,111 @@ mod tests {
         assert_eq!(format_orbs_label(None, 0, Some(300)), "300 Orbs");
         assert_eq!(format_orbs_label(None, 0, Some(-5)), "0 Orbs");
         assert_eq!(format_orbs_label(None, 0, None), "0 Orbs");
+    }
+
+    #[cfg(feature = "capture")]
+    #[gpui::test]
+    fn status_menu_and_duration_rows_receive_clicks_without_outside_dismissal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Modifiers, Render, size};
+        struct Harness {
+            chosen: Vec<(&'static str, Option<u64>)>,
+            dismissed: usize,
+        }
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let dnd_row = div()
+                    .id("set-status-submenu-dnd")
+                    .min_h(px(36.))
+                    .py(px(8.))
+                    .px(px(10.))
+                    .child("Do Not Disturb")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chosen.push(("dnd", None));
+                        cx.stop_propagation();
+                    }));
+                let list = div()
+                    .id("status-menu")
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .absolute()
+                    .left(px(STATUS_MENU_LEFT))
+                    .bottom(px(79.))
+                    .w(px(STATUS_MENU_WIDTH))
+                    .p(px(MENU_PADDING))
+                    .flex()
+                    .flex_col()
+                    .child(dnd_row);
+                let forever = div()
+                    .id("set-status-submenu-dnd--5")
+                    .h(px(34.))
+                    .px(px(8.))
+                    .child("Forever")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chosen.push(("dnd", Some(15 * MINUTE)));
+                        cx.stop_propagation();
+                    }));
+                let durations = div()
+                    .absolute()
+                    .left(px(STATUS_MENU_LEFT + STATUS_MENU_WIDTH))
+                    .bottom(px(79.))
+                    .pl(px(DURATIONS_LEFT - (STATUS_MENU_LEFT + STATUS_MENU_WIDTH)))
+                    .child(
+                        div()
+                            .id("status-durations")
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .w(px(188.))
+                            .p(px(MENU_PADDING))
+                            .flex()
+                            .flex_col()
+                            .child(forever),
+                    );
+                div().size_full().child(
+                    deferred(
+                        div()
+                            .id("status-popout-layer")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dismissed += 1;
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .size_full()
+                                    .child(list)
+                                    .child(durations),
+                            ),
+                    )
+                    .with_priority(1),
+                )
+            }
+        }
+        let window = cx.open_window(size(px(1000.), px(720.)), |_, _| Harness {
+            chosen: Vec::new(),
+            dismissed: 0,
+        });
+        let view = window.entity(cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        // Click "Do Not Disturb" inside `#status-menu` (x: 296..596, bottom: 79).
+        vcx.simulate_click(point(px(350.), px(720. - 79. - 24.)), Modifiers::default());
+        // Click "Forever" inside `#status-durations` (x: 600..788, bottom: 79).
+        vcx.simulate_click(point(px(640.), px(720. - 79. - 24.)), Modifiers::default());
+        assert_eq!(
+            view.read_with(&vcx, |h, _| (h.chosen.clone(), h.dismissed)),
+            (vec![("dnd", None), ("dnd", Some(15 * MINUTE))], 0)
+        );
+        // Clicking outside dismisses the popout layer.
+        vcx.simulate_click(point(px(50.), px(50.)), Modifiers::default());
+        assert_eq!(view.read_with(&vcx, |h, _| h.dismissed), 1);
     }
 }

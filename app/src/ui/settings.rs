@@ -22,6 +22,7 @@ mod connections;
 mod content_filters;
 mod controls;
 mod custom_theme;
+pub(in crate::ui) mod footer;
 pub(in crate::ui) mod gift_inventory_page;
 pub(in crate::ui) mod gift_redeem;
 mod keybinds;
@@ -47,17 +48,25 @@ mod soundboard;
 pub(super) mod streamer;
 mod streamer_cover;
 mod tester;
+pub(in crate::ui) use render::plain_switch_with;
 pub(crate) use render::radio_dot;
 mod high_contrast_tokens;
 mod swatches;
 mod system;
 pub(in crate::ui) mod theme_mix_tokens;
 mod theme_state;
+mod themes;
 mod voice;
+#[cfg(feature = "capture")]
+pub(in crate::ui) use voice::{Talk, set_push_to_talk_held};
 pub(in crate::ui) mod voice_camera;
 pub(super) use actions::State as ActionsState;
 pub(super) use clips::ClipsState;
-pub(super) use voice::{Profile, VoiceState, set_soundboard_volume, soundboard_volume};
+pub(super) use keybinds::Source as KeybindSource;
+pub(super) use voice::{
+    Profile, RawModifierTrack, VoiceState, set_soundboard_volume, set_soundmoji_volume,
+    soundboard_volume, soundmoji_volume,
+};
 
 use super::motion::Transitions as _;
 use super::{Root, SANS, avatar_source, color, kerning, motion, scrollbar};
@@ -106,6 +115,7 @@ pub(super) enum Page {
     /// The Rustycord group (`mods.rs`): built-in plugins, not in the pinned client.
     Mods,
     Plugins,
+    Themes,
     Backup,
     /// The Rustycord group (`tester.rs`): the updater and bug reports, not in the pinned client.
     Updates,
@@ -140,6 +150,16 @@ struct Entry {
     icon: &'static str,
     /// Subnav entries: label and whether a NEW badge follows it.
     anchors: &'static [(&'static str, bool)],
+}
+
+impl Entry {
+    /// Unique sidebar identifier (distinct from `icon` when two pages share an icon asset, e.g. `Page::Themes`).
+    const fn nav_id(&self) -> &'static str {
+        match self.page {
+            Page::Themes => "themes",
+            _ => self.icon,
+        }
+    }
 }
 
 const fn entry(page: Page, label: &'static str, icon: &'static str) -> Entry {
@@ -237,6 +257,7 @@ const RUSTYCORD_SECTION: (Option<&str>, &[Entry]) = (
     &[
         entry(Page::Mods, "Rustycord", "mods"),
         entry(Page::Plugins, "Plugins", "plugins"),
+        entry(Page::Themes, "Themes", "appearance"),
         entry(Page::Backup, "Backup & Restore", "backup"),
         entry(Page::Updates, "Updates", "updates"),
         entry(Page::ReportBug, "Report a Bug", "report_bug"),
@@ -375,6 +396,13 @@ pub(super) struct Open {
     /// Opened by a link or by opening settings: the open page's subnav is drawn at its height at once (it mounts
     /// with `height: auto`, module 276530) and the sidebar is put at it without gliding.
     linked: bool,
+    /// The Accessibility preview's own scroller.
+    preview_scroll: ScrollHandle,
+    /// Shared scroll handle for the currently open settings select dropdown (`listBox_b5PEJH`).
+    pub(super) select_scroll: ScrollHandle,
+    /// When the preview's messages were made, and with which `renderReactions`: `createMessage` stamps them when the
+    /// decoration mounts and again when that setting changes (`useMemo` on it).
+    preview_made: Cell<Option<(i64, bool)>>,
 }
 
 /// How the sidebar brings the open page's subnav into view once it has its height.
@@ -400,6 +428,9 @@ impl Open {
             content_spring: Rc::default(),
             spy: Rc::default(),
             linked: true,
+            preview_scroll: ScrollHandle::new(),
+            select_scroll: ScrollHandle::new(),
+            preview_made: Cell::new(None),
         }
     }
 
@@ -417,6 +448,21 @@ impl Open {
             content_spring: Rc::default(),
             spy: Rc::default(),
             linked: false,
+            preview_scroll: ScrollHandle::new(),
+            select_scroll: ScrollHandle::new(),
+            preview_made: Cell::new(None),
+        }
+    }
+
+    /// The Accessibility preview's message time (see `preview_made`).
+    fn preview_stamp(&self, reactions: bool) -> i64 {
+        match self.preview_made.get() {
+            Some((stamp, made_with)) if made_with == reactions => stamp,
+            _ => {
+                let stamp = chrono::Utc::now().timestamp();
+                self.preview_made.set(Some((stamp, reactions)));
+                stamp
+            }
         }
     }
 }
@@ -488,6 +534,34 @@ impl Root {
 /// The NEW badge after the Accessibility sidebar entry (`settings-appearance-67-top-darker-cozy` shows it beside
 /// the entry; `accessibility-darker-cozy`, with the page open, does not): it goes once the page has been opened.
 static ACCESSIBILITY_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// `ACCESSIBILITY_HIGH_CONTRAST_MODE_NEW_BADGE` (module 554146): the dismissible content behind the NEW badge of the
+/// High Contrast row and of the Accessibility sidebar entry (`getDismissibleBadges`, module 158935).
+const HIGH_CONTRAST_BADGE: u16 = 583;
+
+impl Root {
+    /// The badge shows for as long as the account has not dismissed its content (`useDismissibleContent` of module
+    /// 263775).
+    pub(super) fn high_contrast_badge(&self) -> bool {
+        !self.stores.content_dismissed(HIGH_CONTRAST_BADGE)
+    }
+
+    /// `markAsDismissed` of module 466448: leaving the sidebar item the badge sits on, or closing settings, dismisses
+    /// the content.
+    fn dismiss_high_contrast_badge_on_leave(&mut self) {
+        let on_page = self
+            .settings
+            .as_ref()
+            .is_some_and(|open| open.page == Page::Accessibility);
+        if !on_page || self.stores.content_dismissed(HIGH_CONTRAST_BADGE) {
+            return;
+        }
+        let patch = self.stores.dismiss_content(HIGH_CONTRAST_BADGE);
+        if !patch.is_empty() && !crate::storage::settings_writes_blocked() {
+            self.send_proto_patch(patch);
+        }
+    }
+}
 
 /// The Account page lists its own anchors; every other page lists its titled sections.
 fn anchors_of(entry: &Entry) -> Vec<Anchor> {
@@ -1148,6 +1222,11 @@ impl Root {
         for (key, url) in preview::requests() {
             self.request_image(key, url);
         }
+        // The preview's author is the current user.
+        if let Some(user) = self.stores.current_user.clone() {
+            let (key, url) = avatar_source(&user);
+            self.request_image(key, url);
+        }
         // The Language select's flags (module 172471).
         for (key, url) in languages::flag_requests() {
             self.request_image(key, url);
@@ -1164,6 +1243,7 @@ impl Root {
     }
 
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_high_contrast_badge_on_leave();
         self.full_profile = None;
         self.profile_editor = None;
         self.profile = None;
@@ -1249,6 +1329,7 @@ impl Root {
     /// Closes settings. The layer's exit (opacity to 0, scale to 1.1) is drawn from a copy of its last frame by
     /// `motion::driver`.
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_high_contrast_badge_on_leave();
         self.settings = None;
         self.close_plugin_filter();
         self.settings_extra.authorized_apps_query.clear();
@@ -1264,6 +1345,9 @@ impl Root {
     /// 12px of padding; its subnav has no height yet). The open page's item goes to its first category, gliding.
     fn settings_nav_clicked(&mut self, page: Page, icon: &'static str) {
         self.settings_extra.panel = None;
+        if page != Page::Accessibility {
+            self.dismiss_high_contrast_badge_on_leave();
+        }
         let Some(open) = self.settings.as_mut() else {
             return;
         };
@@ -1366,18 +1450,19 @@ impl Root {
         }
         let new_badge_after = entry.page == Page::Accessibility
             && !active
-            && !ACCESSIBILITY_SEEN.load(Ordering::Relaxed);
+            && !ACCESSIBILITY_SEEN.load(Ordering::Relaxed)
+            && self.high_contrast_badge();
         // Every page's categories: the open page's list is drawn, and the one of the page just left while it
         // closes.
         let anchors = anchors_of(entry);
         let page = entry.page;
-        let icon = entry.icon;
+        let nav_id = entry.nav_id();
         // The sidebar is a list: one tab stop on the open page, the arrows, Home and End move between items.
-        let handle = self.stop(&format!("settings-nav-{}", entry.icon), cx);
+        let handle = self.stop(&format!("settings-nav-{nav_id}"), cx);
         self.join("settings-nav", super::keyboard::Nav::List, &handle);
         // Only the page's own layer is open: a dialog above it takes the tab order.
         let item = super::keyboard::focusable(
-            div().id(SharedString::from(format!("settings-nav-{}", entry.icon))),
+            div().id(SharedString::from(format!("settings-nav-{nav_id}"))),
             &handle,
             active && self.modal_open() <= 1,
             false,
@@ -1402,7 +1487,7 @@ impl Root {
         // `.item_xyJHva.active_xyJHva`: `transition: background-color .3s ease`. A row that is not the open one has
         // no transition (`:hover:not(.active) { transition: none }`), so the fill only fades in.
         .map(|this| {
-            let key = motion::key(&("settings-nav-fill", entry.icon));
+            let key = motion::key(&("settings-nav-fill", nav_id));
             let fill = color("--background-mod-normal");
             if active {
                 this.bg(motion::color(
@@ -1445,7 +1530,7 @@ impl Root {
             if page == Page::LogOut {
                 this.logout_confirm = true;
             } else {
-                this.settings_nav_clicked(page, icon);
+                this.settings_nav_clicked(page, nav_id);
             }
             cx.notify();
         }))
@@ -1481,7 +1566,7 @@ impl Root {
             |this| this.child(super::keyboard::hollow_ring(8.)),
         );
         let anchors_map = self.tip_anchors.clone();
-        let probe_key = SharedString::from(format!("nav-item-{}", entry.icon));
+        let probe_key = SharedString::from(format!("nav-item-{nav_id}"));
         let item = item.child(
             gpui::canvas(
                 move |bounds, _, _| {
@@ -1502,7 +1587,7 @@ impl Root {
         let subnav = (!anchors.is_empty()).then(|| {
             let full = self.settings_subnav_height(&anchors, window);
             let height = motion::value(
-                motion::key(&("settings-subnav-height", entry.icon)),
+                motion::key(&("settings-subnav-height", nav_id)),
                 if active { full } else { 0. },
                 if instant {
                     motion::css(0., motion::Ease::Linear)
@@ -1511,7 +1596,7 @@ impl Root {
                 },
             );
             let opacity = motion::value(
-                motion::key(&("settings-subnav-opacity", entry.icon)),
+                motion::key(&("settings-subnav-opacity", nav_id)),
                 if active { 1. } else { 0. },
                 if instant {
                     motion::css(0., motion::Ease::Linear)
@@ -1533,9 +1618,11 @@ impl Root {
                             .h(px(height))
                             .overflow_hidden()
                             .opacity(opacity)
-                            .child(self.settings_subnav(
-                                &anchors, entry.icon, active, expanded, window, cx,
-                            )),
+                            .child(
+                                self.settings_subnav(
+                                    &anchors, nav_id, active, expanded, window, cx,
+                                ),
+                            ),
                     )
                 },
             )
@@ -1921,19 +2008,87 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .child(footnote(
-                        dc_intl::tr("Privacy Policy").to_owned(),
-                        "--text-link",
+                    .child(self.settings_footer_link(
+                        "settings-footer-privacy",
+                        dc_intl::t("Knf/f/"),
+                        footer::PRIVACY_URL,
+                        cx,
                     ))
                     .child(footnote("\u{2022}".to_owned(), "--text-muted"))
-                    .child(footnote(
-                        dc_intl::tr("Terms of Service").to_owned(),
-                        "--text-link",
+                    .child(self.settings_footer_link(
+                        "settings-footer-terms",
+                        dc_intl::t("uFSTGq"),
+                        footer::TERMS_URL,
+                        cx,
                     ))
                     .child(footnote("\u{2022}".to_owned(), "--text-muted"))
-                    .child(footnote(dc_intl::tr("More").to_owned(), "--text-muted")),
+                    .child(self.settings_footer_more(cx)),
             )
             .into_any_element()
+    }
+
+    /// Privacy Policy or Terms of Service: an `Anchor` (module 28863) with `anchorUnderlineOnHover`, `--text-link`,
+    /// underlined at rest only with Always Underline Links (`--link-decoration`), opening the page in the browser
+    /// (`target="_blank"`). The press area is the anchor's full 21px line box, as in the official layout.
+    fn settings_footer_link(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        url: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .id(id)
+            .h_full()
+            .flex()
+            .items_center()
+            .text_size(px(10.))
+            .line_height(px(12.))
+            .text_color(color("--text-link"))
+            .cursor_pointer()
+            .when(self.underline_links(), |link| link.underline())
+            .hover(|style| style.underline())
+            .on_click(cx.listener(move |this, _, _, cx| this.settings_open_url(url, cx)))
+            .child(label)
+    }
+
+    /// More (`moreButton_-PxvD_`): `--text-muted`, `--text-default` while hovered or while its menu is open, never
+    /// underlined (`useDefaultUnderlineStyles: false`). The menu opens above it, centred, touching it.
+    fn settings_footer_more(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        const ANCHOR: &str = "settings-footer-more";
+        let open = self
+            .context
+            .open
+            .as_ref()
+            .is_some_and(|open| open.target == super::context_menu::Target::SettingsFooterMore);
+        div()
+            .id(ANCHOR)
+            .relative()
+            .h_full()
+            .flex()
+            .items_center()
+            .child(self.anchor_probe(ANCHOR))
+            .text_size(px(10.))
+            .line_height(px(12.))
+            .text_color(color(if open {
+                "--text-default"
+            } else {
+                "--text-muted"
+            }))
+            .hover(|style| style.text_color(color("--text-default")))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.tip = None;
+                let anchor = this.tip_anchors.borrow().get(ANCHOR).copied();
+                if let Some(anchor) = anchor {
+                    this.open_context_menu(
+                        super::context_menu::Target::SettingsFooterMore,
+                        point(anchor.center().x, anchor.top()),
+                        cx,
+                    );
+                }
+            }))
+            .child(dc_intl::t("UKOtz+"))
     }
 
     /// A key moved focus onto a sidebar item: the list scrolls just far enough to show it.
@@ -1968,7 +2123,7 @@ impl Root {
             .map(|open| (open.nav.clone(), open.nav_spring.clone()))
             .unwrap_or_default();
         let shadow = nav_scroll.offset().y < px(-12.);
-        let base: gpui::Hsla = color("--background-base-lower").into();
+        let base: gpui::Hsla = client_theme::solid("--background-base-lower").into();
         let profile_card = self.settings_profile(cx);
         let query = self.settings_query(cx);
         // The search keeps the items whose panel matches, and the section labels above them (module 122088).
@@ -2027,7 +2182,7 @@ impl Root {
             .pl(px(12.))
             .border_r_1()
             .border_color(color("--border-muted"))
-            .bg(color("--background-base-lower"))
+            .bg(client_theme::solid("--background-base-lower"))
             .flex()
             .flex_col()
             .child(
@@ -2251,59 +2406,205 @@ impl Root {
             .and_then(|body| body["user_sessions"].as_array())
             .map(|list| devices(list.len()));
         let mut security_rows = vec![
-                Row::new(dc_intl::tr("Password")).trailing(opens(
-                    "password",
-                    "settings-edit-password",
-                    dc_intl::tr("Edit"),
-                    ButtonKind::Secondary,
-                    cx,
-                )),
-                Row::new(dc_intl::tr("Multi-Factor Authentication"))
-                    .link(Some(
-                        if account.mfa_enabled {
-                            dc_intl::tr("Enabled")
-                        } else {
-                            dc_intl::tr("Set up")
-                        }
-                        .to_owned(),
-                    ))
-                    .press(
-                        "account-mfa",
-                        cx.listener(|this, _, _, cx| {
-                            this.account_panel_open(account_panels::Panel::Mfa, cx);
-                            let _ = this.requests.send(mfa::credentials());
-                            cx.notify();
-                        }),
-                    ),
-                Row::new(dc_intl::tr("Logged-in Devices"))
-                    .link(sessions)
-                    .press(
-                        "account-sessions",
-                        cx.listener(|this, _, _, cx| {
-                            this.account_panel_open(account_panels::Panel::Sessions, cx);
-                        }),
-                    ),
+            Row::new(dc_intl::tr("Password")).trailing(opens(
+                "password",
+                "settings-edit-password",
+                dc_intl::tr("Edit"),
+                ButtonKind::Secondary,
+                cx,
+            )),
+            Row::new(dc_intl::tr("Multi-Factor Authentication"))
+                .link(Some(
+                    if account.mfa_enabled {
+                        dc_intl::tr("Enabled")
+                    } else {
+                        dc_intl::tr("Set up")
+                    }
+                    .to_owned(),
+                ))
+                .press(
+                    "account-mfa",
+                    cx.listener(|this, _, _, cx| {
+                        this.account_panel_open(account_panels::Panel::Mfa, cx);
+                        let _ = this.requests.send(mfa::credentials());
+                        cx.notify();
+                    }),
+                ),
+            Row::new(dc_intl::tr("Logged-in Devices"))
+                .link(sessions)
+                .press(
+                    "account-sessions",
+                    cx.listener(|this, _, _, cx| {
+                        this.account_panel_open(account_panels::Panel::Sessions, cx);
+                    }),
+                ),
         ];
         if super::plugin_hooks::login_with_qr::on() {
-            security_rows.push(
-                Row::new(dc_intl::t("RC0kJz"))
-                    .link(None)
-                    .press(
-                        "account-scan-qr",
-                        cx.listener(|this, _, _, cx| {
-                            this.open_login_with_qr_modal(cx);
-                        }),
-                    ),
-            );
+            security_rows.push(Row::new(dc_intl::t("RC0kJz")).link(None).press(
+                "account-scan-qr",
+                cx.listener(|this, _, _, cx| {
+                    this.open_login_with_qr_modal(cx);
+                }),
+            ));
         }
-        let security = category_marked(
-            dc_intl::tr("Password & Security"),
-            marker(1),
-            security_rows,
-        );
+        let security =
+            category_marked(dc_intl::tr("Password & Security"), marker(1), security_rows);
         let standing = self.standing();
         let (tile_icon, tile_tint, tile_background) = account_nested::tile_look(standing);
         let root = cx.weak_entity();
+        let age_group = self.stores.account.age_group();
+        let notice_eligible = self.stores.account.age_group_notice_eligible();
+        let reactive_check = self.stores.account.age_group_reactive_check();
+        let notice_parts: &[(&str, bool)] = match age_group {
+            dc_state::AccountAgeGroup::Adult => &[
+                (
+                    "Age groups determine if you can access content and settings meant for adults. You\u{2019}re in the adult age group (18+), so nothing changes for you. ",
+                    false,
+                ),
+                ("Learn more on our blog", true),
+            ],
+            dc_state::AccountAgeGroup::Teen | dc_state::AccountAgeGroup::Unverified => &[
+                (
+                    "Age groups determine if you can access content and settings meant for adults. Otherwise, Discord works the same. See your age group below and ",
+                    false,
+                ),
+                ("learn more on our blog", true),
+                (".", false),
+            ],
+        };
+        let age_description: &[(&str, bool)] = match age_group {
+            dc_state::AccountAgeGroup::Adult => &[
+                (
+                    "You\u{2019}re in the adult age group (18+) and have access to ",
+                    false,
+                ),
+                ("age-restricted content, spaces, and settings", true),
+                (".", false),
+            ],
+            dc_state::AccountAgeGroup::Teen => &[
+                (
+                    "You\u{2019}re in the teen age group (13-17), so you have additional protections and ",
+                    false,
+                ),
+                ("content and settings", true),
+                (
+                    " meant for adults aren\u{2019}t available. If your age group isn\u{2019}t correct, you can ",
+                    false,
+                ),
+                ("confirm you\u{2019}re an adult", true),
+                (".", false),
+            ],
+            dc_state::AccountAgeGroup::Unverified => &[
+                (
+                    "Your age group hasn\u{2019}t been confirmed yet, so ",
+                    false,
+                ),
+                ("some content and settings", true),
+                (
+                    " meant for adults aren\u{2019}t available until you ",
+                    false,
+                ),
+                ("confirm you\u{2019}re an adult", true),
+                (".", false),
+            ],
+        };
+        let age_icon = if age_group == dc_state::AccountAgeGroup::Adult {
+            "pm_account"
+        } else {
+            "settings_age_group"
+        };
+        let age_trailing = match age_group {
+            dc_state::AccountAgeGroup::Adult if !reactive_check => div()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(value(dc_intl::tr("Adult"))),
+            dc_state::AccountAgeGroup::Adult => div()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(value(dc_intl::tr("Adult")))
+                        .child(value("\u{2022}"))
+                        .child(described_linked(
+                            "account-age-assigned-text".into(),
+                            &[("Assigned by Discord. ", false), ("Learn more", true)],
+                            "--text-subtle",
+                            Box::new({
+                                let root = root.clone();
+                                move |_, cx| {
+                                    let _ = root.update(cx, |this, cx| {
+                                        this.settings_open_url(
+                                            super::age_verification_modal::AGE_VERIFY_LEARN_MORE_URL,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .id("settings-age-wrap")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_age_verification_modal(
+                                super::age_verification_modal::AgeVerificationEntryPoint::Default,
+                                cx,
+                            );
+                        }))
+                        .child(button(
+                            "settings-age",
+                            dc_intl::tr("Edit"),
+                            ButtonKind::Secondary,
+                        )),
+                ),
+            dc_state::AccountAgeGroup::Teen => div()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(value(dc_intl::tr("Teen")))
+                .when(reactive_check, |row| {
+                    row.child(
+                        div()
+                            .id("settings-age-wrap")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_age_verification_modal(
+                                    super::age_verification_modal::AgeVerificationEntryPoint::Default,
+                                    cx,
+                                );
+                            }))
+                            .child(button(
+                                "settings-age",
+                                dc_intl::tr("Confirm Age"),
+                                ButtonKind::Secondary,
+                            )),
+                    )
+                }),
+            dc_state::AccountAgeGroup::Unverified => div()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(value(dc_intl::tr("Unconfirmed")))
+                .child(
+                    div()
+                        .id("settings-age-wrap")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_age_verification_modal(
+                                super::age_verification_modal::AgeVerificationEntryPoint::Default,
+                                cx,
+                            );
+                        }))
+                        .child(button(
+                            "settings-age",
+                            dc_intl::tr("Confirm Age"),
+                            ButtonKind::Secondary,
+                        )),
+                ),
+        };
         let status = div()
             .flex()
             .flex_col()
@@ -2341,14 +2642,10 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .children((!self.stores.content_dismissed(AGE_NOTICE_CONTENT)).then(|| {
+                    .children((notice_eligible && !self.stores.content_dismissed(AGE_NOTICE_CONTENT)).then(|| {
                         info_notice(
                             "account-age-notice",
-                            &[
-                                ("Age groups determine if you can access content and settings meant for adults. Otherwise, Discord works the same. See your age group below and ", false),
-                                ("learn more on our blog", true),
-                                (".", false),
-                            ],
+                            notice_parts,
                             Some(Box::new({
                                 let root = root.clone();
                                 move |_, cx| {
@@ -2365,48 +2662,42 @@ impl Root {
                     }))
                     .child(
                         Row::new(dc_intl::tr("Age Group"))
-                            .badge_if(!ACCOUNT_STATUS_SEEN.load(Ordering::Relaxed))
+                            .badge_if(notice_eligible && !ACCOUNT_STATUS_SEEN.load(Ordering::Relaxed))
                             .leading(tile(
-                                "settings_age_group",
+                                age_icon,
                                 "--background-mod-subtle",
                                 "--icon-strong",
                             ))
-                            // `W0/7DD` with `handleOnAgeGatedContentHook: _J`; the second link is
-                            // `handleOnConfirmAgeHook` (age verification itself), not built.
                             .description(described_linked(
                                 "account-age-group-text".into(),
-                                &[
-                                    ("Your age group hasn\u{2019}t been confirmed yet, so ", false),
-                                    ("some content and settings", true),
-                                    (" meant for adults aren\u{2019}t available until you ", false),
-                                    ("confirm you\u{2019}re an adult", true),
-                                    (".", false),
-                                ],
+                                age_description,
                                 "--text-subtle",
                                 Box::new({
                                     let root = root.clone();
                                     move |index, cx| {
-                                        if index == 0 {
-                                            let _ = root.update(cx, |this, cx| {
-                                                let url = this.age_gated_article_url();
-                                                this.settings_open_url(&url, cx);
-                                            });
-                                        }
+                                        let _ = root.update(cx, |this, cx| {
+                                            if index == 0 {
+                                                if age_group == dc_state::AccountAgeGroup::Unverified
+                                                {
+                                                    let url = this.age_gated_article_url();
+                                                    this.settings_open_url(&url, cx);
+                                                } else {
+                                                    this.settings_open_url(
+                                                        super::age_verification_modal::AGE_VERIFY_LEARN_MORE_URL,
+                                                        cx,
+                                                    );
+                                                }
+                                            } else if index == 1 {
+                                                this.open_age_verification_modal(
+                                                    super::age_verification_modal::AgeVerificationEntryPoint::Default,
+                                                    cx,
+                                                );
+                                            }
+                                        });
                                     }
                                 }),
                             ))
-                            .trailing(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(16.))
-                                    .child(value(dc_intl::tr("Unconfirmed")))
-                                    .child(button(
-                                        "settings-age",
-                                        dc_intl::tr("Confirm Age"),
-                                        ButtonKind::Secondary,
-                                    )),
-                            )
+                            .trailing(age_trailing)
                             .render(),
                     )
                     .child(
@@ -2559,6 +2850,7 @@ impl Root {
                 Page::Experiments => self.experiments_page(cx),
                 Page::Mods => self.mods_page(cx),
                 Page::Plugins => unreachable!(),
+                Page::Themes => self.themes_page(cx),
                 Page::Backup => self.backup_page(cx),
                 Page::Updates => self.updates_page(cx),
                 Page::ReportBug => self.report_bug_page(cx),
@@ -2671,7 +2963,7 @@ impl Root {
                                     .min_w(px(300.))
                                     .max_w(px(728.))
                                     .ml(px(nudge))
-                                    .my(px(64.))
+                                    .my(px(panel_margin_block(viewport_width)))
                                     .px(px(16.))
                                     // `panel_nNq2Vb` clips what the Theme fieldset's min-content width pushes
                                     // past its right edge (the 200% captures).
@@ -2731,6 +3023,8 @@ impl Root {
                     },
                     if page == Page::Account {
                         ACCOUNT_SCROLL_MARGIN
+                    } else if page == Page::Accessibility {
+                        self.accessibility_scroll_margin(window)
                     } else {
                         0.
                     },
@@ -2807,6 +3101,38 @@ impl Root {
         // At 1080 CSS pixels and under the modal fills the window (`modal__F9ieB`): no margin, border, radius or
         // shadow, the 32px top bar kept clear above it and a 1px `--border-muted` line under that.
         let full = f32::from(window.viewport_size().width) <= FULL_WINDOW_MODAL;
+        // Resting, the dialog is opaque (its background is solid and its opacity 1): what it covers of the app is hidden,
+        // less its 1px border, whose colour may be translucent, and its rounded corners.
+        if pose.scrim >= 1.
+            && pose.opacity >= 1.
+            && pose.scale >= 1.
+            && !motion::is_leaving("settings")
+            && motion::settled(&motion::pose_keys("settings"))
+        {
+            let (width, height) = (
+                f32::from(window.viewport_size().width),
+                f32::from(window.viewport_size().height),
+            );
+            self.video_cover(if full {
+                super::video_tiles::Cover {
+                    rect: (0., 0., width, height),
+                    radius: 0.,
+                }
+            } else {
+                let pad = modal_padding(width);
+                let modal_width = (width - 2. * pad).min(1400.);
+                let left = (width - modal_width) / 2.;
+                super::video_tiles::Cover {
+                    rect: (
+                        left + 1.,
+                        pad + 1.,
+                        left + modal_width - 1.,
+                        height - pad - 1.,
+                    ),
+                    radius: 12.,
+                }
+            });
+        }
         let modal = div()
             .parity_with_border("settings-modal", if full { 0. } else { 1. })
             .id("settings-modal")
@@ -3144,6 +3470,15 @@ fn panel_inner_width(viewport_width: f32) -> f32 {
 /// (max-width: 1080px)` of `modal__F9ieB`: no border, no radius, no margin).
 pub(super) const FULL_WINDOW_MODAL: f32 = 1080.;
 
+/// `margin-block` of `panel_nNq2Vb`: `var(--space-64)`, `var(--space-80)` while the window is 1080px wide or less.
+fn panel_margin_block(viewport_width: f32) -> f32 {
+    if viewport_width <= FULL_WINDOW_MODAL {
+        80.
+    } else {
+        64.
+    }
+}
+
 /// `--custom-viewport-padding` of `modal__F9ieB`: 40, and the 32px top bar more above 1600 CSS pixels.
 fn modal_padding(viewport_width: f32) -> f32 {
     if viewport_width > 1600. { 72. } else { 40. }
@@ -3196,7 +3531,19 @@ fn mask_phone(phone: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{age_gated_article, devices, mask_email, mask_phone, run_ranges, scroll_thumb};
+    use super::{
+        age_gated_article, devices, mask_email, mask_phone, panel_margin_block, run_ranges,
+        scroll_thumb,
+    };
+
+    /// `.panel_nNq2Vb` keeps 64px above and below, 80px from a 1080px wide window down.
+    #[test]
+    fn the_panel_margin_follows_the_window_width() {
+        assert_eq!(panel_margin_block(1280.), 64.);
+        assert_eq!(panel_margin_block(1081.), 64.);
+        assert_eq!(panel_margin_block(1080.), 80.);
+        assert_eq!(panel_margin_block(800.), 80.);
+    }
 
     /// The Members table's sideways bar: 844 of 1000 shows 712 of thumb, at the start and at the end.
     #[test]
@@ -3366,5 +3713,24 @@ mod scroll_tests {
         assert_eq!(panel_nudge(1280.), 1.);
         assert_eq!(panel_nudge(1281.), 0.);
         assert_eq!(panel_nudge(600.), 0.);
+    }
+
+    #[test]
+    fn sidebar_nav_ids_are_unique_across_all_sections() {
+        let mut seen = std::collections::HashSet::new();
+        for (_, entries) in SECTIONS
+            .iter()
+            .chain(std::iter::once(&RUSTYCORD_SECTION))
+            .chain(std::iter::once(&STAFF_SECTION))
+        {
+            for entry in *entries {
+                assert!(
+                    seen.insert(entry.nav_id()),
+                    "duplicate settings sidebar nav_id {:?} on {:?}",
+                    entry.nav_id(),
+                    entry.page
+                );
+            }
+        }
     }
 }

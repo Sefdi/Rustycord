@@ -6,12 +6,14 @@ use dc_proto::secrets::Token;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use tokio::time::Instant;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 pub mod chromium;
 pub mod download;
@@ -21,7 +23,8 @@ pub mod spotify;
 mod upload;
 mod webhook;
 
-pub use upload::Progress;
+pub use bytes::Bytes;
+pub use upload::{Progress, UploadPosition, upload_failure_is_retried, upload_failure_status};
 /// The connection a WebSocket of [`chromium::websocket`] runs on.
 pub use wreq::Upgraded;
 
@@ -31,6 +34,7 @@ pub struct CaptchaHeaders {
     pub key: String,
     pub rqtoken: Option<String>,
     pub session_id: Option<String>,
+    pub super_properties_override: Option<String>,
 }
 
 impl std::fmt::Debug for CaptchaHeaders {
@@ -53,6 +57,10 @@ pub struct PublicFetch {
     pub headers_after: Duration,
     /// From the request to the end of the body.
     pub total: Duration,
+    /// The protocol announced where the body ends (a `Content-Length`, a chunked transfer, an HTTP/2 or later
+    /// stream), and it arrived to that end: a body cut short would have been an error. `false` for an HTTP/1 body
+    /// that ran until the connection closed, which may have closed early.
+    pub framed: bool,
 }
 
 /// The address an answer came from, in one spelling for both clients, to tell a followed redirect.
@@ -126,6 +134,33 @@ pub fn spends_money(method: &Method, route: &str) -> bool {
         || path.starts_with("/billing/")
         || path.starts_with("/users/@me/billing/invoices")
         || (path.starts_with("/guilds/") && path.ends_with("/premium/subscriptions"))
+}
+
+fn single_shot(method: &Method, route: &str) -> bool {
+    if spends_money(method, route) {
+        return true;
+    }
+    if *method == Method::GET {
+        return false;
+    }
+    let path = route.split('?').next().unwrap_or(route);
+    path.starts_with("/quests/") && (path.ends_with("/claim-reward") || path.ends_with("/enroll"))
+}
+
+/// A friend request or an accept (`sendRequest` / `addRelationship` of module 49229): the pinned client answers a 429
+/// with its "too quickly" alert instead of sending it again.
+fn relationship_write(method: &Method, route: &str) -> bool {
+    let path = route.split('?').next().unwrap_or(route);
+    match path.strip_prefix("/users/@me/relationships") {
+        Some("") => *method == Method::POST,
+        Some(rest) => {
+            *method == Method::PUT
+                && rest
+                    .strip_prefix('/')
+                    .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        }
+        None => false,
+    }
 }
 
 /// A route as the debug log writes it: the path only. Queries can carry what the user typed (a search) or a
@@ -434,12 +469,24 @@ pub struct Client {
     /// Where routes are sent; a test points it at a local server.
     api_base: String,
     rate_limits: Mutex<RateLimits>,
+    /// Fallback API base (`https://discord.com/api/v9`) tried automatically when the primary origin (`discordapp.com`)
+    /// fails TCP/TLS connect (e.g. ISP DPI or split-tunnel rules that only allow `discord.com`).
+    alt_api_base: Option<String>,
+    /// Whether `alt_api_base` is currently active for this client after a connect failure on `api_base`.
+    alt_api_origin: AtomicBool,
+    /// Snapshot of the `x-super-properties` header sent when a route returned a 400 CAPTCHA challenge, so the
+    /// retry sends the exact same client properties even if solving the CAPTCHA shifted window focus.
+    captcha_super_properties: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
+
+const ALT_WEBAPP_ORIGIN: &str = "https://discord.com";
+const ALT_API_BASE: &str = "https://discord.com/api/v9";
 
 #[derive(Clone, Copy)]
 struct PoolProfile {
     keep_alive_interval: Duration,
     keep_alive_timeout: Duration,
+    idle_timeout: Duration,
     max_idle_per_host: usize,
     authenticated: bool,
 }
@@ -447,7 +494,8 @@ struct PoolProfile {
 const API_POOL: PoolProfile = PoolProfile {
     keep_alive_interval: Duration::from_secs(20),
     keep_alive_timeout: Duration::from_secs(10),
-    max_idle_per_host: 32,
+    idle_timeout: Duration::from_secs(15),
+    max_idle_per_host: 6,
     authenticated: true,
 };
 
@@ -455,7 +503,8 @@ const CDN_POOL: PoolProfile = PoolProfile {
     authenticated: false,
     keep_alive_interval: Duration::from_secs(30),
     keep_alive_timeout: Duration::from_secs(15),
-    max_idle_per_host: 16,
+    idle_timeout: Duration::from_secs(15),
+    max_idle_per_host: 8,
 };
 
 const COMPACT_PROBE_HEDGE_AFTER: Duration = Duration::from_millis(1000);
@@ -468,6 +517,7 @@ struct PoolSlot {
     client: wreq::Client,
     generation: u64,
     compact_tls: bool,
+    doh: bool,
     warm: bool,
     warming: bool,
     warm_notify: Arc<tokio::sync::Notify>,
@@ -485,6 +535,7 @@ impl PoolSlot {
             client,
             generation: 0,
             compact_tls,
+            doh: chromium::doh_fallback_active(),
             warm: false,
             warming: false,
             warm_notify: Arc::new(tokio::sync::Notify::new()),
@@ -496,9 +547,10 @@ impl PoolSlot {
         }
     }
 
-    fn replace_client(&mut self, fresh: wreq::Client, compact_tls: bool, warm_now: bool) {
+    fn replace_client(&mut self, fresh: wreq::Client, compact_tls: bool, doh: bool, warm_now: bool) {
         self.client = fresh;
         self.compact_tls = compact_tls;
+        self.doh = doh;
         self.generation = self.generation.saturating_add(1);
         self.warm = warm_now;
         self.warming = false;
@@ -512,11 +564,12 @@ impl PoolSlot {
         identity: &Identity,
         profile: PoolProfile,
     ) -> (wreq::Client, u64, bool, bool) {
-        if chromium::compact_tls_active()
-            && !self.compact_tls
-            && let Ok(fresh) = build_pool(identity, profile, true)
+        let want_compact = chromium::compact_tls_active();
+        let want_doh = chromium::doh_fallback_active();
+        if (want_compact != self.compact_tls || want_doh != self.doh)
+            && let Ok(fresh) = build_pool_with_dns(identity, profile, want_compact, want_doh)
         {
-            self.replace_client(fresh, true, false);
+            self.replace_client(fresh, want_compact, want_doh, false);
         }
         (
             self.client.clone(),
@@ -572,7 +625,7 @@ impl PoolSlot {
 
     fn adopt_if_gen(&mut self, expected_gen: u64, fresh: wreq::Client, compact_tls: bool) -> bool {
         if self.generation == expected_gen {
-            self.replace_client(fresh, compact_tls, true);
+            self.replace_client(fresh, compact_tls, chromium::doh_fallback_active(), true);
             true
         } else {
             false
@@ -589,8 +642,9 @@ impl PoolSlot {
         }
         self.last_reset = Some(now);
         let compact = chromium::compact_tls_active();
-        if let Ok(fresh) = build_pool(identity, profile, compact) {
-            self.replace_client(fresh, compact, false);
+        let doh = chromium::doh_fallback_active();
+        if let Ok(fresh) = build_pool_with_dns(identity, profile, compact, doh) {
+            self.replace_client(fresh, compact, doh, false);
             return true;
         }
         false
@@ -789,7 +843,16 @@ pub fn locale() -> Option<String> {
 /// sleep, a changed network) is found by its pings and dropped, so the next requests open a new one instead of waiting
 /// on it. The connect timeout covers the TCP connect and the TLS handshake.
 fn build_pool(identity: &Identity, profile: PoolProfile, compact: bool) -> Result<wreq::Client, Error> {
-    pool_builder_with(identity, profile, compact)
+    build_pool_with_dns(identity, profile, compact, chromium::doh_fallback_active())
+}
+
+fn build_pool_with_dns(
+    identity: &Identity,
+    profile: PoolProfile,
+    compact: bool,
+    force_doh: bool,
+) -> Result<wreq::Client, Error> {
+    pool_builder_with_dns(identity, profile, compact, force_doh)
         .map(|builder| builder.build())?
         .map_err(Into::into)
 }
@@ -797,22 +860,27 @@ fn build_pool(identity: &Identity, profile: PoolProfile, compact: bool) -> Resul
 /// [`build_pool`] with its own retry policy, for the requests that must go out once ([`spends_money`]).
 fn pool_with(identity: &Identity, retry: wreq::retry::Policy) -> Result<wreq::Client, Error> {
     Ok(
-        pool_builder_with(identity, API_POOL, chromium::compact_tls_active())?
-            .retry(retry)
-            .build()?,
+        pool_builder_with_dns(
+            identity,
+            API_POOL,
+            chromium::compact_tls_active(),
+            chromium::doh_fallback_active(),
+        )?
+        .retry(retry)
+        .build()?,
     )
 }
 
-fn pool_builder_with(
+fn pool_builder_with_dns(
     identity: &Identity,
     profile: PoolProfile,
     compact: bool,
+    force_doh: bool,
 ) -> Result<wreq::ClientBuilder, Error> {
-    let compact = compact || chromium::compact_tls_active();
     let mut emulation = if compact {
         chromium::emulation_compact()
     } else {
-        chromium::emulation()
+        chromium::chrome_152_emulation()
     };
     if let Some(http2) = &mut emulation.http2_options {
         http2.keep_alive_interval = Some(profile.keep_alive_interval);
@@ -822,8 +890,11 @@ fn pool_builder_with(
     let mut builder = chromium::builder_with(emulation)
         .default_headers(fixed_headers(identity)?)
         .tcp_nodelay(true)
+        .pool_idle_timeout(profile.idle_timeout)
         .pool_max_idle_per_host(profile.max_idle_per_host);
-    if compact {
+    if force_doh {
+        builder = builder.dns_resolver(chromium::doh_dns_resolver());
+    } else if compact || chromium::doh_fallback_active() {
         builder = builder.dns_resolver(chromium::compact_dns_resolver());
     }
     if profile.authenticated {
@@ -919,6 +990,7 @@ macro_rules! finish_public_response {
         let redirected = response.answered_from() != normalized_url($target);
         let status = response.status();
         let content_type = content_type(response.headers());
+        let framed = body_is_framed(&version, response.headers());
         let response = match response.error_for_status() {
             Ok(response) => response,
             Err(error) => {
@@ -949,6 +1021,7 @@ macro_rules! finish_public_response {
             redirected,
             headers_after,
             total: $asked.elapsed(),
+            framed,
         })
     }};
 }
@@ -975,7 +1048,84 @@ impl Client {
             limited_access: None,
             api_base: pin::API_BASE.to_owned(),
             rate_limits: Mutex::default(),
+            alt_api_base: Some(ALT_API_BASE.to_owned()),
+            alt_api_origin: AtomicBool::new(false),
+            captcha_super_properties: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    fn use_alt_origin(&self) -> bool {
+        self.alt_api_base.is_some() && self.alt_api_origin.load(Ordering::Relaxed)
+    }
+
+    fn has_alt_api_origin(&self) -> bool {
+        self.alt_api_base.is_some()
+    }
+
+    fn api_base_for(&self, alt: bool) -> &str {
+        if alt
+            && let Some(alt_base) = self.alt_api_base.as_deref()
+        {
+            alt_base
+        } else {
+            &self.api_base
+        }
+    }
+
+    fn current_api_base(&self) -> &str {
+        self.api_base_for(self.use_alt_origin())
+    }
+
+    fn webapp_origin_for(&self, alt: bool) -> &'static str {
+        if alt && self.api_base == pin::API_BASE {
+            ALT_WEBAPP_ORIGIN
+        } else {
+            pin::WEBAPP_ORIGIN
+        }
+    }
+
+    fn referer_for(&self, alt: bool) -> String {
+        let location = LOCATION.read().unwrap_or_else(|e| e.into_inner());
+        format!(
+            "{}{}",
+            self.webapp_origin_for(alt),
+            location.as_deref().unwrap_or("/channels/@me")
+        )
+    }
+
+    fn origin_for(&self, method: &Method, alt: bool) -> Option<&'static str> {
+        (method != Method::GET && method != Method::HEAD).then_some(self.webapp_origin_for(alt))
+    }
+
+    fn set_alt_api_origin(&self, alt: bool) {
+        if !self.has_alt_api_origin() {
+            return;
+        }
+        let prev = self.alt_api_origin.swap(alt, Ordering::Relaxed);
+        if prev != alt {
+            info!(
+                "switched Discord API origin to {} after connect failure",
+                self.api_base_for(alt)
+            );
+        }
+    }
+
+    fn effective_public_url<'a>(&self, url: &'a str) -> Cow<'a, str> {
+        if self.use_alt_origin()
+            && let Some(rest) = url.strip_prefix("https://discordapp.com/")
+        {
+            return Cow::Owned(format!("https://discord.com/{rest}"));
+        }
+        Cow::Borrowed(url)
+    }
+
+    fn alternate_public_url(url: &str) -> Option<String> {
+        if let Some(rest) = url.strip_prefix("https://discordapp.com/") {
+            Some(format!("https://discord.com/{rest}"))
+        } else {
+            url.strip_prefix("https://discord.com/")
+                .map(|rest| format!("https://discordapp.com/{rest}"))
+        }
     }
 
     fn http(&self) -> wreq::Client {
@@ -1022,8 +1172,12 @@ impl Client {
         slot.lock()
             .unwrap_or_else(|e| e.into_inner())
             .adopt_if_gen(expected_gen, http, compact_tls);
-        if compact_tls && !primary_compact && is_https {
-            chromium::enable_compact_tls_fallback();
+        if is_https && compact_tls != primary_compact {
+            if compact_tls {
+                chromium::enable_compact_tls_fallback();
+            } else {
+                chromium::disable_compact_tls_fallback();
+            }
         }
     }
 
@@ -1243,10 +1397,65 @@ impl Client {
     /// a host shares one connection, so a connection that stopped answering or stalled on a PQ handshake would hold it
     /// until the connect timeout or pings give up. When no answer has come after `after` (or immediately on a
     /// transport error), the request is raced on a coalesced fresh connection (using compact TLS if needed) and the
-    /// winning pool is adopted for later requests.
+    /// winning pool is adopted for later requests. If the primary origin (`discordapp.com`) still fails to connect,
+    /// transparently fails over to the alternate Discord origin (`discord.com`) and/or opposite TLS profile.
     pub async fn get_hedged(&self, route: &str, after: Duration) -> Result<Value, Error> {
         self.request_with_retry(Method::GET, route, None, None, None, Some(after))
             .await
+    }
+
+    fn failover_candidates(
+        &self,
+        primary_alt: bool,
+        primary_compact: bool,
+        is_https: bool,
+    ) -> Vec<(bool, bool, bool)> {
+        let mut out = Vec::with_capacity(6);
+        let doh_active = chromium::doh_fallback_active();
+        if is_https && !doh_active {
+            // Try direct-IP DoH (1.1.1.1 / 8.8.8.8) first so ISP IPv4/IPv6 DNS poisoning recovers immediately.
+            out.push((primary_alt, primary_compact, true));
+            if self.has_alt_api_origin() {
+                out.push((!primary_alt, primary_compact, true));
+                out.push((!primary_alt, !primary_compact, true));
+            }
+        }
+        if self.has_alt_api_origin() {
+            out.push((!primary_alt, primary_compact, doh_active));
+            if is_https {
+                out.push((!primary_alt, !primary_compact, doh_active));
+            }
+        }
+        if is_https && primary_compact {
+            out.push((primary_alt, false, doh_active));
+        }
+        out
+    }
+
+    fn adopt_failover_pool(
+        &self,
+        fresh: wreq::Client,
+        alt: bool,
+        compact: bool,
+        used_doh: bool,
+        primary_compact: bool,
+        is_https: bool,
+    ) {
+        self.api_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace_client(fresh, compact, used_doh, true);
+        if is_https && used_doh {
+            chromium::enable_doh_fallback();
+        }
+        if is_https && compact != primary_compact {
+            if compact {
+                chromium::enable_compact_tls_fallback();
+            } else {
+                chromium::disable_compact_tls_fallback();
+            }
+        }
+        self.set_alt_api_origin(alt);
     }
 
     /// Replaces every pool after disconnects or gateway reconnects, debounced to at most once every 5s per slot.
@@ -1287,6 +1496,14 @@ impl Client {
     /// Sends every route to `base` instead of the API (for tests against a local server).
     pub fn with_api_base(mut self, base: impl Into<String>) -> Self {
         self.api_base = base.into();
+        self.alt_api_base = None;
+        self.alt_api_origin = AtomicBool::new(false);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_alt_api_base(mut self, alt_base: impl Into<String>) -> Self {
+        self.alt_api_base = Some(alt_base.into());
         self
     }
 
@@ -1335,7 +1552,11 @@ impl Client {
     }
 
     fn api_url(&self, route: &str) -> Result<String, Error> {
-        let url = format!("{}{route}", self.api_base);
+        self.api_url_on(route, self.use_alt_origin())
+    }
+
+    fn api_url_on(&self, route: &str, alt: bool) -> Result<String, Error> {
+        let url = format!("{}{route}", self.api_base_for(alt));
         let url = reqwest::Url::parse(&url).map_err(|_| Error::InsecureEndpoint)?;
         if !credential_endpoint(
             &url,
@@ -1423,61 +1644,108 @@ impl Client {
         method: Method,
         url: &str,
         authorization: Option<String>,
+        super_properties: Option<&str>,
     ) -> wreq::RequestBuilder {
-        self.api_request_on(&self.http(), method, url, authorization)
+        self.api_request_on_origin(
+            &self.http(),
+            method,
+            url,
+            self.use_alt_origin(),
+            authorization,
+            super_properties,
+        )
     }
 
-    fn api_request_on(
+    fn api_request_on_origin(
         &self,
         client: &wreq::Client,
         method: Method,
         url: &str,
+        alt_origin: bool,
         authorization: Option<String>,
+        super_properties: Option<&str>,
     ) -> wreq::RequestBuilder {
+        let super_props = super_properties
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.identity.super_properties_header(focused()));
         let mut request = client
             .request(method.clone(), url)
             .header(
                 "authorization",
                 authorization.unwrap_or_else(|| self.authorization()),
             )
-            .header(
-                "x-super-properties",
-                self.identity.super_properties_header(focused()),
-            )
-            .header("referer", referer());
+            .header("x-super-properties", super_props)
+            .header("referer", self.referer_for(alt_origin));
         if let Some(installation) = installation_id() {
             request = request.header("x-installation-id", installation);
         }
         if let Some(locale) = locale() {
             request = request.header("x-discord-locale", locale);
         }
-        if let Some(origin) = origin(&method) {
+        if let Some(origin) = self.origin_for(&method, alt_origin) {
             request = request.header("origin", origin);
         }
         request
     }
 
-    async fn send_on(
+    fn resolve_super_properties(&self, route: &str, captcha: Option<&CaptchaHeaders>) -> String {
+        let diag = diagnostic_route(route);
+        if let Some(captcha) = captcha {
+            if let Some(override_props) = captcha.super_properties_override.as_deref() {
+                return override_props.to_owned();
+            }
+            if let Some(saved) = self
+                .captcha_super_properties
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(diag)
+                .cloned()
+            {
+                return saved;
+            }
+            return self.identity.super_properties_header(true);
+        }
+        self.identity.super_properties_header(focused())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_on_origin(
         &self,
         client: Option<&wreq::Client>,
         method: &Method,
         route: &str,
+        alt_origin: bool,
         body: Option<&Value>,
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
+        super_properties: Option<&str>,
     ) -> Result<wreq::Response, Error> {
         let (route, reason) = split_audit_reason(route);
-        let url = self.api_url(&route)?;
+        let url = self.api_url_on(&route, alt_origin)?;
         self.wait_for_rate_limit(&RateRoute::new(method, &route), &route)
             .await?;
         let mut request = if let Some(client) = client {
-            self.api_request_on(client, method.clone(), &url, None)
-        } else if spends_money(method, &route) {
+            self.api_request_on_origin(
+                client,
+                method.clone(),
+                &url,
+                alt_origin,
+                None,
+                super_properties,
+            )
+        } else if single_shot(method, &route) || captcha.is_some() {
             // A pool of its own with wreq's protocol-NACK retries turned off: the request goes out once.
             let once = pool_with(&self.identity, wreq::retry::Policy::never())?;
-            self.api_request_on(&once, method.clone(), &url, None)
+            self.api_request_on_origin(
+                &once,
+                method.clone(),
+                &url,
+                alt_origin,
+                None,
+                super_properties,
+            )
         } else {
-            self.api_request(method.clone(), &url, None)
+            self.api_request(method.clone(), &url, None, super_properties)
         };
         if let Some(captcha) = captcha {
             request = request.header("x-captcha-key", &captcha.key);
@@ -1513,7 +1781,7 @@ impl Client {
         captcha: Option<&CaptchaHeaders>,
     ) -> Result<wreq::Response, Error> {
         let response = self
-            .send_with_connect_recovery(method, route, body, context, captcha, None)
+            .send_with_connect_recovery(method, route, body, context, captcha, None, None)
             .await?;
         let rate_route = RateRoute::new(method, route);
         let headers = response.headers();
@@ -1526,6 +1794,64 @@ impl Client {
         Ok(response)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn try_alt_api_send(
+        &self,
+        method: &Method,
+        route: &str,
+        primary_alt: bool,
+        primary_compact: bool,
+        is_https: bool,
+        body: Option<&Value>,
+        context: Option<&str>,
+        captcha: Option<&CaptchaHeaders>,
+        super_properties: Option<&str>,
+    ) -> Option<Result<wreq::Response, Error>> {
+        for (alt, compact, use_doh) in
+            self.failover_candidates(primary_alt, primary_compact, is_https)
+        {
+            let Ok(fresh) = build_pool_with_dns(&self.identity, API_POOL, compact, use_doh) else {
+                continue;
+            };
+            debug!(
+                "{method} {} failing over to {} (compact_tls={compact}, doh={use_doh})",
+                log_path(route),
+                self.api_base_for(alt)
+            );
+            match self
+                .send_on_origin(
+                    Some(&fresh),
+                    method,
+                    route,
+                    alt,
+                    body,
+                    context,
+                    captcha,
+                    super_properties,
+                )
+                .await
+            {
+                Ok(response) => {
+                    self.adopt_failover_pool(
+                        fresh,
+                        alt,
+                        compact,
+                        use_doh,
+                        primary_compact,
+                        is_https,
+                    );
+                    return Some(Ok(response));
+                }
+                Err(err) if !can_retry_api_transport(method, &err) => {
+                    return Some(Err(err));
+                }
+                Err(_) => {}
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn send_with_connect_recovery(
         &self,
         method: &Method,
@@ -1533,14 +1859,25 @@ impl Client {
         body: Option<&Value>,
         context: Option<&str>,
         captcha: Option<&CaptchaHeaders>,
+        super_properties: Option<&str>,
         hedge_after: Option<Duration>,
     ) -> Result<wreq::Response, Error> {
-        if spends_money(method, route) {
+        let primary_alt = self.use_alt_origin();
+        if single_shot(method, route) || captcha.is_some() {
             return self
-                .send_on(None, method, route, body, context, captcha)
+                .send_on_origin(
+                    None,
+                    method,
+                    route,
+                    primary_alt,
+                    body,
+                    context,
+                    captcha,
+                    super_properties,
+                )
                 .await;
         }
-        let url = self.api_url(&split_audit_reason(route).0)?;
+        let url = self.api_url_on(&split_audit_reason(route).0, primary_alt)?;
         let is_https = url.starts_with("https://");
         let _leader = acquire_cold_gate(&self.api_pool, is_https).await;
         let (primary, generation, primary_compact, was_warm) =
@@ -1556,7 +1893,7 @@ impl Client {
             } else {
                 is_connect_or_timeout_transport
             };
-            return self
+            return match self
                 .race_slot_hedged(
                     &self.api_pool,
                     API_POOL,
@@ -1564,16 +1901,57 @@ impl Client {
                     after,
                     &label,
                     |http| async move {
-                        self.send_on(Some(&http), method, route, body, context, captcha)
-                            .await
+                        self.send_on_origin(
+                            Some(&http),
+                            method,
+                            route,
+                            primary_alt,
+                            body,
+                            context,
+                            captcha,
+                            super_properties,
+                        )
+                        .await
                     },
                     retryable,
                     never_http_reply,
                 )
-                .await;
+                .await
+            {
+                Ok(response) => Ok(response),
+                Err(error) if can_retry_api_transport(method, &error) => {
+                    match self
+                        .try_alt_api_send(
+                            method,
+                            route,
+                            primary_alt,
+                            primary_compact,
+                            is_https,
+                            body,
+                            context,
+                            captcha,
+                            super_properties,
+                        )
+                        .await
+                    {
+                        Some(result) => result,
+                        None => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            };
         }
         match self
-            .send_on(Some(&primary), method, route, body, context, captcha)
+            .send_on_origin(
+                Some(&primary),
+                method,
+                route,
+                primary_alt,
+                body,
+                context,
+                captcha,
+                super_properties,
+            )
             .await
         {
             Ok(response) => {
@@ -1587,31 +1965,70 @@ impl Client {
                     error_chain(&error)
                 );
                 let want_compact = should_hedge_compact_https(is_https, primary_compact);
-                let Ok((hedge, hedge_compact)) =
-                    self.slot_hedge(&self.api_pool, API_POOL, generation, want_compact)
-                else {
-                    self.reset_slot_if_gen(&self.api_pool, API_POOL, generation);
-                    return Err(error);
-                };
-                match self
-                    .send_on(Some(&hedge), method, route, body, context, captcha)
-                    .await
-                {
-                    Ok(response) => {
-                        self.promote_slot(
-                            &self.api_pool,
-                            generation,
-                            hedge,
-                            hedge_compact,
-                            primary_compact,
-                            is_https,
-                        );
-                        Ok(response)
+                let hedged = match self.slot_hedge(
+                    &self.api_pool,
+                    API_POOL,
+                    generation,
+                    want_compact,
+                ) {
+                    Ok((hedge, hedge_compact)) => {
+                        match self
+                            .send_on_origin(
+                                Some(&hedge),
+                                method,
+                                route,
+                                primary_alt,
+                                body,
+                                context,
+                                captcha,
+                                super_properties,
+                            )
+                            .await
+                        {
+                            Ok(response) => {
+                                self.promote_slot(
+                                    &self.api_pool,
+                                    generation,
+                                    hedge,
+                                    hedge_compact,
+                                    primary_compact,
+                                    is_https,
+                                );
+                                return Ok(response);
+                            }
+                            Err(hedge_error) => {
+                                self.reset_slot_if_gen(&self.api_pool, API_POOL, generation);
+                                if !can_retry_api_transport(method, &hedge_error) {
+                                    return Err(hedge_error);
+                                }
+                                Err(error)
+                            }
+                        }
                     }
                     Err(_) => {
                         self.reset_slot_if_gen(&self.api_pool, API_POOL, generation);
                         Err(error)
                     }
+                };
+                match hedged {
+                    Ok(response) => Ok(response),
+                    Err(error) => match self
+                        .try_alt_api_send(
+                            method,
+                            route,
+                            primary_alt,
+                            primary_compact,
+                            is_https,
+                            body,
+                            context,
+                            captcha,
+                            super_properties,
+                        )
+                        .await
+                    {
+                        Some(result) => result,
+                        None => Err(error),
+                    },
                 }
             }
             Err(error) => {
@@ -1695,16 +2112,29 @@ impl Client {
     ) -> Result<Value, Error> {
         let diagnostic = diagnostic_route(route);
         let rate_route = RateRoute::new(&method, route);
+        let super_props = self.resolve_super_properties(route, captcha);
         let mut last_retry_after = None;
         for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
             self.wait_for_rate_limit(&rate_route, diagnostic).await?;
             let asked = std::time::Instant::now();
             let response = self
-                .send_with_connect_recovery(&method, route, body, context, captcha, hedge_after)
+                .send_with_connect_recovery(
+                    &method,
+                    route,
+                    body,
+                    context,
+                    captcha,
+                    Some(&super_props),
+                    hedge_after,
+                )
                 .await?;
             let status = response.status();
+            let has_set_cookie = response.headers().contains_key(reqwest::header::SET_COOKIE);
             let content_type = content_type(response.headers());
             debug!("{method} {}: {status}", log_path(route));
+            if has_set_cookie {
+                chromium::sync_kept_cookies();
+            }
             if status == StatusCode::TOO_MANY_REQUESTS {
                 let RateLimitReply { wait, body } =
                     self.read_rate_limit(&rate_route, response, attempt).await;
@@ -1720,7 +2150,9 @@ impl Client {
                     "{} rate limited for {wait:?}, attempt {attempt}",
                     log_path(route)
                 );
-                if spends_money(&method, route)
+                if single_shot(&method, route)
+                    || captcha.is_some()
+                    || relationship_write(&method, route)
                     || attempt == MAX_RATE_LIMIT_RETRIES
                     || wait > MAX_INLINE_RATE_WAIT
                 {
@@ -1747,7 +2179,17 @@ impl Client {
                 serde_json::from_str(&text).unwrap_or(Value::Null)
             };
             if status.is_success() {
+                self.captcha_super_properties
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(diagnostic);
                 return Ok(value);
+            }
+            if status == StatusCode::BAD_REQUEST && value.get("captcha_key").is_some() {
+                self.captcha_super_properties
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(diagnostic.to_owned(), super_props);
             }
             self.note_status(status, &value);
             return Err(Error::Status {
@@ -1769,7 +2211,7 @@ impl Client {
         let rate_route = RateRoute::new(&Method::GET, route);
         self.wait_for_rate_limit(&rate_route, route).await?;
         let response = self
-            .api_request(Method::GET, &url, Some(format!("Bearer {bearer}")))
+            .api_request(Method::GET, &url, Some(format!("Bearer {bearer}")), None)
             .send()
             .await?;
         let status = response.status();
@@ -1811,7 +2253,7 @@ impl Client {
                 body = body.text(name.clone(), value.clone());
             }
             let mut request = self
-                .api_request(Method::POST, &url, None)
+                .api_request(Method::POST, &url, None, None)
                 .multipart(body.part(form.file_field.clone(), file));
             for (name, value) in &form.headers {
                 request = request.header(name.as_str(), value.as_str());
@@ -1834,7 +2276,7 @@ impl Client {
                     "{} rate limited for {wait:?}, attempt {attempt}",
                     log_path(route)
                 );
-                if spends_money(&Method::POST, route)
+                if single_shot(&Method::POST, route)
                     || attempt == MAX_RATE_LIMIT_RETRIES
                     || wait > MAX_INLINE_RATE_WAIT
                 {
@@ -1882,7 +2324,7 @@ impl Client {
             body = body.part(name.clone(), part);
         }
         let response = self
-            .api_request(Method::POST, &url, None)
+            .api_request(Method::POST, &url, None, None)
             .multipart(body)
             .send()
             .await?;
@@ -2008,12 +2450,40 @@ impl Client {
         if !plain::is_discord_url(url) {
             return self.fetch_plain_timed(url).await;
         }
-        let target = dc_proto::replay::rewrite(url).into_owned();
+        let primary_url = self.effective_public_url(url).into_owned();
+        match self.fetch_public_hedged_on(url, &primary_url, hedge_after).await {
+            Ok(fetched) => Ok(fetched),
+            Err(error)
+                if is_connect_or_timeout_transport(&error)
+                    && let Some(alt_url) = Self::alternate_public_url(&primary_url) =>
+            {
+                debug!(
+                    "CDN GET {} failing over to {}",
+                    log_path(&primary_url),
+                    log_path(&alt_url)
+                );
+                let fetched = self.fetch_public_hedged_on(url, &alt_url, hedge_after).await?;
+                if alt_url.starts_with("https://discord.com/") {
+                    self.set_alt_api_origin(true);
+                }
+                Ok(fetched)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn fetch_public_hedged_on(
+        &self,
+        original_url: &str,
+        fetch_url: &str,
+        hedge_after: Duration,
+    ) -> Result<PublicFetch, Error> {
+        let target = dc_proto::replay::rewrite(fetch_url).into_owned();
         let is_https = target.starts_with("https://");
-        let slot = self.cdn_slot(url)?;
+        let slot = self.cdn_slot(fetch_url)?;
         let _leader = acquire_cold_gate(&slot, is_https).await;
         let asked = std::time::Instant::now();
-        let label = format!("CDN GET {}", log_path(url));
+        let label = format!("CDN GET {}", log_path(fetch_url));
         let retryable = |err: &wreq::Error| !(err.is_builder() || err.is_redirect());
         let never_http_reply = |_: &wreq::Error| false;
         let response = self
@@ -2031,23 +2501,24 @@ impl Client {
                 never_http_reply,
             )
             .await?;
-        Self::finish_wreq_public_fetch(url, &target, asked, true, response)
+        Self::finish_wreq_public_fetch(original_url, &target, asked, true, response)
             .await
             .inspect_err(|err| {
                 if is_retryable_transport(err) {
-                    let _ = self.reset_host_pool(url);
+                    let _ = self.reset_host_pool(fetch_url);
                 }
             })
     }
 
     /// A public JSON POST: no authorization, so tokens never reach the other host.
     pub async fn post_public_json(&self, url: &str, body: &Value) -> Result<Vec<u8>, Error> {
-        with_http!(self.public_http(url), |http| {
+        let effective = self.effective_public_url(url);
+        with_http!(self.public_http(&effective), |http| {
             let mut request = http
-                .post(url)
+                .post(effective.as_ref())
                 .header(reqwest::header::ACCEPT, "application/json");
-            if plain::is_discord_url(url) {
-                request = request.header("origin", pin::WEBAPP_ORIGIN);
+            if plain::is_discord_url(&effective) {
+                request = request.header("origin", self.webapp_origin_for(self.use_alt_origin()));
             }
             let response = request.json(body).send().await?.error_for_status()?;
             Ok(response.bytes().await?.to_vec())
@@ -2071,9 +2542,10 @@ impl Client {
         }
         let mut bytes = Vec::new();
         if plain::is_discord_url(url) {
-            let target = dc_proto::replay::rewrite(url).into_owned();
+            let effective = self.effective_public_url(url).into_owned();
+            let target = dc_proto::replay::rewrite(&effective).into_owned();
             let (slot, generation, response) = self
-                .send_cdn_with_recovery(url, |http| http.get(target.as_str()))
+                .send_cdn_with_recovery(&effective, |http| http.get(target.as_str()))
                 .await?;
             if let Some(end) = early(response.status(), response.content_length(), limit) {
                 return Ok(end);
@@ -2142,10 +2614,11 @@ impl Client {
             }};
         }
         let asked = std::time::Instant::now();
-        let target = dc_proto::replay::rewrite(url).into_owned();
         if plain::is_discord_url(url) {
+            let effective = self.effective_public_url(url).into_owned();
+            let target = dc_proto::replay::rewrite(&effective).into_owned();
             let (_, _, response) = self
-                .send_cdn_with_recovery(url, |http| {
+                .send_cdn_with_recovery(&effective, |http| {
                     let mut req = http.get(target.as_str());
                     if let Some(tag) = etag {
                         req = req.header(reqwest::header::IF_NONE_MATCH, tag);
@@ -2155,6 +2628,7 @@ impl Client {
                 .await?;
             finish_conditional_response!(response, asked)
         } else {
+            let target = dc_proto::replay::rewrite(url).into_owned();
             let mut req = plain::client().get(&target);
             if let Some(tag) = etag {
                 req = req.header(reqwest::header::IF_NONE_MATCH, tag);
@@ -2194,6 +2668,23 @@ pub fn context_properties(context: &Value) -> String {
 }
 
 /// The answer's `content-type`, for the replay recorder.
+/// Whether an answer of `version` (as `PublicFetch::version` spells it) with `headers` says where its body ends. A
+/// decompressed answer has lost its `Content-Length`, so it counts as not framed unless it was chunked.
+fn body_is_framed(version: &str, headers: &HeaderMap) -> bool {
+    if !version.starts_with("HTTP/1") && !version.starts_with("HTTP/0") {
+        return true;
+    }
+    headers.contains_key(reqwest::header::CONTENT_LENGTH)
+        || headers
+            .get_all(reqwest::header::TRANSFER_ENCODING)
+            .iter()
+            .any(|value| {
+                value
+                    .to_str()
+                    .is_ok_and(|value| value.to_ascii_lowercase().contains("chunked"))
+            })
+}
+
 fn content_type(headers: &HeaderMap) -> Option<String> {
     headers
         .get(reqwest::header::CONTENT_TYPE)
@@ -2756,7 +3247,7 @@ content-length: 2
         let client = Client::new(Token::new("fixture"), identity())
             .unwrap()
             .with_api_base(format!("http://{addr}"));
-        let fast_timeout = pool_builder_with(&client.identity, API_POOL, false)
+        let fast_timeout = pool_builder_with_dns(&client.identity, API_POOL, false, false)
             .unwrap()
             .timeout(Duration::from_secs(1))
             .build()
@@ -3073,6 +3564,7 @@ content-length: 2
             key: "SECRET_CAPTCHA_TOKEN".to_owned(),
             rqtoken: Some("SECRET_RQTOKEN".to_owned()),
             session_id: Some("SECRET_SESSION".to_owned()),
+            super_properties_override: None,
         };
         assert_eq!(format!("{captcha:?}"), "CaptchaHeaders(<redacted>)");
 
@@ -3128,6 +3620,7 @@ content-length: 2
             key: "SECRET_CAPTCHA_TOKEN".to_owned(),
             rqtoken: Some("SECRET_RQTOKEN".to_owned()),
             session_id: Some("SECRET_SESSION".to_owned()),
+            super_properties_override: None,
         };
         let context = serde_json::json!({ "load_id": "ld_1" });
         let expected_context = context_properties(&context).to_ascii_lowercase();
@@ -3177,6 +3670,120 @@ content-length: 2
         assert!(raw_headers.contains("x-captcha-key: secret_captcha_token"));
         assert!(raw_headers.contains("x-captcha-rqtoken: secret_rqtoken"));
         assert!(raw_headers.contains("x-captcha-session-id: secret_session"));
+    }
+
+    /// One request read whole (head and `content-length` body), answered `reply`.
+    async fn capture_one(listener: tokio::net::TcpListener, reply: &'static str) -> (String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0_u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..end]).into_owned();
+                let length = header(&head, "content-length")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if raw.len() >= end + 4 + length {
+                    let body = String::from_utf8_lossy(&raw[end + 4..end + 4 + length]).into_owned();
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    return (head, body);
+                }
+            }
+        }
+        (String::from_utf8_lossy(&raw).into_owned(), String::new())
+    }
+
+    /// A header's value in a raw request head, its name matched without case.
+    fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    #[tokio::test]
+    async fn a_friend_request_carries_its_location() {
+        use base64::Engine as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(capture_one(
+            listener,
+            "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n",
+        ));
+        let client = Client::new(Token::new("fixture"), Identity::new())
+            .unwrap()
+            .with_api_base(format!("http://{address}"));
+        let context = serde_json::json!({"location": "Add Friend"});
+        client
+            .request_with_context(
+                Method::POST,
+                "/users/@me/relationships",
+                Some(&serde_json::json!({"username": "wumpus", "discriminator": null})),
+                &context,
+            )
+            .await
+            .expect("the request is answered");
+        let (head, body) = server.await.unwrap();
+        assert!(head.starts_with("POST /users/@me/relationships HTTP/1.1"), "{head}");
+        let sent = header(&head, "x-context-properties").expect("context header");
+        assert_eq!(sent, "eyJsb2NhdGlvbiI6IkFkZCBGcmllbmQifQ==");
+        let decoded = base64::engine::general_purpose::STANDARD.decode(sent).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&decoded).unwrap(),
+            serde_json::json!({"location": "Add Friend"})
+        );
+        assert!(header(&head, "x-super-properties").is_some());
+        assert!(header(&head, "x-captcha-key").is_none());
+        assert_eq!(body, r#"{"username":"wumpus","discriminator":null}"#);
+    }
+
+    #[tokio::test]
+    async fn a_friend_request_retried_after_a_captcha_keeps_its_location() {
+        use base64::Engine as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(capture_one(
+            listener,
+            "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n",
+        ));
+        let client = Client::new(Token::new("fixture"), Identity::new())
+            .unwrap()
+            .with_api_base(format!("http://{address}"));
+        let context = serde_json::json!({"location": "ContextMenu"});
+        let captcha = CaptchaHeaders {
+            key: "SOLVED".to_owned(),
+            rqtoken: Some("RQTOKEN".to_owned()),
+            session_id: Some("SESSION".to_owned()),
+            super_properties_override: None,
+        };
+        client
+            .request_with_context_and_captcha(
+                Method::PUT,
+                "/users/@me/relationships/41",
+                Some(&serde_json::json!({})),
+                &context,
+                &captcha,
+            )
+            .await
+            .expect("the retry is answered");
+        let (head, body) = server.await.unwrap();
+        assert!(head.starts_with("PUT /users/@me/relationships/41 HTTP/1.1"), "{head}");
+        let sent = header(&head, "x-context-properties").expect("context header");
+        let decoded = base64::engine::general_purpose::STANDARD.decode(sent).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&decoded).unwrap(),
+            serde_json::json!({"location": "ContextMenu"})
+        );
+        assert_eq!(header(&head, "x-captcha-key"), Some("SOLVED"));
+        assert_eq!(header(&head, "x-captcha-rqtoken"), Some("RQTOKEN"));
+        assert_eq!(header(&head, "x-captcha-session-id"), Some("SESSION"));
+        assert_eq!(body, "{}");
     }
 
     #[test]
@@ -3326,5 +3933,162 @@ content-length: 2
             .expect("warm waiter must wake immediately on mark_ok")
             .unwrap();
         assert!(waited_res.is_none());
+    }
+
+    #[test]
+    fn single_shot_applies_to_quest_enroll_and_claim_routes() {
+        assert!(single_shot(&Method::POST, "/quests/123456/claim-reward"));
+        assert!(single_shot(&Method::POST, "/quests/123456/enroll"));
+        assert!(single_shot(
+            &Method::POST,
+            "/quests/123456/claim-reward?platform=0"
+        ));
+        assert!(!single_shot(&Method::GET, "/quests/@me"));
+        assert!(!single_shot(&Method::POST, "/channels/123/messages"));
+    }
+
+    #[test]
+    fn a_rate_limited_friend_request_is_not_sent_again() {
+        assert!(relationship_write(&Method::POST, "/users/@me/relationships"));
+        assert!(relationship_write(&Method::PUT, "/users/@me/relationships/41"));
+        assert!(!relationship_write(&Method::GET, "/users/@me/relationships"));
+        assert!(!relationship_write(&Method::DELETE, "/users/@me/relationships/41"));
+        assert!(!relationship_write(&Method::PATCH, "/users/@me/relationships/41"));
+        assert!(!relationship_write(&Method::PUT, "/users/@me/relationships/41/ignore"));
+        // Only the 429 retry changes: the request keeps the ordinary pool and its connection recovery.
+        assert!(!single_shot(&Method::POST, "/users/@me/relationships"));
+    }
+
+    #[test]
+    fn resolve_super_properties_replays_saved_and_override_headers() {
+        let client = Client::new(Token::new("fixture"), Identity::new()).unwrap();
+        let focused_props = client.identity.super_properties_header(true);
+        let unfocused_props = client.identity.super_properties_header(false);
+        assert_ne!(focused_props, unfocused_props);
+
+        client
+            .captcha_super_properties
+            .lock()
+            .unwrap()
+            .insert("/quests/999/claim-reward".to_owned(), unfocused_props.clone());
+
+        let plain_captcha = CaptchaHeaders {
+            key: "tok".to_owned(),
+            rqtoken: None,
+            session_id: None,
+            super_properties_override: None,
+        };
+        assert_eq!(
+            client.resolve_super_properties("/quests/999/claim-reward", Some(&plain_captcha)),
+            unfocused_props
+        );
+
+        let override_captcha = CaptchaHeaders {
+            key: "tok".to_owned(),
+            rqtoken: None,
+            session_id: None,
+            super_properties_override: Some("custom-props".to_owned()),
+        };
+        assert_eq!(
+            client.resolve_super_properties("/quests/999/claim-reward", Some(&override_captcha)),
+            "custom-props"
+        );
+    }
+
+    #[test]
+    fn sync_kept_cookies_mirrors_cf_uid_pairs_between_discord_origins() {
+        let jar = chromium::cookies();
+        jar.add("__dcfduid=test_dcfd; Path=/; Secure; HttpOnly", "https://discord.com/");
+        jar.add("__sdcfduid=test_sdcfd; Path=/; Secure; HttpOnly", "https://discordapp.com/");
+        chromium::sync_kept_cookies();
+        let com_names = chromium::cookie_names("https://discord.com/");
+        let app_names = chromium::cookie_names("https://discordapp.com/");
+        assert!(com_names.iter().any(|n| n == "__dcfduid"));
+        assert!(com_names.iter().any(|n| n == "__sdcfduid"));
+        assert!(app_names.iter().any(|n| n == "__dcfduid"));
+        assert!(app_names.iter().any(|n| n == "__sdcfduid"));
+    }
+
+    #[tokio::test]
+    async fn api_origin_failover_switches_on_connect_error_and_sticks_for_post_and_get() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Reserve a port and close it immediately so TCP connect fails deterministically.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = live_listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap();
+                let body = r#"{"ok":true}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = Client::new(Token::new("fixture"), Identity::new())
+            .unwrap()
+            .with_api_base(format!("http://{dead_addr}/api/v9"))
+            .with_alt_api_base(format!("http://{live_addr}/api/v9"));
+
+        assert!(!client.use_alt_origin());
+        let got = client
+            .get_hedged("/channels/1/messages", Duration::from_millis(200))
+            .await
+            .expect("get_hedged must fail over to alt origin on connect error");
+        assert_eq!(got["ok"], true);
+        assert!(client.use_alt_origin());
+
+        let posted = client
+            .post("/channels/1/messages", &serde_json::json!({"content": "hi"}))
+            .await
+            .expect("subsequent POST must stay on promoted alt origin");
+        assert_eq!(posted["ok"], true);
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn alt_origin_rewrites_webapp_assets_and_same_origin_headers() {
+        let client = Client::new(Token::new("fixture"), Identity::new()).unwrap();
+        assert_eq!(
+            client.effective_public_url("https://discordapp.com/assets/test.svg"),
+            "https://discordapp.com/assets/test.svg"
+        );
+        assert_eq!(
+            client.origin_for(&Method::POST, false),
+            Some("https://discordapp.com")
+        );
+        assert_eq!(
+            client.origin_for(&Method::POST, true),
+            Some("https://discord.com")
+        );
+        assert!(client.referer_for(true).starts_with("https://discord.com/"));
+
+        client.set_alt_api_origin(true);
+        assert_eq!(
+            client.effective_public_url("https://discordapp.com/assets/test.svg"),
+            "https://discord.com/assets/test.svg"
+        );
+        assert_eq!(
+            client.effective_public_url("https://cdn.discordapp.com/avatars/1/a.png"),
+            "https://cdn.discordapp.com/avatars/1/a.png"
+        );
+        assert_eq!(
+            Client::alternate_public_url("https://discordapp.com/assets/x.js").as_deref(),
+            Some("https://discord.com/assets/x.js")
+        );
+        assert_eq!(
+            Client::alternate_public_url("https://cdn.discordapp.com/avatars/1/a.png"),
+            None
+        );
     }
 }

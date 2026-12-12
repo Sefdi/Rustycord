@@ -102,10 +102,21 @@ impl Item {
             }
         }
     }
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         match self {
             Item::Unicode(index) => EMOJIS[usize::from(*index)].names[0],
             Item::Custom { name, .. } => name,
+        }
+    }
+
+    /// `allNamesString` of module 7584 (`N` of module 690521): every name of a Unicode emoji that has several
+    /// (":grinning: :grinning_face:"), else the one.
+    fn all_names(&self) -> String {
+        match self {
+            Item::Unicode(index) if EMOJIS[usize::from(*index)].names.len() > 1 => {
+                format!(":{}:", EMOJIS[usize::from(*index)].names.join(": :"))
+            }
+            _ => format!(":{}:", self.name()),
         }
     }
 
@@ -152,6 +163,211 @@ pub(super) fn stored_tone() -> u8 {
     crate::storage::get("emoji.skin_tone")
         .and_then(|value| value.as_u64())
         .map_or(0, |tone| tone.min(5) as u8)
+}
+
+/// The tone index (0 none, 1-5) of an account's `diversitySurrogate`, or of the local fallback while the account has
+/// none. An unknown surrogate is the default tone, like a missing entry of the official tone list.
+pub(super) fn resolve_tone(account: Option<&str>, fallback: u8) -> u8 {
+    match account {
+        Some(surrogate) => dc_proto::settings::DIVERSITY_SURROGATES
+            .iter()
+            .position(|known| *known == surrogate)
+            .map_or(0, |index| index as u8 + 1),
+        None => fallback.min(5),
+    }
+}
+
+/// The surrogate the account stores for a tone index: empty for the default tone.
+pub(super) fn tone_surrogate(tone: u8) -> &'static str {
+    usize::from(tone)
+        .checked_sub(1)
+        .and_then(|index| dc_proto::settings::DIVERSITY_SURROGATES.get(index))
+        .copied()
+        .unwrap_or("")
+}
+
+const CELL_LOOKAHEAD_BEFORE: usize = 1;
+const CELL_LOOKAHEAD_AFTER: usize = 2;
+const DEFAULT_LIST_VIEWPORT_HEIGHT: f32 = 460.;
+
+fn is_emoji_cell_key(key: &str) -> bool {
+    key.starts_with("sprite:") || key.starts_with("dsprite:")
+}
+
+/// Tracks readiness of the `GVCELLS2` emoji cell packs and which visible cell keys are in flight.
+#[derive(Default)]
+pub(super) struct CellLoadState {
+    pub(super) ready: bool,
+    pending: HashSet<String>,
+}
+
+impl CellLoadState {
+    pub(super) fn reset(&mut self) {
+        self.ready = false;
+        self.pending.clear();
+    }
+
+    pub(super) fn mark_ready(&mut self) {
+        self.ready = true;
+    }
+
+    pub(super) fn mark_loaded(&mut self, key: &str) {
+        self.pending.remove(key);
+    }
+
+    /// Returns unique missing `sprite:` / `dsprite:` keys from `candidates` and records them as
+    /// pending. Returns empty while the pack index is not ready.
+    pub(super) fn take_missing(
+        &mut self,
+        candidates: impl IntoIterator<Item = String>,
+        has_image: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        if !self.ready {
+            return Vec::new();
+        }
+        let mut missing = Vec::new();
+        for key in candidates {
+            if !is_emoji_cell_key(&key) || has_image(&key) || !self.pending.insert(key.clone()) {
+                continue;
+            }
+            missing.push(key);
+        }
+        missing
+    }
+}
+
+fn picker_row_height(row: &Row) -> f32 {
+    match row {
+        Row::Heading(_) => HEADING,
+        Row::Cells { last, .. } => CELL + if *last { SECTION_GAP } else { 0. },
+    }
+}
+
+fn visible_row_range(
+    rows: &[Row],
+    top_ix: usize,
+    offset_in_item: f32,
+    viewport_height: f32,
+) -> std::ops::Range<usize> {
+    if rows.is_empty() {
+        return 0..0;
+    }
+    let top = top_ix.min(rows.len() - 1);
+    let start = top.saturating_sub(CELL_LOOKAHEAD_BEFORE);
+    let mut covered = -offset_in_item.max(0.);
+    let mut end = top;
+    while end < rows.len() && covered < viewport_height {
+        covered += picker_row_height(&rows[end]);
+        end += 1;
+    }
+    start..end.saturating_add(CELL_LOOKAHEAD_AFTER).min(rows.len())
+}
+
+impl Root {
+    /// Requests the `GVCELLS2` pack index once per load/eviction cycle.
+    pub(super) fn ensure_emoji_sheet(&mut self) {
+        if self.requested.insert("emoji-sheet".to_owned()) {
+            self.emoji_cells.reset();
+            let _ = self.requests.send(Request::EmojiSheet);
+        }
+    }
+
+    /// Batches missing visible `sprite:` / `dsprite:` cells into a single `Request::EmojiCells`.
+    pub(super) fn request_emoji_cells(&mut self, candidates: impl IntoIterator<Item = String>) {
+        let images = &self.images;
+        let missing = self
+            .emoji_cells
+            .take_missing(candidates, |key| images.contains_key(key));
+        if !missing.is_empty() {
+            let _ = self.requests.send(Request::EmojiCells(missing));
+        }
+    }
+
+    /// Requests missing cells for rows in `range` plus the hovered item and skin-tone button.
+    pub(super) fn request_picker_cells_in_range(&mut self, range: std::ops::Range<usize>) {
+        if !self.emoji_cells.ready {
+            return;
+        }
+        let packs_active = self.nitro_packs_active();
+        let tone = self.skin_tone();
+        let Some(picker) = self.picker.as_ref() else {
+            return;
+        };
+        if picker.tab != Tab::Emoji || (picker.show_emoji_packs && packs_active) {
+            return;
+        }
+        let start = range.start.min(picker.rows.len());
+        let end = range.end.min(picker.rows.len());
+        let mut candidates = Vec::new();
+        for row in &picker.rows[start..end] {
+            if let Row::Cells {
+                section,
+                start: item_start,
+                ..
+            } = *row
+            {
+                let items = &picker.sections[section].items;
+                let item_end = (item_start + picker.columns).min(items.len());
+                for item in &items[item_start..item_end] {
+                    let key = item.image_key(tone);
+                    if is_emoji_cell_key(&key) {
+                        candidates.push(key);
+                    }
+                }
+            }
+        }
+        if let Some(hovered) = picker.hovered.as_ref() {
+            let key = hovered.image_key(tone);
+            if is_emoji_cell_key(&key) {
+                candidates.push(key);
+            }
+        }
+        if let Some(clap) = dc_tokens::emoji_by_name("clap")
+            && let Some(sprite) = clap.sprite
+        {
+            candidates.push(format!("dsprite:{sprite}"));
+        }
+        self.request_emoji_cells(candidates);
+    }
+
+    /// Requests missing cells for the emoji picker's currently visible rows plus lookahead.
+    pub(super) fn request_visible_picker_cells(&mut self) {
+        if !self.emoji_cells.ready {
+            return;
+        }
+        let Some(range) = self.picker.as_ref().map(|picker| {
+            let top = picker.list.logical_scroll_top();
+            let measured_h = f32::from(picker.list.viewport_bounds().size.height);
+            let viewport_h = if measured_h > 0. {
+                measured_h
+            } else {
+                DEFAULT_LIST_VIEWPORT_HEIGHT
+            };
+            visible_row_range(
+                &picker.rows,
+                top.item_ix,
+                f32::from(top.offset_in_item),
+                viewport_h,
+            )
+        }) else {
+            return;
+        };
+        self.request_picker_cells_in_range(range);
+    }
+
+    /// The default skin tone: the account's synced `textAndImages.diversitySurrogate`, else the one kept locally.
+    pub(super) fn skin_tone(&self) -> u8 {
+        resolve_tone(self.stores.diversity_surrogate(), self.skin_tone_fallback)
+    }
+
+    /// Picks a default skin tone: written to the account's settings, and kept locally for as long as they are not
+    /// there (offline, or before READY).
+    pub(super) fn set_skin_tone(&mut self, tone: u8) {
+        self.skin_tone_fallback = tone;
+        crate::storage::set("emoji.skin_tone", serde_json::json!(tone));
+        let patch = self.stores.set_diversity_surrogate(tone_surrogate(tone));
+        self.send_proto_patch(patch);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -347,6 +563,9 @@ fn rows_of(
 ) -> Vec<Row> {
     let mut rows = Vec::new();
     for (section, entry) in sections.iter().enumerate() {
+        if entry.items.is_empty() {
+            continue;
+        }
         if headings {
             rows.push(Row::Heading(section));
         }
@@ -780,9 +999,7 @@ impl Root {
             cx.notify();
             return;
         }
-        if self.requested.insert("emoji-sheet".to_owned()) {
-            let _ = self.requests.send(Request::EmojiSheet);
-        }
+        self.ensure_emoji_sheet();
         // Module 347209 asks when the pointer enters the emoji button; the picker opening is the moment this client
         // knows of for every target.
         if !matches!(target, Target::Reaction { .. })
@@ -792,6 +1009,7 @@ impl Root {
         }
         let search = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
+            editor.set_reports_all_edits(true);
             editor.set_placeholder(
                 match target {
                     Target::Composer
@@ -850,6 +1068,20 @@ impl Root {
         let collapsed = HashSet::new();
         let rows = rows_of(&sections, &collapsed, true, COLUMNS);
         let list = ListState::new(rows.len(), ListAlignment::Top, px(400.));
+        {
+            let weak = cx.weak_entity();
+            list.set_scroll_handler(move |event, _, cx| {
+                let range = event
+                    .visible_range
+                    .start
+                    .saturating_sub(CELL_LOOKAHEAD_BEFORE)
+                    ..event.visible_range.end.saturating_add(CELL_LOOKAHEAD_AFTER);
+                weak.update(cx, |this, _| {
+                    this.request_picker_cells_in_range(range);
+                })
+                .ok();
+            });
+        }
         let hovered = sections
             .first()
             .and_then(|section| section.items.first())
@@ -915,6 +1147,8 @@ impl Root {
             Tab::MoreStickers => self.more_stickers_ensure_images(),
             Tab::Files => self.favorite_anything_ensure_images(),
             Tab::Emoji => {
+                self.ensure_emoji_sheet();
+                self.request_visible_picker_cells();
                 if let Some(picker) = self.picker.as_ref() {
                     window.focus(&picker.search.read(cx).focus_handle(cx), cx);
                 }
@@ -936,11 +1170,12 @@ impl Root {
                 }
                 // Unsheeted emoji, and tone variants (which have no sheet cell), load as files.
                 Item::Unicode(index)
-                    if toned(&EMOJIS[usize::from(*index)], self.skin_tone)
+                    if toned(&EMOJIS[usize::from(*index)], self.skin_tone())
                         .sprite
                         .is_none() =>
                 {
-                    let surrogates = toned(&EMOJIS[usize::from(*index)], self.skin_tone).surrogates;
+                    let surrogates =
+                        toned(&EMOJIS[usize::from(*index)], self.skin_tone()).surrogates;
                     if let Some(file) = dc_tokens::emoji_file(surrogates) {
                         wanted.push((
                             format!("emoji:{surrogates}"),
@@ -1036,7 +1271,7 @@ impl Root {
         };
         let (text, reaction) = match &item {
             Item::Unicode(index) => {
-                let surrogates = toned(&EMOJIS[usize::from(*index)], self.skin_tone).surrogates;
+                let surrogates = toned(&EMOJIS[usize::from(*index)], self.skin_tone()).surrogates;
                 (surrogates.to_owned(), surrogates.to_owned())
             }
             Item::Custom { id, name, animated } => (
@@ -1059,8 +1294,12 @@ impl Root {
         {
             let is_reaction = matches!(target, Target::Reaction { .. });
             if let Some(p) = self.picker.as_mut() {
-                p.inline_nitro_upsell =
-                    Some(classify_emoji_picker_upsell(is_reaction, true, false, false));
+                p.inline_nitro_upsell = Some(classify_emoji_picker_upsell(
+                    is_reaction,
+                    true,
+                    false,
+                    false,
+                ));
             }
             cx.notify();
             return;
@@ -1220,6 +1459,9 @@ impl Root {
         if !keep_open {
             self.picker = None;
         }
+        if refocus_composer_after_emoji(target, keep_open) {
+            self.keys.pending_composer_focus = true;
+        }
         cx.notify();
     }
 
@@ -1298,7 +1540,9 @@ impl Root {
             .w_full()
             .pl(px(8.))
             .pr(px(4.))
-            .bg(color("--background-surface-high"))
+            .bg(super::settings::client_theme::solid(
+                "--background-surface-high",
+            ))
             .flex()
             .items_center()
             .justify_between()
@@ -1366,7 +1610,7 @@ impl Root {
                     .items_start()
                     .children(items[start..end].iter().enumerate().map(|(offset, item)| {
                         let selected = picker.hovered.as_ref() == Some(item);
-                        let picture = self.images.get(&item.image_key(self.skin_tone)).cloned();
+                        let picture = self.images.get(&item.image_key(self.skin_tone())).cloned();
                         let hovered_item = item.clone();
                         let chosen = item.clone();
                         let menu_item = item.clone();
@@ -1415,11 +1659,7 @@ impl Root {
                                 })
                                 .on_drop(cx.listener(
                                     move |this, dragged: &DraggedFavoriteEmote, _, cx| {
-                                        this.reorder_favorite_emoji(
-                                            &dragged.key,
-                                            &drop_key,
-                                            cx,
-                                        );
+                                        this.reorder_favorite_emoji(&dragged.key, &drop_key, cx);
                                     },
                                 ))
                             })
@@ -1705,7 +1945,9 @@ impl Root {
             .w(px(48.))
             .h_full()
             .rounded_bl(px(7.))
-            .bg(color("--background-base-lower"))
+            .bg(super::settings::client_theme::solid(
+                "--background-base-lower",
+            ))
             .overflow_y_scroll()
             .pt(px(8.))
             .px(px(8.))
@@ -1728,7 +1970,9 @@ impl Root {
             .flex_none()
             .rounded_br(px(7.))
             .px(px(16.))
-            .bg(color("--background-base-lower"))
+            .bg(super::settings::client_theme::solid(
+                "--background-base-lower",
+            ))
             .border_t_1()
             .border_color(color("--border-normal"))
             .flex()
@@ -1739,11 +1983,11 @@ impl Root {
                         let surrogates = EMOJIS[usize::from(*index)].surrogates;
                         self.images
                             .get(&format!("emoji:{surrogates}"))
-                            .or_else(|| self.images.get(&item.image_key(self.skin_tone)))
+                            .or_else(|| self.images.get(&item.image_key(self.skin_tone())))
                             .cloned()
                     }
                     Item::Custom { .. } => {
-                        self.images.get(&item.image_key(self.skin_tone)).cloned()
+                        self.images.get(&item.image_key(self.skin_tone())).cloned()
                     }
                 };
                 let pack = match (&item, pack_store.as_ref()) {
@@ -1797,7 +2041,9 @@ impl Root {
                         .line_height(px(20.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-default"))
-                        .child(format!(":{}:", item.name()))
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(item.all_names())
                         .into_any_element()
                 })
             })
@@ -1875,6 +2121,7 @@ impl Root {
             picker.list.reset(picker.rows.len());
         }
         self.resize_sticker_columns(width);
+        self.request_visible_picker_cells();
         let picker = self.picker.as_ref()?;
         if self.nitro_packs_active() && self.nitro_packs_needs_sync() {
             cx.spawn(async move |this, cx| {
@@ -2146,7 +2393,9 @@ impl Root {
                         }
                         cx.notify();
                     }))
-                    .children(tone_image(self.skin_tone).map(|picture| img(picture).size(px(24.))))
+                    .children(
+                        tone_image(self.skin_tone()).map(|picture| img(picture).size(px(24.))),
+                    )
                     .when(open, |this| {
                         this.child(
                             deferred(
@@ -2183,12 +2432,8 @@ impl Root {
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.skin_tone = tone;
                                                 this.skin_menu = false;
-                                                crate::storage::set(
-                                                    "emoji.skin_tone",
-                                                    serde_json::json!(tone),
-                                                );
+                                                this.set_skin_tone(tone);
                                                 // The visible emoji switch to their tone variants.
                                                 if let Some(sections) = this
                                                     .picker
@@ -2386,14 +2631,10 @@ impl Root {
                     .border_1()
                     .when(inventory_reply, |d| d.border_0())
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-high"))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: gpui::hsla(0., 0., 0., 0.24),
-                        offset: gpui::point(px(0.), px(12.)),
-                        blur_radius: px(24.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
+                    .bg(super::settings::client_theme::solid(
+                        "--background-surface-high",
+                    ))
+                    .shadow(vec![super::shadow_high()])
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -2703,7 +2944,10 @@ impl Root {
                                             ),
                                     ),
                             )
-                    })),
+                    }))
+                    // The activity popout's picker is one of its portals: the pointer over it stays on the card. Last,
+                    // so no part of the picker hides it from the pointer.
+                    .when(inventory_reply, |d| d.child(self.inventory_child_probe(cx))),
             )
             // Over Forum Tag Editor (6), "Set your status" (5), and Shop gift checkout / Create Poll modals (3).
             .with_priority(if matches!(picker.target, Target::ForumTagEmoji) {
@@ -2786,7 +3030,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{EMOJIS, favorite_key, search_unicode};
+    use super::{EMOJIS, favorite_key, resolve_tone, search_unicode, tone_surrogate};
     use crate::ui::emoji_popout::Kind;
 
     #[test]
@@ -2805,6 +3049,28 @@ mod tests {
         assert_eq!(standard("plain text"), None);
     }
 
+    #[test]
+    fn the_account_tone_wins_and_the_local_one_is_only_a_fallback() {
+        // Read: the synced surrogate maps to its index, whatever the local value says.
+        assert_eq!(resolve_tone(Some("\u{1f3fd}"), 5), 3);
+        assert_eq!(resolve_tone(Some("\u{1f3fb}"), 0), 1);
+        // The account chose the default tone: the stale local tone does not come back.
+        assert_eq!(resolve_tone(Some(""), 4), 0);
+        // Fallback: the account has none.
+        assert_eq!(resolve_tone(None, 4), 4);
+        assert_eq!(resolve_tone(None, 9), 5);
+    }
+
+    #[test]
+    fn tones_are_written_as_their_modifier_surrogate() {
+        assert_eq!(tone_surrogate(0), "");
+        assert_eq!(tone_surrogate(1), "\u{1f3fb}");
+        assert_eq!(tone_surrogate(5), "\u{1f3ff}");
+        assert_eq!(tone_surrogate(6), "");
+        for tone in 0..=5 {
+            assert_eq!(resolve_tone(Some(tone_surrogate(tone)), 0), tone);
+        }
+    }
     #[test]
     fn search_ranks_exact_then_prefix_then_contains() {
         let found = search_unicode("joy");
@@ -2888,6 +3154,12 @@ impl Root {
     }
 }
 
+/// Whether inserting an emoji should focus the main composer on the next frame (even if it was unfocused before
+/// opening the picker). Shift-click (`keep_open`) leaves focus inside the picker.
+fn refocus_composer_after_emoji(target: Target, keep_open: bool) -> bool {
+    matches!(target, Target::Composer) && !keep_open
+}
+
 /// Module 335588: returns `(start, end)` gradient stops for the Nitro bottom-sheet upsell
 /// (`nitro-pink` when `is_emoji_picker_overlay || use_nitro_gradient`, else `green`).
 pub(crate) fn nitro_upsell_gradient_stops(
@@ -2905,6 +3177,35 @@ pub(crate) fn nitro_upsell_gradient_stops(
 mod toggle_tests {
     use super::*;
     use gpui::point;
+
+    #[test]
+    fn an_empty_emoji_category_has_no_header_or_cells() {
+        let sections = [
+            Section {
+                key: "recent".to_owned(),
+                label: "Frequently Used".to_owned(),
+                icon: SectionIcon::Category("recent"),
+                items: Vec::new(),
+            },
+            Section {
+                key: "guild:1".to_owned(),
+                label: "Server".to_owned(),
+                icon: SectionIcon::Guild(1),
+                items: vec![Item::Unicode(0)],
+            },
+        ];
+        assert!(matches!(
+            rows_of(&sections, &HashSet::new(), true, 8).as_slice(),
+            [
+                Row::Heading(1),
+                Row::Cells {
+                    section: 1,
+                    start: 0,
+                    last: true
+                }
+            ]
+        ));
+    }
 
     #[test]
     fn nitro_bottom_sheet_335588_squad_and_gradient_intl() {
@@ -2956,5 +3257,111 @@ mod toggle_tests {
             "Take your emoji game to the next level"
         );
         assert!(dc_intl::t("dURIzS").contains("Nitro"));
+    }
+
+    #[test]
+    fn emoji_insert_refocuses_composer_only_when_closing_composer_picker() {
+        assert!(refocus_composer_after_emoji(Target::Composer, false));
+        assert!(!refocus_composer_after_emoji(Target::Composer, true));
+        assert!(!refocus_composer_after_emoji(Target::ForwardNote, false));
+        assert!(!refocus_composer_after_emoji(Target::Field, false));
+        assert!(!refocus_composer_after_emoji(
+            Target::Reaction {
+                channel: 1,
+                message: 2,
+            },
+            false,
+        ));
+    }
+
+    #[test]
+    fn cell_load_state_deduplicates_batches_and_resets_on_failure() {
+        let mut state = super::CellLoadState::default();
+        let mut loaded = std::collections::HashSet::from(["sprite:1".to_owned()]);
+
+        // Suppressed until the pack index reports ready, without recording pending keys.
+        assert!(
+            state
+                .take_missing(["sprite:0".to_owned(), "dsprite:2".to_owned()], |k| {
+                    loaded.contains(k)
+                })
+                .is_empty()
+        );
+
+        state.mark_ready();
+        let batch = state.take_missing(
+            [
+                "sprite:0".to_owned(),
+                "sprite:1".to_owned(), // already loaded
+                "sprite:0".to_owned(), // duplicate in same batch
+                "dsprite:2".to_owned(),
+                "emoji:😀".to_owned(), // non-cell key ignored
+                "custom:42".to_owned(), // non-cell key ignored
+            ],
+            |k| loaded.contains(k),
+        );
+        assert_eq!(batch, vec!["sprite:0", "dsprite:2"]);
+
+        // Repeated call while still in flight yields nothing.
+        assert!(
+            state
+                .take_missing(["sprite:0".to_owned(), "dsprite:2".to_owned()], |k| {
+                    loaded.contains(k)
+                })
+                .is_empty()
+        );
+
+        // Once loaded and later evicted from `images`, the key can be requested again.
+        state.mark_loaded("sprite:0");
+        loaded.insert("sprite:0".to_owned());
+        assert!(
+            state
+                .take_missing(["sprite:0".to_owned()], |k| loaded.contains(k))
+                .is_empty()
+        );
+        loaded.remove("sprite:0");
+        assert_eq!(
+            state.take_missing(["sprite:0".to_owned()], |k| loaded.contains(k)),
+            vec!["sprite:0"]
+        );
+
+        // Failure/stale reset clears both ready and pending keys.
+        state.reset();
+        assert!(!state.ready);
+        assert!(
+            state
+                .take_missing(["dsprite:2".to_owned()], |k| loaded.contains(k))
+                .is_empty()
+        );
+        state.mark_ready();
+        assert_eq!(
+            state.take_missing(["dsprite:2".to_owned()], |k| loaded.contains(k)),
+            vec!["dsprite:2"]
+        );
+    }
+
+    #[test]
+    fn visible_row_range_includes_lookahead_and_clamps() {
+        assert_eq!(super::visible_row_range(&[], 0, 0., 340.), 0..0);
+        let rows = vec![
+            super::Row::Heading(0), // 32
+            super::Row::Cells { section: 0, start: 0, last: false }, // 48
+            super::Row::Cells { section: 0, start: 9, last: true },  // 60
+            super::Row::Heading(1), // 32
+            super::Row::Cells { section: 1, start: 0, last: false }, // 48
+            super::Row::Cells { section: 1, start: 9, last: false }, // 48
+            super::Row::Cells { section: 1, start: 18, last: false }, // 48
+            super::Row::Cells { section: 1, start: 27, last: false }, // 48
+            super::Row::Cells { section: 1, start: 36, last: false }, // 48
+            super::Row::Cells { section: 1, start: 45, last: false }, // 48
+            super::Row::Cells { section: 1, start: 54, last: false }, // 48
+            super::Row::Cells { section: 1, start: 63, last: true },  // 60
+        ];
+        // Viewport 150px at top covers rows 0..4 (32+48+60+32 = 172 >= 150), plus 2 lookahead -> 0..6.
+        assert_eq!(super::visible_row_range(&rows, 0, 0., 150.), 0..6);
+        // Scrolled to row 4: 1 lookahead before (3), covers 4..8 (192 >= 150), +2 after -> 3..10.
+        assert_eq!(super::visible_row_range(&rows, 4, 0., 150.), 3..10);
+        // Near the end: clamped to rows.len().
+        assert_eq!(super::visible_row_range(&rows, 10, 0., 150.), 9..12);
     }
 }

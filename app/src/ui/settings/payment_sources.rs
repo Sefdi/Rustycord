@@ -11,6 +11,7 @@
 //! The Billing page lists them as module 158935 `o9` does: a divider over each row but the first, the row
 //! (`paymentSourceRow_d3LvfJ`: centred, the ends apart, 16px above and below) with the source and an Edit button.
 
+use super::client_theme::solid;
 use crate::ui::{Root, color};
 use gpui::{AnyElement, FontWeight, IntoElement, div, img, prelude::*, px};
 use serde_json::Value;
@@ -500,7 +501,7 @@ impl Root {
             .rounded(px(12.))
             .border_1()
             .border_color(color("--border-subtle"))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .shadow(vec![gpui::BoxShadow {
                 color: gpui::hsla(0., 0., 0., 0.3),
                 offset: gpui::point(px(0.), px(12.)),
@@ -663,6 +664,8 @@ impl Root {
                                         ))
                                         .child(self.anchor_probe("payment-picker-select"))
                                         .when(dropdown_open, |trigger| {
+                                    let scrollable = picker.sources.len() * 38 + 47 > 188;
+                                    let dropdown_scroll = picker.dropdown_scroll.clone();
                                     trigger.child(
                                         gpui::deferred(
                                         div()
@@ -672,18 +675,12 @@ impl Root {
                                             .left(px(-1.))
                                             .right(px(-1.))
                                             .top(px(47.))
-                                            // `maxOptionsVisible` 5 (module 691885): five 36px rows, 2px gaps, 4px padding.
-                                            .max_h(px(196.))
-                                            .overflow_y_scroll()
                                             .p(px(4.))
                                             .rounded(px(8.))
                                             .border_1()
                                             .border_color(color("--border-subtle"))
-                                            .bg(color("--background-base-lower"))
+                                            .bg(solid("--background-base-lower"))
                                             .shadow(vec![crate::ui::shadow_high()])
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
                                             .on_click(|_, _, cx| cx.stop_propagation())
                                             .on_mouse_down_out(cx.listener(
                                                 |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -702,7 +699,28 @@ impl Root {
                                                     }
                                                 },
                                             ))
-                                            .children(picker.sources.iter().enumerate().map(
+                                            // `listBox_b5PEJH` (`475825.Ei`, `auto_tqapBM`); `maxOptionsVisible` 5 (module 691885).
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w_full()
+                                                    .child(
+                                                        div()
+                                                            .id("payment-picker-rows")
+                                                            .w_full()
+                                                            .when(scrollable, |list| {
+                                                                list.pr(px(
+                                                                    crate::ui::scrollbar::AUTO
+                                                                        .gutter,
+                                                                ))
+                                                            })
+                                                            .max_h(px(188.))
+                                                            .overflow_y_scroll()
+                                                            .track_scroll(&dropdown_scroll)
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.))
+                                                            .children(picker.sources.iter().enumerate().map(
                                                 |(i, src)| {
                                                     let is_sel = selected_src
                                                         .is_some_and(|s| s.id == src.id);
@@ -787,6 +805,9 @@ impl Root {
                                                         cx.notify();
                                                     })),
                                             ),
+                                                    )
+                                                    .child(super::auto_scrollbar(dropdown_scroll)),
+                                            ),
                                         )
                                         .with_priority(99),
                                     )
@@ -794,6 +815,10 @@ impl Root {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(p) = this.payment_source_picker.as_mut() {
                                                 p.dropdown_open = !p.dropdown_open;
+                                                if p.dropdown_open {
+                                                    p.dropdown_scroll
+                                                        .set_offset(gpui::point(px(0.), px(0.)));
+                                                }
                                             }
                                             cx.notify();
                                         })),
@@ -811,7 +836,7 @@ impl Root {
                                 } else {
                                     color("--border-subtle")
                                 })
-                                .bg(color("--background-base-lower"))
+                                .bg(solid("--background-base-lower"))
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .text_color(if is_error {
@@ -876,6 +901,7 @@ impl Root {
             hide_personal_info: trimmed == "streamer",
             is_trial: !unsupported,
             dropdown_open: trimmed != "unsupported-empty",
+            dropdown_scroll: gpui::ScrollHandle::new(),
             unsupported_card_variant: unsupported,
             notice_message: unsupported.then(|| {
                 "Your current payment method isn't supported for this purchase. Please add a new payment option.".to_owned()
@@ -1254,7 +1280,7 @@ impl crate::ui::Root {
             .id("payment-auth-dialog")
             .w(px(440.))
             .rounded(px(12.))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .border_1()
             .border_color(color("--border-subtle"))
             .overflow_hidden()
@@ -1333,7 +1359,7 @@ impl crate::ui::Root {
                     .py(px(14.))
                     .border_t_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .child(actions),
             );
 
@@ -1438,7 +1464,7 @@ impl crate::ui::Root {
                             } else {
                                 "--border-subtle"
                             }))
-                            .bg(color(if active {
+                            .bg(solid(if active {
                                 "--background-mod-strong"
                             } else {
                                 "--background-base-lower"
@@ -1671,7 +1697,7 @@ impl crate::ui::Root {
             AddPaymentStep::Address | AddPaymentStep::AwaitingAuth => div()
                 .p(px(12.))
                 .rounded(px(8.))
-                .bg(color("--background-base-lower"))
+                .bg(solid("--background-base-lower"))
                 .border_1()
                 .border_color(color("--border-subtle"))
                 .text_size(px(13.))
@@ -1694,7 +1720,7 @@ impl crate::ui::Root {
             .id("add-payment-method-dialog")
             .w(px(460.))
             .rounded(px(12.))
-            .bg(color("--background-surface-high"))
+            .bg(solid("--background-surface-high"))
             .border_1()
             .border_color(color("--border-subtle"))
             .overflow_hidden()
@@ -1741,7 +1767,7 @@ impl crate::ui::Root {
                     .py(px(14.))
                     .border_t_1()
                     .border_color(color("--border-subtle"))
-                    .bg(color("--background-base-lower"))
+                    .bg(solid("--background-base-lower"))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1899,6 +1925,7 @@ pub(in crate::ui) struct PaymentSourcePickerState {
     pub hide_personal_info: bool,
     pub is_trial: bool,
     pub dropdown_open: bool,
+    pub dropdown_scroll: gpui::ScrollHandle,
     /// Module 6151: `variant: "unsupported_payment_modal_card"` (`56px` min-h card + `u+Cw58`/`rNF29q`).
     pub unsupported_card_variant: bool,
     /// Module 6151: optional info notice banner (`.noticeMessageContainer_sFISJa`).

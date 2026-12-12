@@ -74,7 +74,27 @@ fn duration_text(seconds: i64, padded: bool) -> String {
         format!("{minutes}:{seconds:02}")
     }
 }
-fn elapsed(activity: &Value, now: i64) -> Option<String> {
+/// The play time of module 492684 (`_E` of the Active Now rich presence row): the time since `timestamps.start` as
+/// "{duration} elapsed", or to `timestamps.end` as "{duration} left". Hours wrap at a day and are left out when there
+/// are none; each part is two digits ("09:08:03", "08:03").
+pub(super) fn play_time(activity: &Value, now: i64) -> Option<String> {
+    let timestamps = &activity["timestamps"];
+    let (seconds, key) = if let Some(end) = millis(&timestamps["end"]) {
+        ((end - now) / 1000, "I/J7vI")
+    } else {
+        ((now - millis(&timestamps["start"])?) / 1000, "M9Fexd")
+    };
+    let seconds = seconds.max(0);
+    let (hours, minutes, seconds) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
+    let duration = if hours <= 0 {
+        format!("{minutes:02}:{seconds:02}")
+    } else {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    };
+    Some(dc_intl::format(key, &[("duration", duration.into())]))
+}
+
+pub(super) fn elapsed(activity: &Value, now: i64) -> Option<String> {
     let start =
         millis(&activity["timestamps"]["start"]).or_else(|| millis(&activity["created_at"]))?;
     let end = millis(&activity["timestamps"]["end"]);
@@ -214,9 +234,11 @@ pub(super) fn distributor_options(
     let find_sku = |dist: &str| -> Option<String> {
         for source in [game_record, application].into_iter().flatten() {
             if let Some(skus) = source["third_party_skus"].as_array()
-                && let Some(sku) = skus
-                    .iter()
-                    .find(|s| s["distributor"].as_str().is_some_and(|d| d.eq_ignore_ascii_case(dist)))
+                && let Some(sku) = skus.iter().find(|s| {
+                    s["distributor"]
+                        .as_str()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(dist))
+                })
                 && let Some(id) = field(sku, "id").or_else(|| field(sku, "sku"))
             {
                 return Some(id.to_owned());
@@ -227,8 +249,12 @@ pub(super) fn distributor_options(
     let steam_website_url = || -> Option<String> {
         let sites = game_record?["websites"].as_array()?;
         sites.iter().find_map(|site| {
-            let url = site["url"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
-            if site["category"].as_u64() == Some(13) || url.contains("store.steampowered.com/app/") {
+            let url = site["url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            if site["category"].as_u64() == Some(13) || url.contains("store.steampowered.com/app/")
+            {
                 Some(url.to_owned())
             } else {
                 None
@@ -249,7 +275,9 @@ pub(super) fn distributor_options(
         let url = if let Some(id) = find_sku(dist) {
             let encoded = component(&id);
             if dist == "xbox_game_pass" {
-                Some(format!("https://www.xbox.com/games/store/title/{encoded}?ocid=discord7937464"))
+                Some(format!(
+                    "https://www.xbox.com/games/store/title/{encoded}?ocid=discord7937464"
+                ))
             } else {
                 Some(format!("https://store.steampowered.com/app/{encoded}"))
             }
@@ -397,7 +425,7 @@ impl Root {
         let activities: Vec<&Value> = self
             .live_users()
             .into_iter()
-            .filter_map(|user| self.stores.presence.get(user, self.guild))
+            .filter_map(|user| card_presence(&self.stores.presence, user))
             .flat_map(|presence| presence.visible_activities())
             .collect();
         if activities
@@ -425,6 +453,17 @@ impl Root {
 
 const LIVE_BATCH_CHUNK: usize = 20;
 
+/// The presence a profile's Activity cards read: `getActivities(userId)` of module 758873 (behind the profile
+/// Activity section, 646986), which passes no guild even when the profile has one. That is the most recently
+/// updated presence over every scope (290863 `y`); a guild's own entry only changes while that guild sends updates
+/// for the member, so reading it alone can keep showing a track that already ended.
+pub(super) fn card_presence(
+    presence: &dc_state::presence::PresenceStore,
+    user: Id,
+) -> Option<&dc_state::presence::Presence> {
+    presence.get(user, None)
+}
+
 pub(super) fn batch_query_route(base: &str, param: &str, ids: &[String]) -> String {
     let mut route = String::from(base);
     for (idx, id) in ids.iter().enumerate() {
@@ -448,9 +487,10 @@ pub(super) fn unpack_batch_by_id(requested: &[String], body: &Value) -> Vec<(Str
     requested
         .iter()
         .map(|id| {
-            let value = by_id
-                .get(id)
-                .map_or_else(|| Value::Array(Vec::new()), |item| serde_json::json!([(*item).clone()]));
+            let value = by_id.get(id).map_or_else(
+                || Value::Array(Vec::new()),
+                |item| serde_json::json!([(*item).clone()]),
+            );
             (id.clone(), value)
         })
         .collect()
@@ -519,7 +559,7 @@ impl Root {
             if self.is_blocked(user) || self.stores.is_ignored(user) {
                 continue;
             }
-            let Some(presence) = self.stores.presence.get(user, self.guild) else {
+            let Some(presence) = card_presence(&self.stores.presence, user) else {
                 continue;
             };
             for activity in presence.visible_activities() {
@@ -828,11 +868,41 @@ impl Root {
         pick: Option<&[(usize, bool)]>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        self.live_activity_cards_inner(user, surface, strong, subtle, pick, None, cx)
+    }
+
+    /// Like [`live_activity_cards_picked`], tagging nested popovers (such as Play -> Store options) with the
+    /// owning `hover_popout` trigger key so expanding them pins the card open and closing the card resets them.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::ui) fn live_activity_cards_in_hover(
+        &self,
+        user: Id,
+        hover_key: SharedString,
+        surface: Surface,
+        strong: Hsla,
+        subtle: Hsla,
+        pick: Option<&[(usize, bool)]>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        self.live_activity_cards_inner(user, surface, strong, subtle, pick, Some(hover_key), cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn live_activity_cards_inner(
+        &self,
+        user: Id,
+        surface: Surface,
+        strong: Hsla,
+        subtle: Hsla,
+        pick: Option<&[(usize, bool)]>,
+        hover_owner: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let large = surface == Surface::Modal;
         if self.is_blocked(user) || self.stores.is_ignored(user) {
             return Vec::new();
         }
-        let Some(presence) = self.stores.presence.get(user, self.guild) else {
+        let Some(presence) = card_presence(&self.stores.presence, user) else {
             return Vec::new();
         };
         let bot = self.stores.users.get(&user).is_some_and(|u| u.bot);
@@ -849,7 +919,22 @@ impl Root {
         } else {
             self.guild
         };
-        let palette = self.profile_palette(user, guild, surface == Surface::Sidebar);
+        // Hover tooltips (`placed_card_reachable`) sit on the viewer's `--background-surface-high` frame rather than
+        // the target user's Nitro profile gradient, so keep the card on the viewer's palette for contrast.
+        let palette = if hover_owner.is_some() {
+            let surface_bg = color("--background-surface-high");
+            super::dm_profile::Palette {
+                top: surface_bg,
+                bottom: surface_bg,
+                overlay: gpui::hsla(0., 0., 0., 0.),
+                text: color("--text-default").into(),
+                subtle: color("--interactive-text-default").into(),
+                themed: false,
+                theme: None,
+            }
+        } else {
+            self.profile_palette(user, guild, surface == Surface::Sidebar)
+        };
         let profile_theme = palette
             .theme
             .as_ref()
@@ -888,8 +973,20 @@ impl Root {
                 // picture for a console game.
                 let has_large = asset_url(activity, "large_image").is_some()
                     || application.and_then(|app| field(app, "icon")).is_some();
-                let art = asset_url(activity, "large_image")
-                    .and_then(|url| {
+                let activity_art = asset_url(activity, "large_image");
+                let detected_game = activity["type"].as_u64() == Some(0)
+                    && activity["flags"].as_u64().unwrap_or_default() & 256 == 0;
+                let game_art = detected_game.then(|| game_record.as_ref()
+                    .and_then(super::active_now::game_icon_url)).flatten();
+                if detected_game && game_record.is_none()
+                    && let Some(id) = app_id.map(str::to_owned)
+                {
+                    let root = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = root.update(cx, |root, _| root.request_game_record(&id));
+                    });
+                }
+                let art = game_art.into_iter().chain(activity_art).find_map(|url| {
                         let cached = self.images.get(&url).cloned();
                         if cached.is_none() {
                             self.want_image(url.clone(), url, cx);
@@ -1136,10 +1233,13 @@ impl Root {
                     )
                     && end > start
                 {
-                    let progress = ((now - start) as f32 / (end - start) as f32).clamp(0., 1.);
+                    let spotify_now = dc_http::spotify::server_now_ms();
+                    let progress =
+                        ((spotify_now - start) as f32 / (end - start) as f32).clamp(0., 1.);
                     // Module 753713: the bar is a progress bar named Playback progress whose value reads "{elapsed} of
                     // {duration}" in words, the elapsed time rounded down to ten seconds.
-                    let spoken = playback_value_text((now - start) / 1000, (end - start) / 1000);
+                    let spoken =
+                        playback_value_text((spotify_now - start) / 1000, (end - start) / 1000);
                     details = details.child(
                         div()
                             .id(SharedString::from(format!("activity-progress-{user}-{index}-{large}")))
@@ -1153,7 +1253,7 @@ impl Root {
                             .line_height(px(16.))
                             .text_color(subtle)
                             .child(duration_text(
-                                (now - start).clamp(0, end - start) / 1000,
+                                (spotify_now - start).clamp(0, end - start) / 1000,
                                 true,
                             ))
                             .child(
@@ -1372,15 +1472,29 @@ impl Root {
                                 ),
                         );
                     } else if distributors.len() > 1 {
-                        let menu_key = format!("activity-dist-menu-{user}-{index}-{large}");
+                        let surface_tag = match (&hover_owner, surface) {
+                            (Some(owner), _) => owner.as_ref(),
+                            (None, Surface::Popout) => "popout",
+                            (None, Surface::Sidebar) => "sidebar",
+                            (None, Surface::Modal) => "modal",
+                        };
+                        let menu_key = format!(
+                            "activity-dist-menu-{surface_tag}-{user}-{index}-{large}"
+                        );
+                        let btn_anchor_key = SharedString::from(format!("{menu_key}-btn"));
                         let menu_open = self.distributor_menu.as_deref() == Some(menu_key.as_str());
                         let key_click = menu_key.clone();
+                        let owner_click = hover_owner.clone();
+                        let owner_hover = hover_owner.clone();
+                        let owner_select = hover_owner.clone();
+                        let btn_anchor_out = btn_anchor_key.clone();
                         stack = stack.child(
                             div()
                                 .relative()
                                 .child(
                                     div()
                                         .id(SharedString::from(menu_key.clone()))
+                                        .relative()
                                         .h(px(32.))
                                         .px(px(11.))
                                         .rounded(px(8.))
@@ -1395,16 +1509,20 @@ impl Root {
                                         .justify_center()
                                         .gap(px(4.))
                                         .cursor_pointer()
+                                        .child(self.anchor_probe(btn_anchor_key))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             if this.distributor_menu.as_deref()
                                                 == Some(key_click.as_str())
                                             {
-                                                this.distributor_menu = None;
+                                                this.close_distributor_menu(cx);
                                             } else {
-                                                this.distributor_menu = Some(key_click.clone());
+                                                this.open_distributor_menu(
+                                                    key_click.clone(),
+                                                    owner_click.clone(),
+                                                    cx,
+                                                );
                                             }
-                                            cx.notify();
                                         }))
                                         .child(
                                             div()
@@ -1417,86 +1535,126 @@ impl Root {
                                         .child(icon("chevron_down", 14., "--text-strong")),
                                 )
                                 .when(menu_open, |wrap| {
-                                    wrap.child(
-                                        gpui::deferred(
+                                    // Zero-gap 4px transparent bridge (`top: 32px`, `pt: 4px`) keeps pointer inside the
+                                    // menu when crossing down from "Play", priority 210 paints cleanly above tooltip caret (200).
+                                    let popover_card = div()
+                                        .p(px(6.))
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(color("--border-subtle"))
+                                        .bg(color("--background-surface-highest"))
+                                        .shadow(vec![gpui::BoxShadow {
+                                            color: gpui::hsla(0., 0., 0., 0.32),
+                                            offset: gpui::point(px(0.), px(6.)),
+                                            blur_radius: px(14.),
+                                            spread_radius: px(0.),
+                                            inset: false,
+                                        }])
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .px(px(8.))
+                                                .py(px(4.))
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight(600.))
+                                                .text_color(color("--text-muted"))
+                                                .child(dc_intl::t("3XhYOS")),
+                                        )
+                                        .children(distributors.into_iter().map(|opt| {
+                                            let url = opt.url.clone();
+                                            let lbl = opt.menu_label.clone();
+                                            let in_hover = owner_select.is_some();
                                             div()
                                                 .id(SharedString::from(format!(
-                                                    "{menu_key}-popover"
+                                                    "{menu_key}-{}",
+                                                    opt.distributor
                                                 )))
-                                                .occlude()
-                                                .absolute()
-                                                .left_0()
-                                                .right_0()
-                                                .top(px(36.))
-                                                .p(px(6.))
-                                                .rounded(px(8.))
-                                                .border_1()
-                                                .border_color(color("--border-subtle"))
-                                                .bg(color("--background-surface-highest"))
-                                                .shadow(vec![gpui::BoxShadow {
-                                                    color: gpui::hsla(0., 0., 0., 0.32),
-                                                    offset: gpui::point(px(0.), px(6.)),
-                                                    blur_radius: px(14.),
-                                                    spread_radius: px(0.),
-                                                    inset: false,
-                                                }])
-                                                .on_click(|_, _, cx| cx.stop_propagation())
-                                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                                    if this.distributor_menu.take().is_some() {
-                                                        cx.notify();
-                                                    }
-                                                }))
+                                                .px(px(8.))
+                                                .py(px(6.))
+                                                .rounded(px(4.))
+                                                .hover(|s| s.bg(color("--background-mod-subtle")))
+                                                .cursor_pointer()
                                                 .flex()
-                                                .flex_col()
-                                                .gap(px(2.))
-                                                .child(
-                                                    div()
-                                                        .px(px(8.))
-                                                        .py(px(4.))
-                                                        .text_size(px(11.))
-                                                        .font_weight(FontWeight(600.))
-                                                        .text_color(color("--text-muted"))
-                                                        .child(dc_intl::t("3XhYOS")),
-                                                )
-                                                .children(distributors.into_iter().map(|opt| {
-                                                    let url = opt.url.clone();
-                                                    let lbl = opt.menu_label.clone();
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "{menu_key}-{}",
-                                                            opt.distributor
-                                                        )))
-                                                        .px(px(8.))
-                                                        .py(px(6.))
-                                                        .rounded(px(4.))
-                                                        .hover(|s| {
-                                                            s.bg(color("--background-mod-subtle"))
-                                                        })
-                                                        .cursor_pointer()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(8.))
-                                                        .text_size(px(13.))
-                                                        .font_weight(FontWeight(500.))
-                                                        .text_color(color("--text-strong"))
-                                                        .child(icon(
-                                                            opt.icon_name,
-                                                            16.,
-                                                            "--text-strong",
-                                                        ))
-                                                        .child(opt.menu_label)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.distributor_menu = None;
-                                                                this.follow_link(&url, &lbl, cx);
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                })),
-                                        )
-                                        .with_priority(3),
-                                    )
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight(500.))
+                                                .text_color(color("--text-strong"))
+                                                .child(icon(opt.icon_name, 16., "--text-strong"))
+                                                .child(opt.menu_label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.close_distributor_menu(cx);
+                                                    if in_hover {
+                                                        this.dismiss_hover_popout();
+                                                    }
+                                                    this.follow_link(&url, &lbl, cx);
+                                                    cx.notify();
+                                                }))
+                                        }));
+                                    let popover_shell = div()
+                                        .id(SharedString::from(format!("{menu_key}-popover")))
+                                        .occlude()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .top(px(32.))
+                                        .pt(px(4.))
+                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                        .on_mouse_down_out(cx.listener(
+                                            move |this, event: &gpui::MouseDownEvent, _, cx| {
+                                                // Let clicking the "Play" button itself toggle via its `on_click`
+                                                // without closing on mouse-down and immediately reopening on click.
+                                                let on_toggle_btn = this
+                                                    .tip_anchors
+                                                    .borrow()
+                                                    .get(&btn_anchor_out)
+                                                    .is_some_and(|b| b.contains(&event.position));
+                                                if !on_toggle_btn {
+                                                    this.close_distributor_menu(cx);
+                                                }
+                                            },
+                                        ))
+                                        .when_some(owner_hover, |shell, owner| {
+                                            shell.on_hover(cx.listener(
+                                                move |this, inside: &bool, _, cx| {
+                                                    if *inside {
+                                                        this.hover_popout.enter_popout(
+                                                            &owner,
+                                                            super::hover_popout::Region::Submenu,
+                                                        );
+                                                    } else {
+                                                        let wait = this.hover_popout.leave_popout(
+                                                            &owner,
+                                                            super::hover_popout::Region::Submenu,
+                                                        );
+                                                        if let Some(wait) = wait {
+                                                            cx.spawn(async move |this, cx| {
+                                                                cx.background_executor()
+                                                                    .timer(Duration::from_millis(
+                                                                        wait.millis,
+                                                                    ))
+                                                                    .await;
+                                                                let _ = this.update(cx, |this, cx| {
+                                                                    if this
+                                                                        .hover_popout
+                                                                        .fire(wait.generation)
+                                                                    {
+                                                                        this.sync_distributor_menu_to_hover_popout();
+                                                                        cx.notify();
+                                                                    }
+                                                                });
+                                                            })
+                                                            .detach();
+                                                        }
+                                                    }
+                                                },
+                                            ))
+                                        })
+                                        .child(popover_card);
+                                    wrap.child(gpui::deferred(popover_shell).with_priority(210))
                                 }),
                         );
                     }
@@ -1594,6 +1752,7 @@ impl Root {
                 if large {
                     details = details.children(actions.take());
                 }
+                let card_hover = palette.token("--user-profile-overlay-background-hover");
                 let card = div()
                     .id(SharedString::from(format!(
                         "live-activity-{user}-{index}-{large}"
@@ -1603,6 +1762,17 @@ impl Root {
                     .p(px(if large { 12. } else { 8. }))
                     .rounded(px(if large { 12. } else { 8. }))
                     .bg(card_background)
+                    .when(!large && !bot, |card| {
+                        card.cursor_pointer()
+                            .hover(move |style| style.bg(card_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.profile = None;
+                                this.status_popout = None;
+                                this.dismiss_hover_popout();
+                                this.open_full_profile_tab(user, super::full_profile::Tab::Activity, window, cx);
+                                cx.stop_propagation();
+                            }))
+                    })
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -1646,6 +1816,7 @@ impl Root {
                                 let key_focus = focus.clone();
                                 let popout = surface == Surface::Popout;
                                 let (game_click, game_right, game_key) = (game.clone(), game.clone(), game.clone());
+                                let (owner_click, owner_right, owner_key) = (hover_owner.clone(), hover_owner.clone(), hover_owner.clone());
                                 this.child(
                                     div()
                                         .w(px(20.))
@@ -1667,16 +1838,16 @@ impl Root {
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
-                                                    this.open_live_activity_menu(user, spotify, game_click.clone(), popout, &clicked, window, cx);
+                                                    this.open_live_activity_menu(user, spotify, game_click.clone(), popout, owner_click.clone(), &clicked, window, cx);
                                                 }))
                                                 .on_mouse_up(gpui::MouseButton::Right, cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
-                                                    this.open_live_activity_menu(user, spotify, game_right.clone(), popout, &right_clicked, window, cx);
+                                                    this.open_live_activity_menu(user, spotify, game_right.clone(), popout, owner_right.clone(), &right_clicked, window, cx);
                                                 }))
                                                 .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                                                     if key_focus.is_focused(window) && matches!(event.keystroke.key.as_str(), "enter" | "space") {
                                                         cx.stop_propagation();
-                                                        this.open_live_activity_menu(user, spotify, game_key.clone(), popout, &keyboard, window, cx);
+                                                        this.open_live_activity_menu(user, spotify, game_key.clone(), popout, owner_key.clone(), &keyboard, window, cx);
                                                     }
                                                 }))
                                                 .child(icon("more_horizontal", 16., "--interactive-text-default")),
@@ -1788,7 +1959,13 @@ impl Root {
                             })
                             .child(details),
                     )
-                    .children(actions);
+                    .children(actions.map(|actions| {
+                        div()
+                            .id(("activity-card-actions", index))
+                            .cursor_default()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(actions)
+                    }));
                 if stacked {
                     div()
                         .relative()
@@ -1893,6 +2070,8 @@ pub(crate) struct ActivityMenuCtx {
     pub joining_keys: std::collections::HashSet<String>,
     pub spotify_available: bool,
     pub spotify_disabled_reason: Option<String>,
+    /// The target's Spotify activity as `E.A` of module 286617 judges it (`dc_state::spotify::Controls`).
+    pub spotify_controls: Option<dc_state::spotify::Controls>,
 }
 
 const FLAG_JOIN: u64 = 1 << 1;
@@ -2003,6 +2182,54 @@ pub(crate) fn build_activity_menu_items(ctx: &ActivityMenuCtx) -> Vec<ActivityMe
                     },
                 });
             }
+        } else if kind == 2
+            && flags & FLAG_SYNC != 0
+            && let Some(controls) = ctx.spotify_controls
+        {
+            // `y.A` (module 160768) names Play by whether there is an account; `N.A` (module 341335) says why a
+            // disabled row is.
+            let play_disabled = controls.play_disabled();
+            let sync_disabled = controls.sync_disabled();
+            let spotify = || ("name", dc_intl::Arg::from("Spotify"));
+            group2.push(ActivityMenuItem {
+                label: dc_intl::format(
+                    if controls.has_account {
+                        "LEgD7t"
+                    } else {
+                        "XWSHTb"
+                    },
+                    &[("platform", "Spotify".into())],
+                ),
+                subtext: play_disabled.then(|| {
+                    if controls.own {
+                        dc_intl::string("ZpDeUC").into_owned()
+                    } else if controls.same_track {
+                        dc_intl::string("TYSymS").into_owned()
+                    } else {
+                        dc_intl::format("SqJBnN", &[spotify()])
+                    }
+                }),
+                disabled: play_disabled,
+                action: ActivityMenuAction::SpotifyPlay {
+                    user_id: ctx.target_user_id,
+                },
+            });
+            group2.push(ActivityMenuItem {
+                label: dc_intl::t("gXYoq2").to_owned(),
+                subtext: sync_disabled.then(|| {
+                    if controls.own {
+                        dc_intl::string("AOU/CR").into_owned()
+                    } else if controls.same_user || controls.same_party {
+                        dc_intl::string("m8CScv").into_owned()
+                    } else {
+                        dc_intl::format("SqJBnN", &[spotify()])
+                    }
+                }),
+                disabled: sync_disabled,
+                action: ActivityMenuAction::SpotifyListenAlong {
+                    user_id: ctx.target_user_id,
+                },
+            });
         } else if kind == 2 && flags & FLAG_SYNC != 0 {
             group2.push(ActivityMenuItem {
                 label: dc_intl::t("rRffNz").to_owned(),
@@ -2171,6 +2398,57 @@ pub(crate) fn cloud_play_launch_app_id(application: &Value, locale: &str) -> Opt
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn profile_cards_read_the_latest_presence_over_every_scope() {
+        let mut presence = dc_state::presence::PresenceStore::default();
+        let spotify = |track: &str| {
+            serde_json::json!([{"type":2,"name":"Spotify","details":track,"sync_id":track,
+                "party":{"id":"spotify:2"},"timestamps":{"start":1,"end":2}}])
+        };
+        presence.dispatch(
+            "PRESENCE_UPDATE",
+            &serde_json::json!({"guild_id":"50","user":{"id":"2"},"status":"online","activities":spotify("Guilt Trip")}),
+        );
+        presence.dispatch(
+            "PRESENCE_UPDATE",
+            &serde_json::json!({"user":{"id":"2"},"status":"online","activities":[]}),
+        );
+        presence.dispatch(
+            "PRESENCE_UPDATE",
+            &serde_json::json!({"user":{"id":"2"},"status":"online","activities":spotify("Lift Yourself")}),
+        );
+        // The guild's own entry was never updated again.
+        assert_eq!(
+            presence.get(2, Some(50)).unwrap().activities[0]["details"],
+            "Guilt Trip"
+        );
+        assert_eq!(
+            card_presence(&presence, 2).unwrap().activities[0]["details"],
+            "Lift Yourself"
+        );
+    }
+
+    #[test]
+    fn play_time_wraps_hours_at_a_day_and_says_elapsed_or_left() {
+        let started = serde_json::json!({"timestamps": {"start": 1_000_000}});
+        let day = 86_400_000;
+        assert_eq!(
+            play_time(
+                &started,
+                1_000_000 + 13 * day + 9 * 3_600_000 + 8 * 60_000 + 3_000
+            )
+            .as_deref(),
+            Some("09:08:03 elapsed")
+        );
+        assert_eq!(
+            play_time(&started, 1_000_000 + 8 * 60_000 + 3_000).as_deref(),
+            Some("08:03 elapsed")
+        );
+        let ending = serde_json::json!({"timestamps": {"start": 0, "end": 125_000}});
+        assert_eq!(play_time(&ending, 0).as_deref(), Some("02:05 left"));
+        assert_eq!(play_time(&serde_json::json!({"created_at": 5}), 10), None);
+    }
     use super::*;
     use serde_json::json;
 
@@ -2345,6 +2623,29 @@ mod tests {
         assert!(items.iter().any(|i| i.label == dc_intl::t("4i2vj+")));
         assert!(!dc_intl::t("0OiwfH").is_empty());
 
+        // With the Spotify state (module 286617): no account reads "Connect Spotify" and Listen Along stays enabled.
+        ctx.spotify_controls = Some(dc_state::spotify::Controls {
+            has_account: false,
+            not_playable: false,
+            own: false,
+            same_track: false,
+            same_party: false,
+            same_user: false,
+        });
+        let spotify_items = build_activity_menu_items(&ctx);
+        let connect = dc_intl::format("XWSHTb", &[("platform", "Spotify".into())]);
+        assert!(
+            spotify_items
+                .iter()
+                .any(|i| i.label == connect && !i.disabled)
+        );
+        assert!(
+            spotify_items
+                .iter()
+                .any(|i| i.label == dc_intl::t("gXYoq2") && !i.disabled)
+        );
+        ctx.spotify_controls = None;
+
         // Joining state disables Join with bf6Ci7 ("Joining").
         ctx.joining_keys.insert("2:20".into());
         let joining_items = build_activity_menu_items(&ctx);
@@ -2385,7 +2686,10 @@ mod tests {
         let rec_opts = card_distributors(false, Some(&game_rec_sku), Some(&json!({})));
         assert_eq!(rec_opts.len(), 1);
         assert_eq!(rec_opts[0].single_label, "Get on Steam");
-        assert_eq!(rec_opts[0].url, "https://store.steampowered.com/app/3219630");
+        assert_eq!(
+            rec_opts[0].url,
+            "https://store.steampowered.com/app/3219630"
+        );
         assert!(card_distributors(true, Some(&game_rec_sku), Some(&json!({}))).is_empty());
 
         let game_rec_site = json!({

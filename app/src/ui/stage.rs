@@ -310,9 +310,11 @@ impl Root {
         channel.kind == STAGE
     }
 
-    /// The open channel is a Stage channel: its view replaces the chat column.
+    /// The open channel is a Stage channel: its view replaces the chat column unless opened in full-view chat.
     pub(super) fn stage_view_open(&self) -> bool {
-        self.current_channel().is_some_and(Self::is_stage_channel)
+        self.current_channel().is_some_and(|channel| {
+            Self::is_stage_channel(channel) && !self.vv.full_chat.contains(&channel.id)
+        })
     }
 
     /// `E.QY`: the right to start and edit a Stage (Stage moderator). Assumed to be Manage Channels, Mute Members and
@@ -396,7 +398,8 @@ impl Root {
             }
         };
         let chat = self.vv.chat_open.contains(&channel.id);
-        let chat_room = if chat { super::voice_view::CHAT_WIDTH } else { 0. };
+        let (chat_room, chat_width) =
+            super::voice_view::voice_chat_layout(self.call_column_width(0.), chat);
         let mut container = div()
             .relative()
             .flex_1()
@@ -414,7 +417,7 @@ impl Root {
                     .child(stage_body),
             );
         if chat && let Some(guild) = self.guild {
-            container = container.child(self.voice_chat_panel(guild, channel.id, cx));
+            container = container.child(self.voice_chat_panel(guild, channel.id, chat_width, cx));
         }
         container.into_any_element()
     }
@@ -455,7 +458,7 @@ impl Root {
                         username: format!("Speaker {}", state.user_id),
                         ..Default::default()
                     });
-                speakers.push((user, self.speaking.contains(&state.user_id)));
+                speakers.push((user, self.voice_member_speaking(state)));
             }
         }
         let speaker_names: Vec<String> = speakers
@@ -987,7 +990,7 @@ impl Root {
 
     /// Whether the account is a teen age group blocked from speaking on Stages (`36149.js` `yM`).
     fn stage_is_teen_age_group(&self) -> bool {
-        matches!(self.stores.account.age_verification_status, Some(2 | 6))
+        self.stores.account.is_verified_or_inferred_teen()
     }
 
     /// Stage fullscreen body when the active call is inside a Stage channel (`voice_view::call_fullscreen_layer`).
@@ -3286,15 +3289,19 @@ mod hand_tests {
         // When age gate bit is set and user is unverified (None / 1), warning notice appears.
         account.age_gated_features = dc_state::Account::AGE_GATE_STAGE_SPEAKING;
         assert!(account.stage_speaking_age_gated());
-        assert!(!matches!(account.age_verification_status, Some(2 | 6)));
+        assert!(!account.is_verified_or_inferred_teen());
 
-        // Teens (2 | 6) still see the notice (info variant `iWGjcg`).
-        account.age_verification_status = Some(2);
+        // Teens (2 | 5) still see the notice (info variant `iWGjcg`).
+        account.age_verification_status = Some(dc_state::Account::AGE_STATUS_VERIFIED_TEEN);
         assert!(account.stage_speaking_age_gated());
-        assert!(matches!(account.age_verification_status, Some(2 | 6)));
+        assert!(account.is_verified_or_inferred_teen());
+        account.age_verification_status = Some(dc_state::Account::AGE_STATUS_INFERRED_TEEN);
+        assert!(account.stage_speaking_age_gated());
+        assert!(account.is_verified_or_inferred_teen());
 
         // Verified adults (3 | 4) do not see the age notice.
         account.age_verification_status = Some(3);
         assert!(!account.stage_speaking_age_gated());
+        assert!(!account.is_verified_or_inferred_teen());
     }
 }
