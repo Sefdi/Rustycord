@@ -8,7 +8,7 @@
 
 <a href="https://github.com/Sefdi/Rustycord/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-5865F2?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows"></a>
 
-![Version](https://img.shields.io/badge/version-0.6.2-2B2D31?style=for-the-badge&labelColor=5865F2)
+![Version](https://img.shields.io/badge/version-0.6.3-2B2D31?style=for-the-badge&labelColor=5865F2)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2B2D31?style=for-the-badge&labelColor=5865F2)
 ![Built with](https://img.shields.io/badge/Rust%20%2B%20GPUI-2B2D31?style=for-the-badge&logo=rust&logoColor=white)
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2B2D31?style=for-the-badge&labelColor=5865F2)
@@ -34,6 +34,8 @@ Rustycord это клиент Discord для Windows, который не явл
 - **Плагины встроены.** 329 плагинов из Vencord и Equicord поставляются вместе с клиентом, портированные на Rust. Они не
   внедряются и не патчат код Discord, поэтому обновление Discord не ломает их так, как ломает патчи клиентских модов.
   Они обновляются вместе с приложением.
+- **Лёгкий.** На ПК автора Rustycord занимает от 80 до 230 МБ памяти, смотря что открыто. Официальный клиент там же
+  занимал около 1 ГБ.
 - **Усиленная защита.** Загрузки, выгрузки, настройки плагинов, локальный RPC, веб-вью и обновления были проверены и ужесточены.
   Полный список в разделе [Безопасность](#безопасность).
 - **Приватность.** Нет сервера Rustycord, нет аккаунта Rustycord и нет аналитики. Клиент общается с Discord, а с
@@ -43,9 +45,14 @@ Rustycord это клиент Discord для Windows, который не явл
 
 ## Скачивание и установка
 
-> [!IMPORTANT]
-> Публичного релиза пока нет. Когда выйдет первый, он появится на странице
-> [Releases](https://github.com/Sefdi/Rustycord/releases).
+Установка одной командой в PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Sefdi/Rustycord/main/install.ps1 | iex
+```
+
+Команда скачивает последний `rustycord-setup.exe`, сверяет его с контрольной суммой релиза и запускает. Или
+вручную:
 
 1. Скачайте `rustycord-setup.exe` со страницы [Releases](https://github.com/Sefdi/Rustycord/releases/latest).
 2. Запустите его. Установка идёт только для вашего пользователя, без прав администратора, в `%LOCALAPPDATA%\Programs\rustycord`.
@@ -391,6 +398,24 @@ Rustycord стоит на работе этих проектов. Спасибо
 
 Шрифты и часть графики загружаются во время работы с серверов самого Discord, как и в официальном клиенте. Извлечённые
 ресурсы Discord в этом репозитории не хранятся.
+
+## История звёзд
+
+[![Star History Chart](https://api.star-history.com/svg?repos=Sefdi/Rustycord&type=Date)](https://star-history.com/#Sefdi/Rustycord&Date)
+
+## Отказ от ответственности
+
+Discord это товарный знак Discord Inc., он упоминается здесь только чтобы описать, что делает клиент. Rustycord
+не связан с Discord Inc. и не одобрен ею.
+
+<details>
+<summary>Использование Rustycord нарушает условия использования Discord</summary>
+
+Сторонние клиенты нарушают Условия использования Discord. За них аккаунты блокируют редко, но риск настоящий, и он
+ваш: пользуйтесь Rustycord на аккаунте, который не страшно потерять, и не включайте плагины, которые автоматизируют
+действия или открывают платные функции, если этот риск для вас важен.
+
+</details>
 
 ## Лицензия
 

@@ -11,6 +11,7 @@ use gpui::Context;
 pub(in crate::ui) const PRIVACY_URL: &str = "https://discord.com/privacy";
 /// `TERMS` of module 652215 (`${MARKETING_ENDPOINT}/terms`).
 pub(in crate::ui) const TERMS_URL: &str = "https://discord.com/terms";
+pub(in crate::ui) const RUSTYCORD_URL: &str = "https://github.com/Sefdi/Rustycord";
 /// `ACKNOWLEDGEMENTS` of module 652215 (`${MARKETING_ENDPOINT}/acknowledgements`).
 pub(in crate::ui) const ACKNOWLEDGEMENTS_URL: &str = "https://discord.com/acknowledgements";
 /// `C` of module 975571: `https://` + `support.discord.com` (module 818348).

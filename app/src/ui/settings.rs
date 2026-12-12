@@ -2024,6 +2024,14 @@ impl Root {
                     .child(footnote("\u{2022}".to_owned(), "--text-muted"))
                     .child(self.settings_footer_more(cx)),
             )
+            .child(div().h(px(21.)).flex().items_center().child(
+                self.settings_footer_link(
+                    "settings-footer-rustycord",
+                    "Rustycord on GitHub",
+                    footer::RUSTYCORD_URL,
+                    cx,
+                ),
+            ))
             .into_any_element()
     }
 
