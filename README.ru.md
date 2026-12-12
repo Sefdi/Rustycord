@@ -8,7 +8,7 @@
 
 <a href="https://github.com/Sefdi/Rustycord/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-5865F2?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows"></a>
 
-![Version](https://img.shields.io/badge/version-0.5.0-2B2D31?style=for-the-badge&labelColor=5865F2)
+![Version](https://img.shields.io/badge/version-0.6.0-2B2D31?style=for-the-badge&labelColor=5865F2)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2B2D31?style=for-the-badge&labelColor=5865F2)
 ![Built with](https://img.shields.io/badge/Rust%20%2B%20GPUI-2B2D31?style=for-the-badge&logo=rust&logoColor=white)
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2B2D31?style=for-the-badge&labelColor=5865F2)
@@ -178,7 +178,8 @@ Rustycord сохраняет архитектуру исходного клие�
 - **Сеть.** Цели перенаправлений, повторные попытки и размеры сообщений ограничены. Локальный RPC-трафик ограничен тем, что нужно для Rich
   Presence.
 - **Веб-вью.** Сообщения из WebView проверяются на соответствие источнику, от которого им разрешено приходить.
-- **Удалённые плагины.** FakeNitro удалён вместе с обходом качества трансляции, который он добавлял в Go Live.
+- **Обходные плагины.** FakeNitro, LimitlessScreenshare и EquibopStreamFixes поставляются выключенными. Включать их
+  или нет, решаете вы, и это против правил Discord.
 - **Установщик.** Установщик Windows проверяет релизы, подписанные локально.
 - **Цепочка поставок.** Зависимости сборки и снимок GPUI зафиксированы.
 - **Ваш токен.** Он хранится в Windows Credential Manager, зашифрованный Windows для вашей учётной записи, и никогда не попадает

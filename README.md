@@ -8,7 +8,7 @@
 
 <a href="https://github.com/Sefdi/Rustycord/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-5865F2?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows"></a>
 
-![Version](https://img.shields.io/badge/version-0.5.0-2B2D31?style=for-the-badge&labelColor=5865F2)
+![Version](https://img.shields.io/badge/version-0.6.0-2B2D31?style=for-the-badge&labelColor=5865F2)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2B2D31?style=for-the-badge&labelColor=5865F2)
 ![Built with](https://img.shields.io/badge/Rust%20%2B%20GPUI-2B2D31?style=for-the-badge&logo=rust&logoColor=white)
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2B2D31?style=for-the-badge&labelColor=5865F2)
@@ -182,7 +182,8 @@ Rustycord keeps the upstream client's design and tightens the places where outsi
 - **Network.** Redirect targets, retries and message sizes are limited. Local RPC traffic is constrained to what Rich
   Presence needs.
 - **Web views.** Messages from a WebView are checked against the origin they are allowed to come from.
-- **Removed plugins.** FakeNitro was removed, together with the stream-quality bypass it added to Go Live.
+- **Bypass plugins.** FakeNitro, LimitlessScreenshare and EquibopStreamFixes ship turned off. Turning them on is
+  your choice, and it is against Discord's terms.
 - **Installer.** The Windows installer verifies locally signed releases.
 - **Supply chain.** Build dependencies and the GPUI snapshot are pinned.
 - **Your token.** It is kept in Windows Credential Manager, encrypted by Windows for your user account, and never in
