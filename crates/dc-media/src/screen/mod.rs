@@ -23,6 +23,8 @@ mod capture;
 #[path = "capture_linux.rs"]
 mod capture;
 #[cfg(windows)]
+mod desktop_gdi;
+#[cfg(windows)]
 mod duplication;
 #[cfg(windows)]
 mod enumerate;

@@ -1,24 +1,17 @@
 #![allow(unsafe_code)]
 
-use super::capture::{BufferPool, Frame};
 use crate::{Error, Result};
-use std::mem::{MaybeUninit, size_of};
+use std::mem::size_of;
 use std::ptr::NonNull;
-use std::sync::Arc;
-use std::time::Instant;
 use windows::{
     Win32::{
-        Foundation::{POINT, RECT},
+        Foundation::RECT,
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
             CreateDCW, CreateDIBSection, DEVMODEW, DIB_RGB_COLORS, DM_PELSHEIGHT, DM_PELSWIDTH,
             DM_POSITION, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
             GdiFlush, GetDeviceCaps, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, HORZRES,
             MONITORINFOEXW, SRCCOPY, SelectObject, VERTRES,
-        },
-        UI::WindowsAndMessaging::{
-            CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo,
-            GetIconInfo, HICON, ICONINFO,
         },
     },
     core::{PCWSTR, w},
@@ -31,12 +24,12 @@ pub(super) struct DesktopGdi {
     height: i32,
     display: OwnedDc,
     dib: Dib,
-    buffers: Arc<BufferPool>,
 }
 
+unsafe impl Send for DesktopGdi {}
+
 impl DesktopGdi {
-    pub(super) fn new(monitor: u64) -> Result<Self> {
-        let monitor = HMONITOR(monitor as usize as _);
+    pub(super) fn new(monitor: HMONITOR) -> Result<Self> {
         let bounds = monitor_bounds(monitor)?;
         let (width, height) = physical_dimensions(&bounds)?;
         let display = OwnedDc::new(
@@ -69,13 +62,19 @@ impl DesktopGdi {
             height,
             display,
             dib,
-            buffers: BufferPool::new(),
         })
     }
 
-    pub(super) fn capture(&mut self) -> Result<Frame> {
+    pub(super) fn size(&self) -> (u32, u32) {
+        (self.width as u32, self.height as u32)
+    }
+
+    pub(super) fn origin(&self) -> (i32, i32) {
+        (self.bounds.rect.left, self.bounds.rect.top)
+    }
+
+    pub(super) fn capture(&mut self) -> Result<&[u8]> {
         self.verify_monitor()?;
-        let at = Instant::now();
         unsafe {
             BitBlt(
                 self.dib.dc.0,
@@ -90,12 +89,9 @@ impl DesktopGdi {
             )
         }
         .map_err(|error| failed("copy the selected display", error))?;
-        draw_cursor(self.dib.dc.0, self.bounds.rect);
         self.dib.flush()?;
         self.verify_monitor()?;
-        Ok(self
-            .dib
-            .frame(self.width as u32, self.height as u32, at, &self.buffers))
+        Ok(self.dib.opaque_pixels())
     }
 
     fn verify_monitor(&self) -> Result<()> {
@@ -218,7 +214,7 @@ struct Dib {
     dc: OwnedDc,
     _bitmap: OwnedBitmap,
     previous: HGDIOBJ,
-    pixels: NonNull<MaybeUninit<u8>>,
+    pixels: NonNull<u8>,
     len: usize,
 }
 
@@ -247,7 +243,7 @@ impl Dib {
             unsafe { CreateDIBSection(display, &info, DIB_RGB_COLORS, &mut raw_pixels, None, 0) }
                 .map_err(|error| failed("create a capture bitmap", error))?,
         );
-        let pixels = NonNull::<MaybeUninit<u8>>::new(raw_pixels.cast())
+        let pixels = NonNull::<u8>::new(raw_pixels.cast())
             .ok_or_else(|| Error::unavailable("GDI returned a bitmap without pixel storage"))?;
         unsafe { pixels.as_ptr().write_bytes(0, len) };
         let previous = unsafe { SelectObject(dc.0, HGDIOBJ(bitmap.0.0)) };
@@ -270,23 +266,12 @@ impl Dib {
         Ok(())
     }
 
-    fn frame(&self, width: u32, height: u32, at: Instant, buffers: &Arc<BufferPool>) -> Frame {
-        let mut data = buffers.take(self.len);
-        let dest = data.spare_capacity_mut().as_mut_ptr();
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.pixels.as_ptr(), dest, self.len);
-            for offset in (3..self.len).step_by(4) {
-                dest.add(offset).write(MaybeUninit::new(255));
-            }
-            data.set_len(self.len);
+    fn opaque_pixels(&mut self) -> &[u8] {
+        let pixels = unsafe { std::slice::from_raw_parts_mut(self.pixels.as_ptr(), self.len) };
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[3] = 255;
         }
-        Frame {
-            width,
-            height,
-            data,
-            at,
-            pool: Some(Arc::clone(buffers)),
-        }
+        pixels
     }
 }
 
@@ -301,43 +286,6 @@ fn dib_len(width: i32, height: i32) -> Option<usize> {
     let height = usize::try_from(height).ok()?;
     let size = width.checked_mul(4)?.checked_mul(height)?;
     (size > 0 && size <= isize::MAX as usize).then_some(size)
-}
-
-fn draw_cursor(dc: HDC, display: RECT) {
-    let mut cursor = CURSORINFO {
-        cbSize: size_of::<CURSORINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetCursorInfo(&mut cursor) }.is_err()
-        || cursor.flags.0 & CURSOR_SHOWING.0 == 0
-        || cursor.flags.0 & CURSOR_SUPPRESSED.0 != 0
-        || cursor.hCursor.is_invalid()
-    {
-        return;
-    }
-    let handle = HICON(cursor.hCursor.0);
-    let mut icon = ICONINFO::default();
-    let queried = unsafe { GetIconInfo(handle, &mut icon) };
-    let _mask = OwnedBitmap(icon.hbmMask);
-    let _color = OwnedBitmap(icon.hbmColor);
-    if queried.is_err() {
-        return;
-    }
-    let Some((x, y)) = cursor_position(cursor.ptScreenPos, display, (icon.xHotspot, icon.yHotspot))
-    else {
-        return;
-    };
-    let _ = unsafe { DrawIconEx(dc, x, y, handle, 0, 0, 0, None, DI_NORMAL) };
-}
-
-fn cursor_position(
-    position: POINT,
-    display: RECT,
-    (hotspot_x, hotspot_y): (u32, u32),
-) -> Option<(i32, i32)> {
-    let x = i64::from(position.x) - i64::from(display.left) - i64::from(hotspot_x);
-    let y = i64::from(position.y) - i64::from(display.top) - i64::from(hotspot_y);
-    Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?))
 }
 
 fn last_error(action: &str) -> Error {
@@ -370,10 +318,6 @@ mod tests {
             matching_dimensions(display, (-1920, -40), (1536, 864)),
             None
         );
-        assert_eq!(
-            cursor_position(POINT { x: -1919, y: -38 }, display, (3, 4)),
-            Some((-2, -2))
-        );
         assert_eq!(dib_len(3, 2), Some(24));
         assert_eq!(dib_len(0, 2), None);
         assert_eq!(dib_len(i32::MAX, i32::MAX), None);
@@ -381,21 +325,27 @@ mod tests {
 
     #[test]
     #[ignore = "requires a desktop monitor"]
-    fn primary_monitor_context_opens_without_reading_pixels() {
-        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+    fn primary_monitor_is_copied_at_its_physical_size() {
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint},
+        };
 
         let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
-        let capture = DesktopGdi::new(monitor.0 as usize as u64).unwrap();
-        assert!(capture.width > 0 && capture.height > 0);
+        let mut capture = DesktopGdi::new(monitor).unwrap();
+        let (width, height) = capture.size();
+        assert!(width > 0 && height > 0);
+        let pixels = capture.capture().unwrap();
+        assert_eq!(pixels.len(), width as usize * height as usize * 4);
+        assert!(pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
     }
 
     #[test]
     fn memory_bitmap_preserves_top_down_bgra_and_initializes_alpha() {
-        let dib = Dib::new(None, 1, 2).unwrap();
+        let mut dib = Dib::new(None, 1, 2).unwrap();
         assert!(unsafe { SetPixelV(dib.dc.0, 0, 0, COLORREF(0x000000ff)) }.as_bool());
         assert!(unsafe { SetPixelV(dib.dc.0, 0, 1, COLORREF(0x00ff0000)) }.as_bool());
         dib.flush().unwrap();
-        let frame = dib.frame(1, 2, Instant::now(), &BufferPool::new());
-        assert_eq!(frame.data, [0, 0, 255, 255, 255, 0, 0, 255]);
+        assert_eq!(dib.opaque_pixels(), [0, 0, 255, 255, 255, 0, 0, 255]);
     }
 }

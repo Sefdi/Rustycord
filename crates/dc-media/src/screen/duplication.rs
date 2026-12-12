@@ -50,6 +50,7 @@ pub(crate) enum Method {
     GraphicsCapture,
     /// DXGI Desktop Duplication of the display's output.
     Duplication,
+    Gdi,
 }
 
 /// Picks the capture method for `source` on Windows build `build`. `graphics_capture` says whether

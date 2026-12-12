@@ -5,6 +5,7 @@
 #![allow(unsafe_code)]
 
 use super::SourceId;
+use super::desktop_gdi::DesktopGdi;
 use super::duplication::{self, Acquired, Duplicator, Method, Pointer};
 use crate::picture::pack_plane;
 use crate::{Error, Layout, Picture, Result};
@@ -17,7 +18,7 @@ use std::sync::{
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::{
-    Foundation::{Metadata::ApiInformation, TypedEventHandler},
+    Foundation::TypedEventHandler,
     Graphics::{
         Capture::{
             Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
@@ -3158,6 +3159,17 @@ enum Backend {
         stop: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     },
+    Gdi {
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    },
+}
+
+struct PreparedGdi {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    monitor: HMONITOR,
+    desktop: DesktopGdi,
 }
 
 /// A display duplication made before the capture starts, so a refusal can still fall back to Windows Graphics
@@ -3231,8 +3243,18 @@ impl Capture {
                     );
                 }
                 Err(err) => {
+                    tracing::info!("desktop duplication unavailable ({err}); trying GDI");
+                }
+            }
+        }
+        if matches!(method, Method::Duplication | Method::Gdi) {
+            match prepare_gdi(source) {
+                Ok(prepared) => {
+                    return Self::start_gdi(prepared, cursor, fps, want, deliver, on_closed);
+                }
+                Err(err) => {
                     tracing::info!(
-                        "desktop duplication unavailable ({err}); using Windows Graphics Capture"
+                        "GDI display capture unavailable ({err}); using Windows Graphics Capture"
                     );
                 }
             }
@@ -3245,6 +3267,7 @@ impl Capture {
         match self.backend {
             Backend::GraphicsCapture { .. } => Method::GraphicsCapture,
             Backend::Duplication { .. } => Method::Duplication,
+            Backend::Gdi { .. } => Method::Gdi,
         }
     }
 
@@ -3267,6 +3290,86 @@ impl Capture {
             monitor,
             duplicator,
         } = prepared;
+        let duplicator = Locked(duplicator);
+        let monitor = monitor.0 as usize;
+        let capture = Self::start_desktop(
+            device,
+            context,
+            deliver,
+            "screen-duplication",
+            |stop, thread| Backend::Duplication {
+                stop,
+                thread: Some(thread),
+            },
+            move |reader, stop, closed| {
+                let Locked(duplicator) = duplicator;
+                run_duplication(
+                    reader,
+                    duplicator,
+                    HMONITOR(monitor as _),
+                    cursor,
+                    fps,
+                    &want,
+                    stop,
+                    closed,
+                    &on_closed,
+                );
+            },
+        )?;
+        tracing::info!("capturing the display with DXGI desktop duplication");
+        Ok(capture)
+    }
+
+    fn start_gdi(
+        prepared: PreparedGdi,
+        cursor: bool,
+        fps: u32,
+        want: impl Fn() -> bool + Send + Sync + 'static,
+        deliver: impl FnMut(Frame) + Send + 'static,
+        on_closed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let PreparedGdi {
+            device,
+            context,
+            monitor,
+            desktop,
+        } = prepared;
+        let monitor = monitor.0 as usize;
+        let capture = Self::start_desktop(
+            device,
+            context,
+            deliver,
+            "screen-gdi",
+            |stop, thread| Backend::Gdi {
+                stop,
+                thread: Some(thread),
+            },
+            move |reader, stop, closed| {
+                run_gdi(
+                    reader,
+                    desktop,
+                    HMONITOR(monitor as _),
+                    cursor,
+                    fps,
+                    &want,
+                    stop,
+                    closed,
+                    &on_closed,
+                );
+            },
+        )?;
+        tracing::info!("capturing the display with GDI");
+        Ok(capture)
+    }
+
+    fn start_desktop(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        deliver: impl FnMut(Frame) + Send + 'static,
+        thread_name: &str,
+        backend: impl FnOnce(Arc<AtomicBool>, JoinHandle<()>) -> Backend,
+        run: impl FnOnce(&SharedReader, &AtomicBool, &AtomicBool) + Send + 'static,
+    ) -> Result<Self> {
         let dxgi: IDXGIDevice = device.cast().map_err(|e| failed("dxgi device", &e))?;
         let (adapter_luid, adapter_vendor) = adapter_identity(&dxgi);
         // SAFETY: `dxgi` is a live DXGI device on the D3D11 device above.
@@ -3301,29 +3404,13 @@ impl Capture {
             let reader = reader.clone();
             let closed = closed_flag.clone();
             let stop = stop.clone();
-            let duplicator = Locked(duplicator);
-            let monitor = monitor.0 as usize;
             std::thread::Builder::new()
-                .name("screen-duplication".into())
-                .spawn(move || {
-                    let Locked(duplicator) = duplicator;
-                    run_duplication(
-                        &reader,
-                        duplicator,
-                        HMONITOR(monitor as _),
-                        cursor,
-                        fps,
-                        &want,
-                        &stop,
-                        &closed,
-                        &on_closed,
-                    );
-                })
+                .name(thread_name.into())
+                .spawn(move || run(&reader, &stop, &closed))
                 .map_err(|e| {
                     Error::unavailable(format!("Screen capture could not be started: {e}"))
                 })?
         };
-        tracing::info!("capturing the display with DXGI desktop duplication");
         Ok(Self {
             reader,
             adapter_luid,
@@ -3336,10 +3423,7 @@ impl Capture {
             hdr_capable: false,
             closed_flag,
             dispatcher_queue: None,
-            backend: Backend::Duplication {
-                stop,
-                thread: Some(thread),
-            },
+            backend: backend(stop, thread),
             border_required: None,
             _unthrottled: crate::throttle::Guard::acquire(),
         })
@@ -4043,7 +4127,7 @@ impl Drop for Capture {
                 let _ = pool.RemoveFrameArrived(*arrived);
                 let _ = item.RemoveClosed(*closed);
             }
-            Backend::Duplication { stop, thread } => {
+            Backend::Duplication { stop, thread } | Backend::Gdi { stop, thread } => {
                 stop.store(true, Ordering::Release);
                 if let Some(thread) = thread.take() {
                     let _ = thread.join();
@@ -4767,6 +4851,131 @@ unsafe fn copy_desktop(
     }
 }
 
+fn prepare_gdi(source: SourceId) -> Result<PreparedGdi> {
+    let SourceId::Display(handle) = source else {
+        return Err(Error::unavailable("only a display can be captured with GDI"));
+    };
+    let monitor = HMONITOR(handle as usize as _);
+    let mut desktop = DesktopGdi::new(monitor)?;
+    desktop.capture()?;
+    let (device, context) = create_device()?;
+    Ok(PreparedGdi {
+        device,
+        context,
+        monitor,
+        desktop,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gdi(
+    reader: &SharedReader,
+    desktop: DesktopGdi,
+    monitor: HMONITOR,
+    cursor: bool,
+    fps: u32,
+    want: &(dyn Fn() -> bool + Send + Sync),
+    stop: &AtomicBool,
+    closed: &AtomicBool,
+    on_closed: &(dyn Fn() + Send + Sync),
+) {
+    let _unthrottled = crate::throttle::Guard::acquire();
+    let interval = Duration::from_secs(1) / fps.max(1);
+    let mut desktop = Some(desktop);
+    let mut composed: Option<ID3D11Texture2D> = None;
+    let mut missing_since: Option<Instant> = None;
+    while !stop.load(Ordering::Acquire) {
+        let Some(active) = desktop.as_mut() else {
+            std::thread::sleep(DUPLICATION_RETRY);
+            match DesktopGdi::new(monitor) {
+                Ok(reopened) => {
+                    missing_since = None;
+                    desktop = Some(reopened);
+                }
+                Err(err) => {
+                    if missing_since.get_or_insert_with(Instant::now).elapsed()
+                        >= DUPLICATION_OUTPUT_GONE
+                    {
+                        tracing::info!("GDI display capture stopped ({err})");
+                        closed.store(true, Ordering::Release);
+                        on_closed();
+                        break;
+                    }
+                }
+            }
+            continue;
+        };
+        let at = Instant::now();
+        if want() {
+            let (width, height) = active.size();
+            let origin = active.origin();
+            let pixels = match active.capture() {
+                Ok(pixels) => pixels,
+                Err(err) => {
+                    tracing::debug!("GDI display capture lost the display: {err}");
+                    desktop = None;
+                    continue;
+                }
+            };
+            let mut guard = reader.lock().unwrap_or_else(|e| e.into_inner());
+            let Locked((state, deliver)) = &mut *guard;
+            if state.stopped {
+                break;
+            }
+            match unsafe { upload_gdi(state, &mut composed, width, height, pixels) } {
+                Ok(target) => {
+                    if cursor && unsafe { duplication::draw_pointer(target, origin) } == Pointer::Failed {
+                        tracing::debug!("the pointer could not be painted onto the GDI capture");
+                    }
+                    match unsafe { read_composed(state, target, at) } {
+                        Ok(Some(frame)) => deliver(frame),
+                        Ok(None) => {}
+                        Err(err) => tracing::debug!("GDI display frame dropped: {err}"),
+                    }
+                }
+                Err(err) => tracing::debug!("GDI display frame dropped: {err}"),
+            }
+        }
+        std::thread::sleep(interval.saturating_sub(at.elapsed()));
+    }
+}
+
+unsafe fn upload_gdi<'a>(
+    reader: &mut Reader,
+    composed: &'a mut Option<ID3D11Texture2D>,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+) -> windows::core::Result<&'a ID3D11Texture2D> {
+    unsafe {
+        let fits = composed.as_ref().is_some_and(|texture| {
+            let mut current = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut current);
+            current.Width == width && current.Height == height
+        });
+        if !fits {
+            if let Some(pipeline) = reader.gpu_pipeline.as_mut() {
+                pipeline.clear_input_views();
+            }
+            *composed = None;
+            *composed = Some(duplication::composed_texture(
+                &reader.device,
+                width,
+                height,
+            )?);
+            reader.last_size = SizeInt32 {
+                Width: width as i32,
+                Height: height as i32,
+            };
+        }
+        let target = composed.as_ref().ok_or_else(e_fail)?;
+        reader
+            .context
+            .UpdateSubresource(target, 0, None, pixels.as_ptr().cast(), width * 4, 0);
+        Ok(target)
+    }
+}
+
 /// Reads `composed` the way [`read_frame`] reads a Windows Graphics Capture frame: into an NV12 slot when the GPU
 /// pipeline is on, otherwise into tightly packed BGRA.
 ///
@@ -5253,6 +5462,21 @@ mod tests {
         assert_eq!(nv12.len(), 1280 * 720 * 3 / 2);
         drop(frame);
         println!("DUPLICATION_NV12_OK");
+    }
+
+    #[test]
+    #[ignore = "copies the primary display with GDI"]
+    fn a_gdi_display_delivers_pictures_without_a_capture_session() {
+        let (capture, frame) = first_frame(Method::Gdi, true);
+        assert_eq!(capture.method(), Method::Gdi);
+        assert_eq!(capture.border_required(), None);
+        assert!(frame.width > 0 && frame.height > 0);
+        assert_eq!(
+            frame.data.len(),
+            frame.width as usize * frame.height as usize * 4
+        );
+        assert!(frame.data.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        println!("GDI_OK {}x{}", frame.width, frame.height);
     }
 
     /// Windows Graphics Capture on a build with `IsBorderRequired` reads the property back as off.
