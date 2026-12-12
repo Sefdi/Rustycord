@@ -2866,9 +2866,9 @@ mod stream_row_tests {
         assert_eq!(source_color("Ekran 1"), 0x9b59b6);
         assert_eq!(source_color("Screen 1"), 1752220);
         // The hash runs over the title without punctuation.
-        let (title, sanitized) = stream_titles(Some("General | rustycord fixture - Discord"));
-        assert_eq!(title, "General | rustycord fixture - Discord");
-        assert_eq!(sanitized, "General  rustycord fixture  Discord");
+        let (title, sanitized) = stream_titles(Some("General | gravecord fixture - Discord"));
+        assert_eq!(title, "General | gravecord fixture - Discord");
+        assert_eq!(sanitized, "General  gravecord fixture  Discord");
         assert_eq!(source_color(&sanitized), 0xf1c40f);
     }
 

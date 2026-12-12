@@ -4610,12 +4610,36 @@ pub(crate) const DEFS: &[Def] = &[
     Def {
         id: "EquibopStreamFixes",
         name: "EquibopStreamFixes",
-        description: "Adjust encoder bitrate and keyframe timing within the stream's approved settings.",
+        description: "Tries to fix stream quality on Equibop by patching Discord's encoder and quality restrictions.",
         origin: Origin::Equicord,
         source: "src/equicordplugins/equibopStreamFixes.equibop/index.tsx",
         authors: &["creations"],
         default_on: false,
         settings: &[
+            Setting {
+                key: "unlockQualityOptions",
+                label: "Unlock Quality Options",
+                description: "Unlock stream quality options regardless of Nitro status",
+                kind: Kind::Switch { default: true },
+            },
+            Setting {
+                key: "removeResolutionCap",
+                label: "Remove Resolution Cap",
+                description: "Allow resolutions above 720p at 60fps",
+                kind: Kind::Switch { default: true },
+            },
+            Setting {
+                key: "forceEncoderSettings",
+                label: "Force Encoder Settings",
+                description: "Force encoder to use configured resolution/fps",
+                kind: Kind::Switch { default: true },
+            },
+            Setting {
+                key: "preventDownscale",
+                label: "Prevent Downscale",
+                description: "Prevent Discord from downscaling stream resolution",
+                kind: Kind::Switch { default: true },
+            },
             Setting {
                 key: "keyframeInterval",
                 label: "Keyframe Interval (ms)",
@@ -4637,6 +4661,12 @@ pub(crate) const DEFS: &[Def] = &[
                     max: 20000.,
                     step: 50.,
                 },
+            },
+            Setting {
+                key: "raiseBitrateCaps",
+                label: "Raise Bitrate Caps",
+                description: "Raise default desktop bitrate caps (600kbps target -> 10Mbps, 3.5Mbps max -> 40Mbps)",
+                kind: Kind::Switch { default: true },
             },
             Setting {
                 key: "preventFramerateReduction",
@@ -6901,7 +6931,7 @@ pub(crate) const DEFS: &[Def] = &[
     Def {
         id: "LimitlessScreenshare",
         name: "LimitlessScreenshare",
-        description: "Customize the screenshare quality controls for options available to your account.",
+        description: "Adds a slider for screenshare resolution and fps.",
         origin: Origin::Equicord,
         source: "src/equicordplugins/limitlessScreenshare/index.tsx",
         authors: &["KawaiianPizza"],
