@@ -2,7 +2,7 @@
 //! Upload Logs, and the Privacy tab with the call's code) and the noise suppression popout (`TL` in module 596339).
 //! Measured in `design/dom/popouts/voice-panel-ping-darker-cozy.json` and `voice-panel-krisp-darker-cozy.json`.
 //!
-//! The official noise popout names Krisp. gravecord does not run Krisp: the same popout names what runs,
+//! The official noise popout names Krisp. rustycord does not run Krisp: the same popout names what runs,
 //! DeepFilterNet.
 
 mod ping_graph;
@@ -359,6 +359,7 @@ pub(crate) enum Popout {
     Connection(Tab),
     Noise,
     Soundboard,
+    Stream,
 }
 
 #[derive(Default)]
@@ -382,6 +383,7 @@ fn same_kind(a: Popout, b: Popout) -> bool {
         (Popout::Connection(_), Popout::Connection(_))
             | (Popout::Noise, Popout::Noise)
             | (Popout::Soundboard, Popout::Soundboard)
+            | (Popout::Stream, Popout::Stream)
     )
 }
 
@@ -402,6 +404,9 @@ impl Root {
 
     pub(super) fn close_panel_popout(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = self.panel.popout.take() {
+            if open == Popout::Stream {
+                self.vv.quality_open = false;
+            }
             self.panel.closed_at = Some((open, Instant::now()));
             self.panel.ping_hover_x = None;
             cx.notify();
@@ -445,6 +450,20 @@ impl Root {
             Popout::Connection(tab) => self.connection_popout(tab, window, cx),
             Popout::Noise => self.noise_popout(window, cx),
             Popout::Soundboard => return self.soundboard_picker(window, cx),
+            Popout::Stream => {
+                if self.own_stream().is_none() {
+                    return None;
+                }
+                return Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .children(
+                            self.share_menu(super::stream_menus::ShareSurface::VoicePanel, cx),
+                        )
+                        .into_any_element(),
+                );
+            }
         };
         Some(deferred(body).with_priority(3).into_any_element())
     }
@@ -1393,8 +1412,19 @@ impl Root {
         }
     }
 
-    /// Share Your Screen, panel and bar: the Go Live picker; while our stream runs the click stops it (`Tv` of module
-    /// 596339).
+    pub(super) fn panel_screen_clicked(&mut self, cx: &mut Context<Self>) {
+        if self.own_stream().is_none() {
+            self.open_go_live(cx);
+            return;
+        }
+        self.clear_tip();
+        self.vv.quality_open = false;
+        if self.vv.menu == Some(super::voice_view::Menu::Share) {
+            self.vv.menu = None;
+        }
+        self.toggle_panel_popout(Popout::Stream, cx);
+    }
+
     pub(super) fn voice_screen_clicked(&mut self, cx: &mut Context<Self>) {
         if self.own_stream().is_some() {
             self.stream_stop(cx);
@@ -1824,6 +1854,8 @@ mod tests {
             Popout::Connection(Tab::Privacy)
         ));
         assert!(!same_kind(Popout::Noise, Popout::Connection(Tab::Privacy)));
+        assert!(same_kind(Popout::Stream, Popout::Stream));
+        assert!(!same_kind(Popout::Stream, Popout::Noise));
     }
 
     #[test]

@@ -1,16 +1,8 @@
-//! LimitlessScreenshare (Equicord `src/equicordplugins/limitlessScreenshare`, GPL-3.0-or-later): every Go Live
-//! resolution and frame rate open whatever the account is (`canStreamWithSettings` answers yes: no Nitro wheels, no
-//! upsell, the Gaming and Screenshare presets at their top pairs), and in the Go Live picker's Screen Resolution and
-//! Frame Rate menus and the running stream's Stream Quality menu a slider (3p to Max Resolution in 1p or 10p steps,
-//! 1 to Max FPS) above the plugin's own preset lists. A choice off the official table is sent as it is: the capture
-//! is scaled to that height and the encoder runs at that rate. The slider moves a running stream at most once a
-//! second (`COOLDOWN_MS`). Not part of the pinned client.
-
 use super::super::Root;
-use super::super::go_live::{Prefs, Preset as Mode};
+use super::super::go_live::{Account, Prefs, Preset as Mode, can_stream};
 use crate::editor::{Editor, EditorEvent};
 use crate::plugins::limitless_screenshare::{self as rules, Presets, Throttle};
-use dc_media::screen::{Resolution, Settings, Source};
+use dc_media::screen::{FRAME_RATES, Resolution};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, div,
     prelude::*, px,
@@ -48,25 +40,6 @@ fn round() -> bool {
 /// A height of the lists or the slider as the picker's resolution: the official ones as themselves, 0 as Source.
 fn resolution_of(height: u32) -> Resolution {
     Resolution::from_height(height).unwrap_or(Resolution::Custom(height))
-}
-
-/// `canStreamWithSettings` answers yes.
-pub(in crate::ui) fn limitless_unlocked() -> bool {
-    on()
-}
-
-/// The capture settings for any pair the encoder takes, while the plugin is on.
-pub(in crate::ui) fn limitless_settings(
-    source: &Source,
-    resolution: Resolution,
-    fps: u32,
-    audio: bool,
-) -> Option<Settings> {
-    if !on() {
-        return None;
-    }
-    crate::plugins::note(ID);
-    Settings::unlocked(source, resolution, fps, true, audio)
 }
 
 /// A stored height off the official table, read back while the plugin is on.
@@ -111,6 +84,33 @@ pub(in crate::ui) fn limitless_tile_slider(resolution: bool) -> Option<(&'static
             ("limitless-fps", "Frame Rate".to_owned())
         }
     })
+}
+
+fn nearest_allowed(
+    prefs: &Prefs,
+    account: Account,
+    resolution: bool,
+    value: u32,
+) -> Option<(Resolution, u32)> {
+    if resolution {
+        [
+            Resolution::P480,
+            Resolution::P720,
+            Resolution::P1080,
+            Resolution::P1440,
+        ]
+        .into_iter()
+        .filter(|candidate| can_stream(account, prefs.preset, *candidate, prefs.fps))
+        .min_by_key(|candidate| candidate.height().abs_diff(value))
+        .map(|candidate| (candidate, prefs.fps))
+    } else {
+        FRAME_RATES
+            .iter()
+            .copied()
+            .filter(|candidate| can_stream(account, prefs.preset, prefs.resolution, *candidate))
+            .min_by_key(|candidate| candidate.abs_diff(value))
+            .map(|candidate| (prefs.resolution, candidate))
+    }
 }
 
 /// The slider's range and value in its own units, the step and the text of a value.
@@ -166,12 +166,13 @@ impl Root {
                 palette: super::super::menu_slider::ThemePalette::Default,
                 format,
                 on_change: std::rc::Rc::new(move |this, value, cx| {
-                    if let Some(state) = this.go_live.as_mut() {
-                        if resolution {
-                            state.prefs.resolution = resolution_of(value * step);
-                        } else {
-                            state.prefs.fps = value * step;
-                        }
+                    let account = this.stream_account();
+                    if let Some(state) = this.go_live.as_mut()
+                        && let Some((height, rate)) =
+                            nearest_allowed(&state.prefs, account, resolution, value * step)
+                    {
+                        state.prefs.resolution = height;
+                        state.prefs.fps = rate;
                     }
                     cx.notify();
                 }),
@@ -266,15 +267,21 @@ impl Root {
             return;
         };
         LAST_MOVE.with(|last| last.set(Some(Instant::now())));
-        if resolution {
-            self.limitless_stream_choice(Some(value), None, cx);
-        } else {
-            self.limitless_stream_choice(None, Some(value), cx);
+        if !on() {
+            return;
+        }
+        let prefs = Prefs::load();
+        let choices = Prefs {
+            preset: Mode::Custom,
+            ..prefs
+        };
+        if let Some((resolution, fps)) =
+            nearest_allowed(&choices, self.stream_account(), resolution, value)
+        {
+            self.apply_limitless_quality(prefs, resolution, fps, cx);
         }
     }
 
-    /// A Stream Quality choice while the plugin is on: the running stream restarts at that resolution or rate,
-    /// whatever the account (`changeStream(value)`). False when the plugin is off and the pinned rules decide.
     pub(in crate::ui) fn limitless_tile_choice(
         &mut self,
         resolution: Option<u32>,
@@ -284,26 +291,33 @@ impl Root {
         if !on() {
             return false;
         }
-        self.limitless_stream_choice(resolution, fps, cx);
+        let prefs = Prefs::load();
+        let resolution = resolution.map_or(prefs.resolution, resolution_of);
+        let fps = fps.unwrap_or(prefs.fps);
+        if !can_stream(self.stream_account(), Mode::Custom, resolution, fps) {
+            return false;
+        }
+        self.apply_limitless_quality(prefs, resolution, fps, cx);
         true
     }
 
-    fn limitless_stream_choice(
+    fn apply_limitless_quality(
         &mut self,
-        resolution: Option<u32>,
-        fps: Option<u32>,
+        prefs: Prefs,
+        resolution: Resolution,
+        fps: u32,
         cx: &mut Context<Self>,
     ) {
-        crate::plugins::note(ID);
-        let mut prefs = Prefs::load();
-        prefs.preset = Mode::Custom;
-        if let Some(height) = resolution {
-            prefs.resolution = resolution_of(height);
+        let next = Prefs {
+            preset: Mode::Custom,
+            resolution,
+            fps,
+            ..prefs
+        };
+        if next != prefs {
+            crate::plugins::note(ID);
+            self.restart_stream_with(next, cx);
         }
-        if let Some(fps) = fps {
-            prefs.fps = fps;
-        }
-        self.restart_stream_with(prefs, cx);
     }
 
     /// The add box of a list (`TextInput type="number"`): digits only, Enter adds.

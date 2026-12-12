@@ -11,6 +11,8 @@
 
 use super::go_live::{self, Prefs, Tint};
 use super::motion::{PopKind, PopSide, Popout as _};
+use super::voice_panel::Popout as VoicePopout;
+use super::voice_view::Menu;
 use super::{Root, color};
 use dc_media::screen::Resolution;
 use dc_tokens::Theme;
@@ -28,6 +30,12 @@ const SHARE_PANEL: &str = "voice-share-menu";
 const SHARE_ORIGIN: &str = "voice-share-origin";
 const QUALITY_PANEL: &str = "voice-quality-menu";
 const QUALITY_ROW: &str = "vmenu-stream-quality";
+
+#[derive(Clone, Copy)]
+pub(super) enum ShareSurface {
+    CallBar,
+    VoicePanel,
+}
 
 /// `midnight`: the call container carries `theme-midnight`, whatever the app's own theme is.
 fn mid(name: &str) -> gpui::Rgba {
@@ -119,10 +127,53 @@ impl Root {
         inside(SHARE_PANEL) || (self.vv.quality_open && inside(QUALITY_PANEL))
     }
 
+    pub(super) fn toggle_call_stream_menu(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        if self.panel.popout == Some(VoicePopout::Stream) {
+            self.close_panel_popout(cx);
+        }
+        self.vv.quality_open = false;
+        self.toggle_bar_menu(key, Menu::Share, cx);
+    }
+
+    pub(super) fn close_stream_controls(&mut self, cx: &mut Context<Self>) {
+        if self.panel.popout == Some(VoicePopout::Stream) || self.vv.menu == Some(Menu::Share) {
+            self.close_share_menu(cx);
+        }
+    }
+
     fn close_share_menu(&mut self, cx: &mut Context<Self>) {
-        self.vv.menu = None;
+        if self.panel.popout == Some(VoicePopout::Stream) {
+            self.close_panel_popout(cx);
+        } else {
+            self.vv.menu = None;
+        }
         self.vv.quality_open = false;
         cx.notify();
+    }
+
+    fn close_share_menu_on_outside(
+        &mut self,
+        surface: ShareSurface,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inside_share_menus(event.position) {
+            return;
+        }
+        match surface {
+            ShareSurface::CallBar => {
+                self.vv.quality_open = false;
+                self.close_call_popup(event, cx);
+            }
+            ShareSurface::VoicePanel => {
+                if self.press_outside(super::keyboard::Layer::VoicePanelPopout, cx)
+                    && event.button != gpui::MouseButton::Right
+                    && self.vv.bar_press.get() != Some(event.position)
+                {
+                    cx.stop_propagation();
+                }
+            }
+        }
     }
 
     /// Applies a Stream Quality choice: the store takes Custom with the pair (`setGoLiveSource` with
@@ -162,10 +213,16 @@ impl Root {
         cx.notify();
     }
 
-    /// The Share button's chevron menu.
-    pub(super) fn share_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn share_menu(
+        &self,
+        surface: ShareSurface,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let prefs = Prefs::load();
-        let tint: Tint = mid;
+        let tint: Tint = match surface {
+            ShareSurface::CallBar => mid,
+            ShareSurface::VoicePanel => color,
+        };
         // Hovering a row without a submenu closes the open one, as the official menu's focus moves.
         fn leave_submenu(
             cx: &mut Context<Root>,
@@ -231,8 +288,29 @@ impl Root {
             .into_any_element(),
         ];
         let height = 36. * rows.len() as f32 + 18.;
-        let Some((left, top)) = self.menu_at("call-screen-group", 640., height) else {
-            return Vec::new();
+        let (left, top, width) = match surface {
+            ShareSurface::CallBar => {
+                let Some((left, top)) = self.menu_at("call-screen-group", 640., height) else {
+                    return Vec::new();
+                };
+                (left, top, 640.)
+            }
+            ShareSurface::VoicePanel => {
+                let Some(anchor) = self.tip_anchors.borrow().get("voice-screen").copied() else {
+                    return Vec::new();
+                };
+                let width = 252.;
+                let rightmost = (self.viewport.0 - width - 8.).max(8.);
+                let left = (f32::from(anchor.center().x) - width / 2.).clamp(8., rightmost);
+                let top = super::audio_menu::popout_top(
+                    f32::from(anchor.top()),
+                    f32::from(anchor.bottom()),
+                    height,
+                    8.,
+                    self.viewport.1,
+                );
+                (left, top, width)
+            }
         };
         let mut out = vec![
             deferred(
@@ -240,7 +318,7 @@ impl Root {
                     .absolute()
                     .left(px(left))
                     .top(px(top))
-                    .w(px(640.))
+                    .w(px(width))
                     .flex()
                     .justify_center()
                     .child(self.anchor_probe(SHARE_ORIGIN))
@@ -250,14 +328,14 @@ impl Root {
                         go_live::menu_frame(SHARE_PANEL, tint)
                             .min_w(px(WIDTH))
                             .max_w(px(320.))
+                            .when(matches!(surface, ShareSurface::VoicePanel), |menu| {
+                                menu.w(px(width))
+                            })
                             .child(self.anchor_probe(SHARE_PANEL))
                             .popout(SHARE_PANEL, PopKind::Fade, PopSide::Top)
                             .on_mouse_down_out(cx.listener(
-                                |this, event: &MouseDownEvent, _, cx| {
-                                    if !this.inside_share_menus(event.position) {
-                                        this.vv.quality_open = false;
-                                        this.close_call_popup(event, cx);
-                                    }
+                                move |this, event: &MouseDownEvent, _, cx| {
+                                    this.close_share_menu_on_outside(surface, event, cx);
                                 },
                             ))
                             .children(rows),
@@ -275,8 +353,11 @@ impl Root {
                 .borrow()
                 .get(SHARE_ORIGIN)
                 .map(|panel| (f32::from(panel.left()) - left, f32::from(panel.top()) - top))
-                .unwrap_or_else(|| self.call_origin());
-            out.push(self.quality_submenu(row, origin, cx));
+                .unwrap_or_else(|| match surface {
+                    ShareSurface::CallBar => self.call_origin(),
+                    ShareSurface::VoicePanel => (0., 0.),
+                });
+            out.push(self.quality_submenu(surface, tint, row, origin, cx));
         }
         out
     }
@@ -431,11 +512,12 @@ impl Root {
     /// right, nudged 8px inside the window. `origin` is where the call view starts in the window.
     fn quality_submenu(
         &self,
+        surface: ShareSurface,
+        tint: Tint,
         row: gpui::Bounds<Pixels>,
         origin: (f32, f32),
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tint: Tint = mid;
         let rows = self.stream_quality_rows(tint, cx);
         let height = 2. + 16. + rows.iter().map(|(_, height)| height).sum::<f32>();
         let (viewport_width, viewport_height) = self.viewport;
@@ -457,11 +539,8 @@ impl Root {
                     go_live::menu_frame(QUALITY_PANEL, tint)
                         .w(px(SUBMENU_WIDTH))
                         .child(self.anchor_probe(QUALITY_PANEL))
-                        .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            if !this.inside_share_menus(event.position) {
-                                this.vv.quality_open = false;
-                                this.close_call_popup(event, cx);
-                            }
+                        .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.close_share_menu_on_outside(surface, event, cx);
                         }))
                         .children(rows.into_iter().map(|(row, _)| row)),
                 ),
@@ -605,7 +684,6 @@ mod tests {
         Account {
             premium: Some(premium),
             guild_tier: None,
-            stream_quality_bypass: false,
         }
     }
 
@@ -682,12 +760,10 @@ mod tests {
         let boosted_t2 = go_live::Account {
             premium: Some(0),
             guild_tier: Some(2),
-            stream_quality_bypass: false,
         };
         let boosted_t3 = go_live::Account {
             premium: Some(0),
             guild_tier: Some(3),
-            stream_quality_bypass: false,
         };
 
         assert!(!frame_rate_shows_premium(&gaming, free, 30));

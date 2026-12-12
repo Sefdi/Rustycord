@@ -43,8 +43,8 @@ pub(in crate::ui) mod dearrow;
 pub(in crate::ui) mod declutter;
 pub(in crate::ui) mod decode_base64;
 pub(in crate::ui) mod discord_dev_banner;
-pub(in crate::ui) mod drag_favorite_emotes;
 pub(in crate::ui) mod draft_navigator;
+pub(in crate::ui) mod drag_favorite_emotes;
 pub(in crate::ui) mod dragify;
 pub(in crate::ui) mod duplicate_category;
 pub(in crate::ui) mod equi_tweaks;
@@ -212,13 +212,11 @@ mod download_all;
 mod equibop_stream_fixes;
 pub(in crate::ui) mod friend_tags;
 pub(in crate::ui) mod friendship_ranks;
-pub(in crate::ui) use equibop_stream_fixes::{equibop_can_stream, equibop_screen_settings};
+pub(in crate::ui) use equibop_stream_fixes::equibop_screen_settings;
 mod experiments;
 pub(in crate::ui) use experiments::experiments_on;
 mod expression_manager;
-mod fake_nitro;
 pub(crate) use expression_manager::sticker_url as expression_sticker_url;
-pub(in crate::ui) use fake_nitro::fake_nitro_stream_quality;
 mod fix_youtube_embeds;
 pub(in crate::ui) use fix_youtube_embeds::{
     VideoDescription, toggle_video_description, video_description, youtube_embed_policy,
@@ -251,8 +249,8 @@ mod keyword_notify;
 pub(in crate::ui) use keyword_notify::TAB_LABEL as KEYWORD_TAB_LABEL;
 mod limitless_screenshare;
 pub(in crate::ui) use limitless_screenshare::{
-    limitless_fpss, limitless_resolutions, limitless_settings, limitless_stored_fps,
-    limitless_stored_resolution, limitless_tile_slider, limitless_unlocked,
+    limitless_fpss, limitless_resolutions, limitless_stored_fps, limitless_stored_resolution,
+    limitless_tile_slider,
 };
 mod member_count;
 mod message_clicks;
@@ -1773,14 +1771,6 @@ mod tests {
             assert!(more_user_tags::read(&state).is_none());
             assert!(!more_user_tags::hides_bot_tag_in(&state));
             assert_eq!(more_user_tags::app_tag_text_in(&state), "APP");
-            assert_eq!(
-                equibop_stream_fixes::equibop_can_stream_in(
-                    &state,
-                    dc_media::screen::Resolution::P1440,
-                    60
-                ),
-                None
-            );
             assert!(instant_screenshare::read(&state).is_none());
             assert!(!instant_screenshare::keybind_on_in(&state));
             assert_eq!(screen_recorder::plus_label_in(&state, false), None);

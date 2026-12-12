@@ -1174,9 +1174,9 @@ impl Root {
         if self.others_present() && !with_others {
             return "refused: someone else is in the channel";
         }
-        // `GRAVECORD_SYNTH_STREAM=<width>x<height>@<fps>:<seconds>` (a live measurement in the fixture channel): the same
+        // `RUSTYCORD_SYNTH_STREAM=<width>x<height>@<fps>:<seconds>` (a live measurement in the fixture channel): the same
         // pattern at a real share's size and rate, for that long.
-        let asked = std::env::var("GRAVECORD_SYNTH_STREAM")
+        let asked = std::env::var("RUSTYCORD_SYNTH_STREAM")
             .ok()
             .and_then(|text| synthetic_spec(&text));
         let (width, height, fps, bitrate) = match asked {
@@ -1283,6 +1283,7 @@ impl Root {
 
     /// Ends the stream we send, if any (op 19 and the connection).
     pub(crate) fn stream_stop(&mut self, cx: &mut Context<Self>) {
+        self.close_stream_controls(cx);
         self.video.pending_restart = None;
         let own: Vec<StreamKey> = self
             .video
@@ -1866,6 +1867,7 @@ impl Root {
                 let focused =
                     self.vv.focus.tile == Some((key.owner(), super::video_tiles::TileKind::Stream));
                 if live.last.role == Role::Send {
+                    self.close_stream_controls(cx);
                     self.streamer_mode_on_stream(false);
                     self.video.pending_restart = None;
                     if focused {

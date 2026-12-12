@@ -3531,27 +3531,34 @@ impl Root {
                             .flex()
                             .gap(px(1.))
                             .child(self.anchor_probe("call-screen-group"))
-                            .child(
-                                self.with_tip(
+                            .child({
+                                let open = self.vv.menu == Some(Menu::Share);
+                                self.bar_tip(
                                     "call-screen-tip",
-                                    Tip::text(dc_intl::tr("Stop Streaming"), Side::Top),
+                                    Tip::text(dc_intl::tr("Stream Settings"), Side::Top),
                                     // Module 958449: `useScreenshareLottie(streamActive ? "disable" : "enable")`.
-                                    animated(
+                                    self.bar_opener(
+                                        animated(
+                                            "call-screen",
+                                            &screen_id,
+                                            Anim::ScreenShare,
+                                            Some("disable"),
+                                            "--green-300",
+                                        ),
                                         "call-screen",
-                                        &screen_id,
-                                        Anim::ScreenShare,
-                                        Some("disable"),
-                                        "--green-300",
+                                        open,
+                                        cx,
                                     )
                                     .on_hover(lottie_hover(screen_id.clone(), cx))
                                     .rounded_l(px(8.))
                                     .bg(active_fill)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.voice_screen_clicked(cx)),
-                                    ),
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_call_stream_menu("call-screen", cx);
+                                    })),
+                                    open,
                                     cx,
-                                ),
-                            )
+                                )
+                            })
                             .child({
                                 let open = self.vv.menu == Some(Menu::Share);
                                 self.bar_tip(
@@ -3564,16 +3571,9 @@ impl Root {
                                         cx,
                                     )
                                     .bg(active_fill)
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.vv.quality_open = false;
-                                            this.toggle_bar_menu(
-                                                "call-screen-chevron",
-                                                Menu::Share,
-                                                cx,
-                                            );
-                                        },
-                                    )),
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_call_stream_menu("call-screen-chevron", cx);
+                                    })),
                                     open,
                                     cx,
                                 )
@@ -3591,7 +3591,7 @@ impl Root {
                                 "--white",
                             )
                             .on_hover(lottie_hover(screen_id.clone(), cx))
-                            .on_click(cx.listener(|this, _, _, cx| this.voice_screen_clicked(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.open_go_live(cx))),
                             cx,
                         )
                         .into_any_element()
@@ -4418,7 +4418,7 @@ impl Root {
             }
             Menu::Tile(..) => self.tile_menu_layer(cx).into_iter().collect(),
             Menu::Camera => self.camera_menu(cx),
-            Menu::Share => self.share_menu(cx),
+            Menu::Share => self.share_menu(super::stream_menus::ShareSurface::CallBar, cx),
             Menu::Watched => self.watched_menu(cx),
             Menu::ExitOptions => self.exit_options_menu(cx),
             Menu::Stream(..) => self.tile_menu_layer(cx).into_iter().collect(),

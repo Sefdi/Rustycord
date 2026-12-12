@@ -818,12 +818,11 @@ fn theme_from(value: u8) -> Theme {
 const PANEL_WIDTH: f32 = 298.;
 
 impl Root {
-    /// A colour tile or "Preview Theme": Nitro applies and saves the theme, any other account previews it.
     pub(super) fn pick_client_theme(&mut self, name: &'static str, cx: &mut Context<Self>) {
         let Some(index) = SWATCHES.iter().position(|swatch| swatch.name == name) else {
             return;
         };
-        if self.premium() == dc_state::premium::PremiumType::None {
+        if self.theme_premium() == dc_state::premium::PremiumType::None || self.local_theme_active() {
             self.enter_theme_preview(index, cx);
             return;
         }
@@ -892,6 +891,32 @@ impl Root {
             theme,
             preset: Some(id),
         });
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    fn apply_preview_theme(&mut self, cx: &mut Context<Self>) {
+        if !previewing() || editing() {
+            return;
+        }
+        let Some(swatch) = ACTIVE
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .and_then(|index| SWATCHES.get(index))
+        else {
+            return;
+        };
+        let Some(preset) = preset_id(swatch.name) else {
+            return;
+        };
+        self.apply_local_theme(
+            super::theme_state::Pick {
+                theme: super::theme_state::proto_of(base_of(swatch)),
+                preset: Some(preset),
+            },
+            None,
+        );
+        PREVIEW.store(false, Ordering::Relaxed);
         cx.refresh_windows();
         cx.notify();
     }
@@ -1038,11 +1063,6 @@ impl Root {
             )
             .into_any_element();
         let tiles: Vec<AnyElement> = std::iter::once(custom).chain(tiles).collect();
-        let on_unlock = if matches!(theme(), Theme::Light) {
-            "--control-primary-text-default"
-        } else {
-            "--black"
-        };
         let text = |size: f32, weight: f32, tint: &'static str| {
             div()
                 .text_size(px(size))
@@ -1158,19 +1178,7 @@ impl Root {
                         .pl(px(34.))
                         .pr(px(18.))
                         .pt(px(16.))
-                        .child(
-                            text(16., 600., "--text-strong")
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(dc_intl::tr("Color Themes"))
-                                .child(mask_icon("nitro_wheel", 16., "--text-strong")),
-                        )
-                        .child(
-                            text(14., 400., "--text-default")
-                                .pt(px(8.))
-                                .child("Get Nitro and make Discord yours with unique colors."),
-                        ),
+                        .child(text(16., 600., "--text-strong").child(dc_intl::tr("Color Themes"))),
                 )
                 .child(
                     div()
@@ -1198,47 +1206,22 @@ impl Root {
                         .gap(px(12.))
                         .child(
                             div()
+                                .id("theme-preview-apply-local")
+                                .h(px(40.))
+                                .rounded(px(8.))
+                                .bg(color("--control-primary-background-default"))
                                 .flex()
-                                .gap(px(8.))
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.apply_preview_theme(cx)))
                                 .child(
-                                    div()
-                                        .size(px(40.))
-                                        .rounded(px(8.))
-                                        .bg(color("--control-secondary-background-default"))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(mask_icon("golive_heart", 20., "--icon-default")),
-                                )
-                                .child(
-                                    div()
-                                        .id("theme-preview-unlock")
-                                        .flex_1()
-                                        .h(px(40.))
-                                        .rounded(px(8.))
-                                        .bg(if matches!(theme(), Theme::Light) {
-                                            color("--control-primary-background-default")
+                                    text(16., 600., "--control-primary-text-default")
+                                        .child(if dc_intl::locale() == "ru" {
+                                            "Применить здесь"
                                         } else {
-                                            color("--white")
-                                        })
-                                        .shadow(Self::nitro_glow())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(8.))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.exit_theme_preview(cx);
-                                                this.open_purchase(false, cx);
-                                            }),
-                                        )
-                                        .child(mask_icon("nitro_wheel", 20., on_unlock))
-                                        .child(
-                                            text(16., 600., on_unlock)
-                                                .child(dc_intl::tr("Unlock with Nitro")),
-                                        ),
+                                            "Apply on this device"
+                                        }),
                                 ),
                         )
                         .child(

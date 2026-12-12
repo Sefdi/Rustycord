@@ -5,14 +5,18 @@
 #![allow(unsafe_code)]
 
 use super::SourceId;
+use super::desktop_duplication::{DesktopDuplication, DesktopStartError};
+use super::desktop_gdi::DesktopGdi;
 use crate::{Error, Result};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
+    mpsc,
 };
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::{
-    Foundation::TypedEventHandler,
+    Foundation::{Metadata::ApiInformation, TypedEventHandler},
     Graphics::{
         Capture::{
             Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
@@ -43,7 +47,7 @@ use windows::{
             DispatchMessageW, IsWindow, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
         },
     },
-    core::{IInspectable, Interface},
+    core::{HSTRING, IInspectable, Interface},
 };
 
 const FRAME_POOL_LIMIT: usize = 2;
@@ -77,14 +81,14 @@ fn drain_latest<T>(mut next: impl FnMut() -> Option<T>) -> Option<T> {
     Some(latest)
 }
 
-struct BufferPool(Mutex<Vec<Vec<u8>>>);
+pub(super) struct BufferPool(Mutex<Vec<Vec<u8>>>);
 
 impl BufferPool {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self(Mutex::new(Vec::with_capacity(FRAME_POOL_LIMIT))))
     }
 
-    fn take(&self, needed: usize) -> Vec<u8> {
+    pub(super) fn take(&self, needed: usize) -> Vec<u8> {
         let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut buf = if let Some(index) = pool.iter().position(|b| b.capacity() >= needed) {
             pool.swap_remove(index)
@@ -98,7 +102,7 @@ impl BufferPool {
         buf
     }
 
-    fn put(&self, mut buf: Vec<u8>) {
+    pub(super) fn put(&self, mut buf: Vec<u8>) {
         if buf.capacity() == 0 {
             return;
         }
@@ -118,7 +122,7 @@ pub(crate) struct Frame {
     /// When the system handed the picture over, before the read-back: its RTP timestamp, so the encode time does not
     /// jitter the viewers' playout.
     pub at: Instant,
-    pool: Option<Arc<BufferPool>>,
+    pub(super) pool: Option<Arc<BufferPool>>,
 }
 
 impl Drop for Frame {
@@ -221,7 +225,278 @@ pub(crate) fn stale_step(since_fresh: Duration, taken: u32) -> Option<Stale> {
 
 type SharedReader = Arc<Mutex<Locked<(Reader, Box<dyn FnMut(Frame) + Send>)>>>;
 
-pub(crate) struct Capture {
+fn desktop_duplication_source(
+    source: SourceId,
+    cursor: bool,
+    supports_borderless: Option<bool>,
+) -> Option<u64> {
+    match source {
+        SourceId::Display(monitor) if cursor && supports_borderless == Some(false) => Some(monitor),
+        _ => None,
+    }
+}
+
+pub(crate) struct Capture(ActiveCapture);
+
+enum ActiveCapture {
+    Graphics(GraphicsCapture),
+    Desktop(DesktopCapture),
+}
+
+impl Capture {
+    pub(crate) fn start(
+        source: SourceId,
+        cursor: bool,
+        fps: u32,
+        cancel: &AtomicBool,
+        want: impl Fn() -> bool + Send + Sync + 'static,
+        deliver: impl FnMut(Frame) + Send + 'static,
+        on_closed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::unavailable("Screen sharing was cancelled"));
+        }
+        unsafe {
+            static MTA: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            MTA.get_or_init(|| {
+                let _ = CoIncrementMTAUsage();
+            });
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        let supports_borderless = ApiInformation::IsPropertyPresent(
+            &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"),
+            &HSTRING::from("IsBorderRequired"),
+        )
+        .ok();
+        if let Some(monitor) = desktop_duplication_source(source, cursor, supports_borderless) {
+            match DesktopDuplication::new(monitor) {
+                Ok(capture) => {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(Error::unavailable("Screen sharing was cancelled"));
+                    }
+                    let capture =
+                        DesktopCapture::start(monitor, capture, want, deliver, on_closed)?;
+                    tracing::debug!("screen share uses DXGI Desktop Duplication");
+                    return Ok(Self(ActiveCapture::Desktop(capture)));
+                }
+                Err(DesktopStartError::Unsupported(error)) => {
+                    tracing::debug!(%error, "DXGI rejected the selected display, trying GDI");
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(Error::unavailable("Screen sharing was cancelled"));
+                    }
+                    match DesktopCapture::prepare_gdi(monitor, fps) {
+                        Ok((activate, capture)) => {
+                            if cancel.load(Ordering::Acquire) {
+                                drop(activate);
+                                return Err(Error::unavailable("Screen sharing was cancelled"));
+                            }
+                            activate
+                                .send(GdiCallbacks {
+                                    want: Box::new(want),
+                                    deliver: Box::new(deliver),
+                                    on_closed: Box::new(on_closed),
+                                })
+                                .map_err(|_| {
+                                    Error::unavailable("The GDI capture worker stopped")
+                                })?;
+                            tracing::debug!("screen share uses GDI desktop capture");
+                            return Ok(Self(ActiveCapture::Desktop(capture)));
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "GDI desktop capture unavailable, using Windows Graphics Capture");
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "desktop duplication unavailable, using Windows Graphics Capture");
+                }
+            }
+        }
+        GraphicsCapture::start(source, cursor, fps, cancel, want, deliver, on_closed)
+            .map(|capture| Self(ActiveCapture::Graphics(capture)))
+    }
+
+    pub(crate) fn pump_events(&self) {
+        if let ActiveCapture::Graphics(capture) = &self.0 {
+            capture.pump_events();
+        }
+    }
+
+    pub(crate) fn is_source_alive(&self) -> bool {
+        match &self.0 {
+            ActiveCapture::Graphics(capture) => capture.is_source_alive(),
+            ActiveCapture::Desktop(capture) => capture.is_running(),
+        }
+    }
+
+    pub(crate) fn refresh(&self, step: Stale) -> bool {
+        match &self.0 {
+            ActiveCapture::Graphics(capture) => capture.refresh(step),
+            ActiveCapture::Desktop(capture) => capture.is_running(),
+        }
+    }
+}
+
+struct DesktopCapture {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct GdiCallbacks {
+    want: Box<dyn Fn() -> bool + Send>,
+    deliver: Box<dyn FnMut(Frame) + Send>,
+    on_closed: Box<dyn Fn() + Send>,
+}
+
+impl DesktopCapture {
+    fn start(
+        monitor: u64,
+        mut capture: DesktopDuplication,
+        want: impl Fn() -> bool + Send + 'static,
+        mut deliver: impl FnMut(Frame) + Send + 'static,
+        on_closed: impl Fn() + Send + 'static,
+    ) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name("dc-media-desktop-duplication".into())
+            .spawn(move || {
+                let _unthrottled = crate::throttle::Guard::acquire();
+                let mut recovering = false;
+                while !stopped.load(Ordering::Acquire) {
+                    match capture.capture(&want) {
+                        Ok(Some(frame)) => {
+                            recovering = false;
+                            if !stopped.load(Ordering::Acquire) {
+                                deliver(frame);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            if stopped.load(Ordering::Acquire) {
+                                break;
+                            }
+                            tracing::warn!(%error, "desktop duplication lost the shared monitor");
+                            if recovering {
+                                on_closed();
+                                break;
+                            }
+                            drop(capture);
+                            match DesktopDuplication::new(monitor) {
+                                Ok(restarted) => {
+                                    capture = restarted;
+                                    recovering = true;
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "could not reopen the shared monitor");
+                                    on_closed();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|error| {
+                Error::failed(format!(
+                    "desktop duplication thread could not start: {error}"
+                ))
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn prepare_gdi(monitor: u64, fps: u32) -> Result<(mpsc::SyncSender<GdiCallbacks>, Self)> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let (ready, started) = mpsc::sync_channel(1);
+        let (activate, handlers) = mpsc::sync_channel::<GdiCallbacks>(1);
+        let thread = thread::Builder::new()
+            .name("dc-media-desktop-gdi".into())
+            .spawn(move || {
+                let _unthrottled = crate::throttle::Guard::acquire();
+                let first_capture = DesktopGdi::new(monitor)
+                    .and_then(|mut desktop| desktop.capture().map(|frame| (desktop, frame)));
+                let (mut desktop, first_frame) = match first_capture {
+                    Ok(capture) => capture,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                if ready.send(Ok(())).is_err() {
+                    return;
+                }
+                let Ok(mut callbacks) = handlers.recv() else {
+                    return;
+                };
+                let interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+                if !stopped.load(Ordering::Acquire) && (callbacks.want)() {
+                    (callbacks.deliver)(first_frame);
+                }
+                let mut next_frame = Instant::now() + interval;
+                while !stopped.load(Ordering::Acquire) {
+                    let now = Instant::now();
+                    if now < next_frame {
+                        thread::park_timeout(next_frame - now);
+                        continue;
+                    }
+                    next_frame = (next_frame + interval).max(now);
+                    if !(callbacks.want)() {
+                        continue;
+                    }
+                    match desktop.capture() {
+                        Ok(frame) if !stopped.load(Ordering::Acquire) => (callbacks.deliver)(frame),
+                        Ok(_) => break,
+                        Err(error) => {
+                            tracing::warn!(%error, "GDI lost the shared monitor");
+                            if !stopped.load(Ordering::Acquire) {
+                                (callbacks.on_closed)();
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|error| {
+                Error::failed(format!("GDI capture thread could not start: {error}"))
+            })?;
+        let capture = Self {
+            stop,
+            thread: Some(thread),
+        };
+        match started.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(())) => Ok((activate, capture)),
+            Ok(Err(error)) => Err(error),
+            Err(error) => {
+                drop(activate);
+                Err(Error::unavailable(format!(
+                    "GDI capture did not start: {error}"
+                )))
+            }
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+}
+
+impl Drop for DesktopCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+struct GraphicsCapture {
     pool: Direct3D11CaptureFramePool,
     reader: SharedReader,
     window: Option<u64>,
@@ -235,7 +510,7 @@ pub(crate) struct Capture {
     _unthrottled: crate::throttle::Guard,
 }
 
-impl Capture {
+impl GraphicsCapture {
     /// Starts capturing `source`. `want` is asked before each frame is read back, so a frame the consumer would drop
     /// costs no copy. `deliver` runs on a system thread-pool thread for each frame that was wanted. `cancel` abandons
     /// a pending consent prompt.
@@ -248,17 +523,6 @@ impl Capture {
         deliver: impl FnMut(Frame) + Send + 'static,
         on_closed: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
-        // SAFETY: WinRT activation needs an initialized apartment on this thread; an already-initialized mode is
-        // harmless because only the calls below decide the outcome. The process-wide MTA usage keeps the
-        // multithreaded apartment (and the activation factories cached in it) alive when the last thread that
-        // initialized it exits, which otherwise leaves later captures calling a freed factory.
-        unsafe {
-            static MTA: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-            MTA.get_or_init(|| {
-                let _ = CoIncrementMTAUsage();
-            });
-            let _ = RoInitialize(RO_INIT_MULTITHREADED);
-        }
         // `GraphicsCaptureItem::Closed` is delivered via a DispatcherQueue bound to the creating thread. Creating one
         // here lets WinRT post closure notifications into this thread's message queue (pumped in `pump_events`).
         // SAFETY: plain stack options struct; a thread that already owns a DispatcherQueue returns an error ignored here.
@@ -388,7 +652,7 @@ impl Capture {
     }
 }
 
-impl Capture {
+impl GraphicsCapture {
     /// Drains queued WinRT DispatcherQueue messages on this capture thread so `GraphicsCaptureItem::Closed` fires.
     pub(crate) fn pump_events(&self) {
         if self.dispatcher_queue.is_none() {
@@ -484,7 +748,7 @@ pub(crate) fn window_handle_exists(handle: u64) -> bool {
     unsafe { IsWindow(Some(HWND(handle as usize as _))).as_bool() }
 }
 
-impl Drop for Capture {
+impl Drop for GraphicsCapture {
     fn drop(&mut self) {
         let _ = self.pool.RemoveFrameArrived(self.arrived);
         let _ = self.item.RemoveClosed(self.closed);
@@ -802,6 +1066,30 @@ fn min_update_interval_100ns(fps: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_duplication_is_used_for_whole_monitors_on_older_windows() {
+        assert_eq!(
+            desktop_duplication_source(SourceId::Display(7), true, Some(false)),
+            Some(7)
+        );
+        assert_eq!(
+            desktop_duplication_source(SourceId::Display(7), true, Some(true)),
+            None
+        );
+        assert_eq!(
+            desktop_duplication_source(SourceId::Display(7), true, None),
+            None
+        );
+        assert_eq!(
+            desktop_duplication_source(SourceId::Window(7), true, Some(false)),
+            None
+        );
+        assert_eq!(
+            desktop_duplication_source(SourceId::Display(7), false, Some(false)),
+            None
+        );
+    }
 
     #[test]
     fn min_update_interval_scales_with_target_fps() {

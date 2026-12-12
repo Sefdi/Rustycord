@@ -2040,10 +2040,10 @@ impl Root {
             last_menu: None,
             confirm_delete: None,
             // Open or closed as the last run left it (`channel_sections.rs`). Capture builds:
-            // `GRAVECORD_SHOW_MEMBERS=1` starts with the member list open, so a start's first frames show it.
+            // `RUSTYCORD_SHOW_MEMBERS=1` starts with the member list open, so a start's first frames show it.
             show_members: channel_sections::restored().0
                 || (cfg!(feature = "capture")
-                    && std::env::var("GRAVECORD_SHOW_MEMBERS").as_deref() == Ok("1")),
+                    && std::env::var("RUSTYCORD_SHOW_MEMBERS").as_deref() == Ok("1")),
             member_view: None,
             show_dm_profile: channel_sections::restored().1,
             dm_mutual_servers_open: false,
@@ -3250,7 +3250,11 @@ impl Root {
                 key,
                 event,
             } => self.on_stream_event(generation, key, event, cx),
-            Update::PushToTalk(held) => self.ptt_held_changed(held),
+            Update::PushToTalk(held) => {
+                if self.ptt_held_changed(held) {
+                    cx.notify();
+                }
+            }
             Update::RawMouseButton { code, down } => {
                 if motion::window_active()
                     && self.is_recording_shortcut()
@@ -4007,10 +4011,6 @@ impl Root {
                 }
                 if key.starts_with(live_activity::ACTIVITY_JOIN_PREFIX) {
                     self.activity_join_answered(&key, &body, cx);
-                    return;
-                }
-                if key.starts_with(plugin_hooks::questify::ACTIVITY_RESULT_PREFIX) {
-                    self.questify_on_activity_result(&key, &body, cx);
                     return;
                 }
                 if key.starts_with(quests::FETCH_PREFIX) {
@@ -9978,11 +9978,26 @@ impl Root {
         // Module 993382 draws `useMicrophoneLottie(muted ? "unmute" : "mute")` and
         // `useDeafenLottie(deafened ? "undeafen" : "deafen")` (348858), the hover events on the button.
         let ptt_indicator = self.call.is_some() && self.kb_push_to_talk();
-        let self_speaking = self
-            .stores
-            .current_user
-            .as_ref()
-            .is_some_and(|me| self.speaking.contains(&me.id));
+        let ptt_open = ptt_indicator
+            && self.ptt_down
+            && dc_voice::prefs().processing.push_to_talk_held()
+            && !self.engine_mute()
+            && !self.settings_extra.kb.temp_mute
+            && self.call.as_ref().is_some_and(|call| {
+                call.connected
+                    && self
+                        .stores
+                        .current_user
+                        .as_ref()
+                        .zip(self.stores.voice_states.get(&call.guild))
+                        .is_none_or(|(me, states)| {
+                            !states.iter().any(|state| {
+                                state.user_id == me.id
+                                    && state.channel_id == call.channel
+                                    && (state.mute || state.deaf || state.suppress)
+                            })
+                        })
+            });
         let toggle = |anim: lottie_icon::Anim,
                       state: &'static str,
                       muted: bool,
@@ -10027,7 +10042,7 @@ impl Root {
                             .size(px(8.))
                             .rounded_full()
                             .border_2()
-                            .border_color(color(if self_speaking {
+                            .border_color(color(if ptt_open {
                                 "--status-positive"
                             } else {
                                 "--status-danger"
@@ -16796,7 +16811,7 @@ fn code_lines(language: Option<&str>, text: &str) -> Vec<AnyElement> {
 
 /// Minimize, maximize and close. They sit in the official `systemBar`, above every layer and its scrim.
 fn window_controls() -> AnyElement {
-    // Under the desktop's own title bar its buttons are the window's; gravecord's would only repeat them.
+    // Under the desktop's own title bar its buttons are the window's; rustycord's would only repeat them.
     if !crate::window_frame::own_window_controls() {
         return div().into_any_element();
     }

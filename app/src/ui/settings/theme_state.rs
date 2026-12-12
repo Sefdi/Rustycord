@@ -21,6 +21,7 @@ use super::{Root, color};
 use crate::net::Request;
 use crate::storage;
 use dc_proto::settings::CustomTheme;
+use dc_state::premium::PremiumType;
 use dc_tokens::Theme;
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, SharedString, StatefulInteractiveElement, div,
@@ -86,6 +87,12 @@ fn is_dark(theme: u8) -> bool {
     theme != LIGHT
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalAppearance {
+    pick: Pick,
+    custom: Option<CustomTheme>,
+}
+
 /// What this device remembers about the theme: `useSystemTheme`, the palette of each side
 /// (`ThemeStore.preferences`), the theme each side keeps while "Same as Device Theme" is on
 /// (`syncedClientThemes`), the appearance settings kept here while syncing is off, and the last theme the account
@@ -103,6 +110,7 @@ pub(super) struct ThemeState {
     /// account held (for a start before the account has answered).
     pub local_custom: Option<CustomTheme>,
     pub account_custom: Option<CustomTheme>,
+    local_override: Option<LocalAppearance>,
 }
 
 fn custom_json(custom: &Option<CustomTheme>) -> Value {
@@ -140,6 +148,7 @@ impl Default for ThemeState {
             account: None,
             local_custom: None,
             account_custom: None,
+            local_override: None,
         }
     }
 }
@@ -157,6 +166,10 @@ impl ThemeState {
             "account": pick(&self.account),
             "local_custom": custom_json(&self.local_custom),
             "account_custom": custom_json(&self.account_custom),
+            "local_override": self.local_override.as_ref().map(|local| json!({
+                "pick": local.pick.json(),
+                "custom": custom_json(&local.custom),
+            })),
         })
     }
 
@@ -179,6 +192,12 @@ impl ThemeState {
             account: Pick::from_json(&value["account"]),
             local_custom: custom_from_json(&value["local_custom"]),
             account_custom: custom_from_json(&value["account_custom"]),
+            local_override: Pick::from_json(&value["local_override"]["pick"]).map(|pick| {
+                LocalAppearance {
+                    pick,
+                    custom: custom_from_json(&value["local_override"]["custom"]),
+                }
+            }),
         }
     }
 
@@ -256,6 +275,10 @@ type Applied = (Pick, bool, Option<CustomTheme>);
 static APPLIED: Mutex<Option<Applied>> = Mutex::new(None);
 
 impl Root {
+    pub(super) fn theme_premium(&self) -> PremiumType {
+        PremiumType::from_wire(self.stores.account.premium_type)
+    }
+
     pub(super) fn theme_same_as_device(&self) -> bool {
         self.pref_on(SAME_AS_DEVICE, false)
     }
@@ -271,7 +294,7 @@ impl Root {
             1..=4 => self.stores.theme as u8,
             _ => state.account.map_or(DARK, |pick| pick.theme),
         };
-        let preset = if self.premium() == dc_state::premium::PremiumType::None {
+        let preset = if self.theme_premium() == PremiumType::None {
             None
         } else {
             self.stores
@@ -292,10 +315,31 @@ impl Root {
             super::controls::device_light(),
             self.account_pick(&state),
         );
-        if self.premium() == dc_state::premium::PremiumType::None {
+        if self.theme_premium() == PremiumType::None {
             pick.preset = None;
         }
         pick
+    }
+
+    pub(super) fn theme_rendered(&self) -> (Pick, Option<CustomTheme>) {
+        if let Some(local) = state().local_override {
+            return (local.pick, local.custom);
+        }
+        (self.theme_wanted(), self.custom_wanted())
+    }
+
+    pub(super) fn local_theme_active(&self) -> bool {
+        state().local_override.is_some()
+    }
+
+    pub(super) fn apply_local_theme(&mut self, pick: Pick, custom: Option<CustomTheme>) {
+        update(|next| next.local_override = Some(LocalAppearance { pick, custom }));
+        self.reset_theme_sync();
+    }
+
+    pub(super) fn clear_local_theme(&mut self) {
+        update(|next| next.local_override = None);
+        self.reset_theme_sync();
     }
 
     /// Called every frame: puts the palette and the colour theme the rules above give on screen when anything that
@@ -313,11 +357,10 @@ impl Root {
             let held = self.stores.custom_theme();
             update(|next| next.account_custom = held);
         }
-        let wanted = self.theme_wanted();
-        let custom = self.custom_wanted();
+        let (wanted, custom) = self.theme_rendered();
         let key = (
             wanted,
-            self.premium() == dc_state::premium::PremiumType::None,
+            self.theme_premium() == PremiumType::None,
             custom.clone(),
         );
         let mut applied = APPLIED.lock().unwrap_or_else(|e| e.into_inner());
@@ -356,6 +399,10 @@ impl Root {
     /// "Apply" of the custom theme editor (`G` of module 500779 through `u_`): the theme and the custom theme are
     /// written together, to the account while syncing is on, else kept on this device.
     pub(super) fn theme_apply_custom(&mut self, custom: &CustomTheme, theme: u8) {
+        if self.theme_premium() != PremiumType::Nitro || self.local_theme_active() {
+            self.apply_local_theme(Pick { theme, preset: None }, Some(custom.clone()));
+            return;
+        }
         if self.theme_same_as_device() {
             self.set_switch(SAME_AS_DEVICE, false);
         }
@@ -399,7 +446,7 @@ impl Root {
                     base_mix: preset.base_mix.round().clamp(0.0, 100.0) as u32,
                 };
                 let theme = if preset.light { LIGHT } else { DARK };
-                self.theme_apply_custom(&custom, theme);
+                self.apply_local_theme(Pick { theme, preset: None }, Some(custom));
             }
         }
     }
@@ -408,9 +455,9 @@ impl Root {
         let Some(dir) = crate::storage::data_dir().map(|d| d.join("themes")) else {
             return;
         };
-        let wanted = self.theme_wanted();
+        let (wanted, custom) = self.theme_rendered();
         let light = wanted.theme == LIGHT;
-        let preset = match self.custom_wanted() {
+        let preset = match custom {
             Some(custom) => crate::plugins::quick_theme_switcher::CustomThemePreset {
                 name: format!("Custom {}", chrono::Local::now().format("%H%M%S")),
                 colors: custom
@@ -449,6 +496,9 @@ impl Root {
 
     fn write_custom(&mut self, custom: &CustomTheme, theme: u8) {
         if self.theme_sync_on() {
+            if self.theme_premium() != PremiumType::Nitro {
+                return;
+            }
             let patch = self.stores.set_custom_theme(u64::from(theme), custom);
             self.send_theme_patch(patch);
         } else {
@@ -525,6 +575,7 @@ impl Root {
             self.set_switch(SAME_AS_DEVICE, false);
         }
         update(|next| {
+            next.local_override = None;
             next.use_system = false;
             if is_dark(theme) {
                 next.dark = theme;
@@ -542,7 +593,10 @@ impl Root {
         if self.theme_same_as_device() {
             self.set_switch(SAME_AS_DEVICE, false);
         }
-        update(|next| next.use_system = true);
+        update(|next| {
+            next.local_override = None;
+            next.use_system = true;
+        });
         self.take_theme(Pick {
             theme: ASH,
             preset: None,
@@ -552,6 +606,10 @@ impl Root {
 
     /// A colour theme on a Nitro account: `u_({backgroundGradientPresetId, theme})`.
     pub(super) fn theme_choose_preset(&mut self, pick: Pick) {
+        if self.theme_premium() == PremiumType::None || self.local_theme_active() {
+            self.apply_local_theme(pick, None);
+            return;
+        }
         if self.theme_same_as_device() {
             self.set_switch(SAME_AS_DEVICE, false);
         }
@@ -634,7 +692,7 @@ impl Root {
         match key {
             "appearance_custom_themes_upsell" | "appearance_client_themes" => {
                 !self.theme_same_as_device()
-                    || self.premium() == dc_state::premium::PremiumType::None
+                    || self.theme_premium() == PremiumType::None
             }
             _ => true,
         }
@@ -649,6 +707,9 @@ impl Root {
     /// the device setting is off, the sync tile when it is on.
     pub(super) fn theme_tile_selected(&self, name: &str) -> bool {
         let state = state();
+        if state.local_override.is_some() {
+            return false;
+        }
         let wanted = self.theme_wanted();
         if name == "Sync with computer" {
             return state.use_system && wanted.preset.is_none() && !self.theme_same_as_device();
@@ -670,7 +731,7 @@ impl Root {
     /// above), each a heading and its tiles 8px apart, 16px under it.
     pub(super) fn dual_theme_selector(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = state();
-        let nitro = self.premium() != dc_state::premium::PremiumType::None;
+        let nitro = self.theme_premium() != PremiumType::None;
         let side = |light: bool, heading: &'static str, cx: &mut Context<Self>| {
             let chosen = if light { state.light } else { state.dark };
             let preset = state.synced(light).and_then(|pick| pick.preset);
@@ -874,9 +935,32 @@ mod tests {
                 base_mix: 74,
             }),
             account_custom: None,
+            local_override: None,
         };
         assert_eq!(ThemeState::from_json(&state.to_json()), state);
         assert_eq!(ThemeState::from_json(&json!({})), ThemeState::default());
+    }
+
+    #[test]
+    fn a_saved_device_theme_stays_separate_from_the_synced_appearance() {
+        let synced = account(ONYX);
+        let custom = CustomTheme {
+            colors: vec!["#3C4848".to_owned(), "#101417".to_owned()],
+            angle: 180,
+            base_mix: 22,
+        };
+        let state = ThemeState {
+            account: Some(synced),
+            local_override: Some(LocalAppearance {
+                pick: account(DARK),
+                custom: Some(custom),
+            }),
+            ..ThemeState::default()
+        };
+        let restored = ThemeState::from_json(&state.to_json());
+        assert_eq!(restored.local_override, state.local_override);
+        assert_eq!(resolve(&restored, false, true, None, synced), synced);
+        assert_eq!(restored.local_custom, None);
     }
 
     #[test]

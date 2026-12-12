@@ -19,6 +19,12 @@ mod capture;
 #[path = "capture_linux.rs"]
 mod capture;
 #[cfg(windows)]
+mod desktop_cursor;
+#[cfg(windows)]
+mod desktop_duplication;
+#[cfg(windows)]
+mod desktop_gdi;
+#[cfg(windows)]
 mod enumerate;
 #[cfg(target_os = "linux")]
 #[path = "enumerate_linux.rs"]

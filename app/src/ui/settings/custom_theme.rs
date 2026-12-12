@@ -558,12 +558,11 @@ fn custom_slider(
 impl Root {
     /// Opens the editor from "Try it out": the whole app takes the theme, the panel goes on the right.
     pub(in crate::ui) fn open_custom_theme_editor(&mut self, cx: &mut Context<Self>) {
-        // The editor opens on the custom theme worn now (`customUserThemeSettings` fills its store, module 590703), else
-        // on the defaults; its Appearance pair follows the theme of the app.
-        let theme = self.theme_wanted().theme;
-        let custom = self
-            .custom_wanted()
-            .and_then(|saved| to_editor(&saved, theme))
+        let (rendered, saved) = self.theme_rendered();
+        let theme = rendered.theme;
+        let custom = saved
+            .as_ref()
+            .and_then(|saved| to_editor(saved, theme))
             .unwrap_or_else(|| Custom {
                 light: theme == super::theme_state::LIGHT,
                 ..default_custom()
@@ -892,14 +891,10 @@ impl Root {
         if !client_theme::editing() {
             return None;
         }
-        // `eV`: the footer of a Nitro subscriber (`_.L(TIER_2)`) is Share, Back and Apply, in one row.
-        let nitro = self.premium() == dc_state::premium::PremiumType::Nitro;
-        let footer_height = if nitro { 72. } else { 125. };
-        let nitro_footer = if nitro {
-            Some(self.custom_theme_footer(cx))
-        } else {
-            None
-        };
+        let local =
+            self.theme_premium() != dc_state::premium::PremiumType::Nitro || self.local_theme_active();
+        let footer_height = 72.;
+        let footer = self.custom_theme_footer(local, cx);
         let (custom, selected, hue, saturation, value, fields, bounds, scroll) =
             with_state(|state| {
                 (
@@ -1287,7 +1282,6 @@ impl Root {
         });
 
         let at_default = custom == default_custom();
-        let on_unlock = "--black";
         // The panel is a sibling of the app (`appAsidePanelWrapper_YRXZu0`: the app's `notAppAsidePanel` takes what is
         // left of the row), so nothing of the app is ever drawn over it; the app's layers (`layerContainer_VVADeK`,
         // z-index 1002, the whole window wide) are. Deferred at the lowest priority: after every page, under every
@@ -1350,12 +1344,9 @@ impl Root {
                                                 )),
                                         ),
                                 )
-                                // `eD`: `TRCE4g` for a Nitro subscriber, `UV/Vtv` for everyone else.
-                                .child(text(14., 500., "--text-muted").child(if nitro {
-                                    dc_intl::tr("Match your mood with endless color combinations. Try it now, only with Nitro.")
-                                } else {
-                                    dc_intl::tr("Match your mood with endless color combinations. Try it now!")
-                                })),
+                                .child(text(14., 500., "--text-muted").child(dc_intl::tr(
+                                    "Match your mood with endless color combinations. Try it now!",
+                                ))),
                         )
                         .child(
                             section().child(label(dc_intl::tr("Appearance"))).child(
@@ -1516,90 +1507,13 @@ impl Root {
                         .w_full()
                         .child(crate::ui::menu::menu_scrollbar(scroll)),
                 )
-                .children(nitro_footer)
-                .when(!nitro, |panel| panel.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .bottom_0()
-                        .w_full()
-                        .h(px(125.))
-                        .px(px(20.))
-                        .py(px(16.))
-                        .border_t_1()
-                        .border_color(color("--border-subtle"))
-                        .bg(tinted("--background-base-low"))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .size(px(40.))
-                                        .flex_none()
-                                        .rounded(px(8.))
-                                        .bg(color("--control-secondary-background-default"))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(mask_icon("golive_heart", 20., "--icon-default")),
-                                )
-                                .child(
-                                    div()
-                                        .id("custom-theme-nitro")
-                                        .flex_1()
-                                        .h(px(40.))
-                                        .rounded(px(8.))
-                                        .bg(color("--white"))
-                                        .shadow(Self::nitro_glow())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(4.))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.exit_theme_preview(cx);
-                                                this.open_purchase(false, cx);
-                                            }),
-                                        )
-                                        .child(mask_icon("nitro_wheel", 20., on_unlock))
-                                        .child(text(16., 500., on_unlock).child(dc_intl::tr("Get Nitro"))),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("custom-theme-back")
-                                .h(px(40.))
-                                .rounded(px(8.))
-                                .bg(color("--control-secondary-background-default"))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.exit_theme_preview(cx);
-                                    this.open_settings_page("appearance", cx);
-                                }))
-                                .child(
-                                    text(16., 500., "--control-secondary-text-default")
-                                        .child(dc_intl::tr("Back to Settings")),
-                                ),
-                        ),
-                )),
+                .child(footer),
         )
         .with_priority(0)
         .into_any_element())
     }
 
-    /// `eV` for a Nitro subscriber: Share (`ej`), the secondary Back (`13/7kX`, which closes the editor for the
-    /// Appearance page it came from) and the primary Apply (`1Qm822`, `u_` with the editor's custom theme).
-    /// No capture of this footer exists: the sizes are the panel's other controls'.
-    fn custom_theme_footer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn custom_theme_footer(&mut self, local: bool, cx: &mut Context<Self>) -> AnyElement {
         let label = |tint: &'static str, words: &'static str| {
             div()
                 .text_size(px(16.))
@@ -1622,49 +1536,51 @@ impl Root {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(
-                div()
-                    .id("custom-theme-share")
-                    .size(px(40.))
-                    .flex_none()
-                    .rounded(px(8.))
-                    .bg(color("--control-secondary-background-default"))
-                    .hover(|s| s.bg(color("--control-secondary-background-hover")))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let shared = with_state(|state| {
-                            let custom = &state.custom;
-                            let colors = custom
-                                .colors
-                                .iter()
-                                .map(|rgb| format!("{rgb:06x}"))
-                                .collect();
-                            crate::ui::forward::SharedCustomTheme {
-                                colors,
-                                gradient_angle: custom.angle.round() as u32,
-                                base_mix: custom.base_mix.round() as u32,
-                                base_theme: if custom.light { 2 } else { 3 },
+            .when(!local, |footer| {
+                footer.child(
+                    div()
+                        .id("custom-theme-share")
+                        .size(px(40.))
+                        .flex_none()
+                        .rounded(px(8.))
+                        .bg(color("--control-secondary-background-default"))
+                        .hover(|s| s.bg(color("--control-secondary-background-hover")))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let shared = with_state(|state| {
+                                let custom = &state.custom;
+                                let colors = custom
+                                    .colors
+                                    .iter()
+                                    .map(|rgb| format!("{rgb:06x}"))
+                                    .collect();
+                                crate::ui::forward::SharedCustomTheme {
+                                    colors,
+                                    gradient_angle: custom.angle.round() as u32,
+                                    base_mix: custom.base_mix.round() as u32,
+                                    base_theme: if custom.light { 2 } else { 3 },
+                                }
+                            });
+                            if let Some(theme) = shared {
+                                this.open_share_custom_theme(theme, Some(window), cx);
                             }
-                        });
-                        if let Some(theme) = shared {
-                            this.open_share_custom_theme(theme, Some(window), cx);
-                        }
-                    }))
-                    .child(mask_icon(
-                        "clips_share",
-                        20.,
-                        "--control-secondary-text-default",
-                    )),
-            )
+                        }))
+                        .child(mask_icon(
+                            "clips_share",
+                            20.,
+                            "--control-secondary-text-default",
+                        )),
+                )
+            })
             .child(
                 div()
                     .id("custom-theme-back")
                     .h(px(40.))
                     .px(px(16.))
-                    .flex_1()
+                    .when(!local, |button| button.flex_1())
                     .rounded(px(8.))
                     .bg(color("--control-secondary-background-default"))
                     .flex()
@@ -1693,13 +1609,22 @@ impl Root {
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.custom_theme_apply(cx)))
-                    .child(label("--white", dc_intl::tr("Apply"))),
+                    .child(label(
+                        "--control-primary-text-default",
+                        if local {
+                            if dc_intl::locale() == "ru" {
+                                "Применить здесь"
+                            } else {
+                                "Apply on this device"
+                            }
+                        } else {
+                            dc_intl::tr("Apply")
+                        },
+                    )),
             )
             .into_any_element()
     }
 
-    /// "Apply": the editor's theme goes to the settings (the account, or this device while syncing is off) and the
-    /// preview ends with the theme kept.
     fn custom_theme_apply(&mut self, cx: &mut Context<Self>) {
         let Some(custom) = with_state(|state| state.custom.clone()) else {
             return;

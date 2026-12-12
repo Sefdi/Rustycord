@@ -197,7 +197,7 @@ impl Root {
         use crate::branding::{self, IconSet};
         let selected = branding::selected();
         let options = [
-            (IconSet::Gravecord, "Gravecord"),
+            (IconSet::Rustycord, "Rustycord"),
             (IconSet::Original, dc_intl::tr("Original")),
         ]
         .into_iter()
@@ -233,9 +233,9 @@ impl Root {
             .child(div().font_weight(FontWeight(600.)).child("Icon Set"))
             .child(div().text_size(px(14.)).line_height(px(18.)).text_color(color("--text-subtle"))
                 .child(if cfg!(windows) {
-                    "Choose Gravecord or original icons. Windows shortcuts keep the Gravecord icon."
+                    "Choose Rustycord or original icons. Windows shortcuts keep the Rustycord icon."
                 } else {
-                    "Choose Gravecord or original icons. The app menu entry keeps the Gravecord icon."
+                    "Choose Rustycord or original icons. The app menu entry keeps the Rustycord icon."
                 }))
             .child(div().flex().gap(px(12.)).children(options)).into_any_element()
     }
@@ -506,7 +506,7 @@ impl Root {
             .then(|| self.unlock_with_nitro("icon-unlock", cx));
         let previewing = app_icon_preview_index().is_some();
         let preview_label = if previewing {
-            "Exit Preview"
+            dc_intl::tr("Exit Preview")
         } else {
             dc_intl::tr("Preview Icon")
         };
@@ -649,9 +649,11 @@ impl Root {
     }
 
     pub(super) fn color_themes(&self, cx: &mut Context<Self>) -> AnyElement {
-        let nitro = self.premium() != dc_state::premium::PremiumType::None;
-        let saved_tile = self
-            .custom_wanted()
+        let nitro = self.theme_premium() != dc_state::premium::PremiumType::None;
+        let local = self.local_theme_active();
+        let russian = dc_intl::locale() == "ru";
+        let (rendered, custom) = self.theme_rendered();
+        let saved_tile = custom
             .and_then(|saved| super::custom_theme::tile_image(&saved));
         let swatches: Vec<AnyElement> = SWATCHES
             .iter()
@@ -726,7 +728,7 @@ impl Root {
                 } else {
                     let chosen = !super::client_theme::previewing()
                         && super::client_theme::preset_id(swatch.name)
-                            .is_some_and(|id| self.theme_wanted().preset == Some(id));
+                            .is_some_and(|id| rendered.preset == Some(id));
                     self.swatch(swatch, chosen, cx)
                 }
             })
@@ -778,10 +780,11 @@ impl Root {
                                                     .min_w(px(55.05))
                                                     .child(dc_intl::tr("Color Themes")),
                                             )
-                                            .child(mask_icon("nitro_wheel", 16., "--text-default")),
+                                            .when(nitro && !local, |heading| {
+                                                heading.child(mask_icon("nitro_wheel", 16., "--text-default"))
+                                            }),
                                     )
-                                    .child(if nitro {
-                                        // `np0X/u`
+                                    .child(if nitro && !local {
                                         super::described(
                                             &[(
                                                 dc_intl::tr("Make Discord yours. Only with Nitro."),
@@ -791,29 +794,14 @@ impl Root {
                                         )
                                         .into_any_element()
                                     } else {
-                                        // `DWIjJ/` with `onPremiumClick` (module 87719 `e`): the Nitro page.
-                                        let root = cx.weak_entity();
-                                        super::described_linked(
-                                            "appearance-themes-nitro".into(),
-                                            &[
-                                                ("Unlock more themes with ", false),
-                                                (dc_intl::tr("Nitro"), true),
-                                                (".", false),
-                                            ],
+                                        super::described(
+                                            &[(if russian { "Тема для этого устройства" } else { "Theme for this device" }, false)],
                                             "--text-subtle",
-                                            Box::new(move |_, cx| {
-                                                let _ = root.update(cx, |this, cx| {
-                                                    this.open_settings_section(
-                                                        dc_intl::tr("Nitro"),
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
                                         )
                                         .into_any_element()
                                     }),
                             )
-                            .when(!nitro, |this| {
+                            .when(!nitro || local, |this| {
                                 this.child(
                                     div()
                                         .flex()
@@ -823,18 +811,14 @@ impl Root {
                                             div()
                                                 .id("theme-preview-click")
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.pick_client_theme(
-                                                        dc_intl::tr("Mint Apple"),
-                                                        cx,
-                                                    )
+                                                    this.pick_client_theme("Mint Apple", cx)
                                                 }))
                                                 .child(button(
                                                     "theme-preview",
                                                     dc_intl::tr("Preview Theme"),
                                                     super::ButtonKind::Secondary,
                                                 )),
-                                        )
-                                        .child(self.unlock_with_nitro("theme-unlock", cx)),
+                                        ),
                                 )
                             }),
                     )
@@ -845,7 +829,25 @@ impl Root {
                             .flex_wrap()
                             .gap(px(8.))
                             .children(swatches),
-                    ),
+                    )
+                    .when(local, |panel| {
+                        panel.child(
+                            div()
+                                .id("clear-local-theme")
+                                .mt(px(16.))
+                                .self_start()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_local_theme();
+                                    cx.refresh_windows();
+                                    cx.notify();
+                                }))
+                                .child(button(
+                                    "clear-local-theme-button",
+                                    if russian { "Вернуть прежнюю тему" } else { "Restore previous theme" },
+                                    super::ButtonKind::Secondary,
+                                )),
+                        )
+                    }),
             )
             .into_any_element()
     }

@@ -1386,9 +1386,16 @@ impl Root {
             .on_click(cx.listener(|this, _, _, cx| this.voice_camera_clicked(cx))),
             cx,
         );
-        let screen = self.with_tip(
+        let screen = self.bar_tip(
             "voice-screen-tip",
-            Tip::text(dc_intl::tr("Share Your Screen"), Side::Top),
+            Tip::text(
+                dc_intl::tr(if own_stream.is_some() {
+                    "Stream Settings"
+                } else {
+                    "Share Your Screen"
+                }),
+                Side::Top,
+            ),
             if own_stream.is_some() {
                 wide_active(
                     "voice-screen",
@@ -1404,9 +1411,15 @@ impl Root {
                     Some("enable"),
                 )
             }
+            .relative()
+            .child(self.anchor_probe("voice-screen"))
+            .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
+                this.vv.bar_press.set(Some(event.position));
+            }))
             .on_hover(lottie_hover(screen_id.clone(), cx))
             .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| this.voice_screen_clicked(cx))),
+            .on_click(cx.listener(|this, _, _, cx| this.panel_screen_clicked(cx))),
+            self.panel.popout == Some(Popout::Stream),
             cx,
         );
         let activity = self.with_tip(
