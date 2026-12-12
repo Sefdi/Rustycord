@@ -34,7 +34,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: gravecord version
+      label: Rustycord version
       description: Shown in the settings sidebar next to the version number, e.g. 0.3.0 (9cdf1e26).
     validations:
       required: true
@@ -49,7 +49,7 @@ body:
     id: plugins
     attributes:
       label: Does it still happen with all plugins off?
-      description: Settings > Gravecord > "Enable plugins" turns them all off at once.
+      description: Settings > Rustycord > "Enable plugins" turns them all off at once.
       options:
         - "Yes, it happens with all plugins off"
         - "No, only with some plugins on (name them below)"
@@ -61,7 +61,7 @@ body:
     attributes:
       label: Logs
       description: |
-        For a crash, attach `%LOCALAPPDATA%\gravecord\panic.log`.
+        For a crash, attach `%LOCALAPPDATA%\rustycord\panic.log`.
         For anything else, Settings > Report a Bug can keep a log file; reproduce the problem and attach it.
         Logs never contain your token, but check them before posting.
   - type: textarea
