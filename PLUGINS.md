@@ -1,6 +1,6 @@
 # PLUGINS.md
 
-This inventory is based on the upstream Gravecord plugin documentation. FakeNitro ships turned off.
+FakeNitro ships turned off.
 
 Built-in equivalents of Vencord and Equicord plugins.
 Framework: `app/src/plugins.rs` (registry, state, Backup & Restore) and the Rustycord settings
