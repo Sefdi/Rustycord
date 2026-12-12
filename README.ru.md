@@ -6,12 +6,12 @@
 
 **Нативный клиент Discord на Rust со встроенными более чем 300 плагинами Vencord и Equicord.**
 
-<a href="https://github.com/Sefdi/Rustycord/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-E2622D?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows"></a>
+<a href="https://github.com/Sefdi/Rustycord/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-5865F2?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows"></a>
 
-![Version](https://img.shields.io/badge/version-0.4.0-0F1115?style=for-the-badge&labelColor=E2622D)
-![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0F1115?style=for-the-badge&labelColor=E2622D)
-![Built with](https://img.shields.io/badge/Rust%20%2B%20GPUI-0F1115?style=for-the-badge&logo=rust&logoColor=white)
-![License](https://img.shields.io/badge/license-GPL--3.0--or--later-0F1115?style=for-the-badge&labelColor=E2622D)
+![Version](https://img.shields.io/badge/version-0.5.0-2B2D31?style=for-the-badge&labelColor=5865F2)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2B2D31?style=for-the-badge&labelColor=5865F2)
+![Built with](https://img.shields.io/badge/Rust%20%2B%20GPUI-2B2D31?style=for-the-badge&logo=rust&logoColor=white)
+![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2B2D31?style=for-the-badge&labelColor=5865F2)
 
 **[Зачем Rustycord](#зачем-rustycord) · [Скачать](#скачивание-и-установка) · [Плагины](#плагины) · [Возможности](#возможности) · [Безопасность](#безопасность) · [Приватность](#приватность) · [Обновления](#автоматические-обновления) · [Статус](#статус) · [Сборка](#сборка-из-исходников) · [Документация](#документация) · [Благодарности](#благодарности)**
 
