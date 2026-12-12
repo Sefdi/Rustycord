@@ -23,10 +23,6 @@ Rustycord это клиент Discord для Windows, который не явл
 [GPUI](https://github.com/zed-industries/zed), UI-фреймворк редактора Zed. Плагины, которые вы знаете по
 [Vencord](https://github.com/Vendicated/Vencord) и [Equicord](https://github.com/Equicord/Equicord), уже внутри: они портированы на Rust и скомпилированы в приложение, и каждый из них выключен, пока вы сами его не включите.
 
-> [!NOTE]
-> Rustycord основан на [Gravecord v0.4.0](https://github.com/LoreanXavier/gravecord/tree/v0.4.0) авторства LoreanXavier
-> и контрибьюторов, а поддерживает его Sefdi. Поверх этого релиза добавлены усиленная защита, исправления демонстрации экрана, локальные темы и собственное оформление.
-
 > [!WARNING]
 > Rustycord: неофициальный клиент. Его не создавал, не поддерживает и не одобряет Discord. Сторонние клиенты нарушают
 > Условия использования Discord, поэтому пользоваться ими или нет, решаете вы сами, на своём аккаунте.
@@ -380,8 +376,7 @@ docs/             installer notes
 Rustycord стоит на работе этих проектов. Спасибо их авторам и контрибьюторам.
 
 - **[Gravecord](https://github.com/LoreanXavier/gravecord)** авторства LoreanXavier и контрибьюторов (GPL-3.0-or-later).
-  Rustycord построен на его релизе v0.4.0. Поддержать LoreanXavier можно на
-  [Patreon](https://www.patreon.com/loreanxavier).
+  Rustycord построен на его коде.
 - **[Vencord](https://github.com/Vendicated/Vencord)** авторства Vendicated и контрибьюторов, и
   **[Equicord](https://github.com/Equicord/Equicord)** авторства его контрибьюторов (оба GPL-3.0-or-later). Встроенные плагины
   заново реализуют поведение их плагинов по исходникам и сохраняют их лицензию. В [PLUGINS.md](PLUGINS.md) указаны

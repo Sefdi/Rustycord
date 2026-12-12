@@ -25,11 +25,6 @@ Chromium behind the interface: every screen is native Rust, drawn on the GPU wit
 [Vencord](https://github.com/Vendicated/Vencord) and [Equicord](https://github.com/Equicord/Equicord) are already
 inside, ported to Rust and compiled into the app, and every one of them is off until you turn it on.
 
-> [!NOTE]
-> Rustycord is based on [Gravecord v0.4.0](https://github.com/LoreanXavier/gravecord/tree/v0.4.0) by LoreanXavier
-> and contributors, and is maintained by Sefdi. It adds security hardening, screen sharing fixes, local themes and its
-> own branding on top of that release.
-
 > [!WARNING]
 > Rustycord is an unofficial client. It is not made, supported or endorsed by Discord. Third-party clients are against
 > Discord's Terms of Service, so using one is your own decision, on your own account.
@@ -384,8 +379,7 @@ docs/             installer notes
 Rustycord stands on the work of these projects. Thank you to their authors and contributors.
 
 - **[Gravecord](https://github.com/LoreanXavier/gravecord)** by LoreanXavier and contributors (GPL-3.0-or-later).
-  Rustycord is built on its v0.4.0 release. You can support LoreanXavier on
-  [Patreon](https://www.patreon.com/loreanxavier).
+  Rustycord is built on its code.
 - **[Vencord](https://github.com/Vendicated/Vencord)** by Vendicated and contributors, and
   **[Equicord](https://github.com/Equicord/Equicord)** by its contributors (both GPL-3.0-or-later). The built-in plugins
   reimplement their plugins' behaviour from their sources, and keep their licence. [PLUGINS.md](PLUGINS.md) names the
