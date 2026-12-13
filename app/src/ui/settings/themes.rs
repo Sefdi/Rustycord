@@ -73,21 +73,24 @@ thread_local! {
     static UI_STATE: RefCell<ThemesUiState> = RefCell::new(ThemesUiState::default());
 }
 
-fn open_themes_folder() {
-    let Some(dir) = themes::themes_dir() else {
-        return;
-    };
+pub(super) fn open_folder(dir: &std::path::Path) {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(&dir).spawn();
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
+}
+
+pub(super) fn open_themes_folder() {
+    if let Some(dir) = themes::themes_dir() {
+        open_folder(&dir);
     }
 }
 

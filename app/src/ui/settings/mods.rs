@@ -200,11 +200,23 @@ pub(in crate::ui) struct State {
 const MAX_BACKUP_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The settings button with a press: the button inside a box that takes the click.
-fn pressable(id: &'static str, text: &'static str, kind: ButtonKind) -> gpui::Stateful<gpui::Div> {
+pub(super) fn pressable(
+    id: &'static str,
+    text: &'static str,
+    kind: ButtonKind,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(format!("{id}-press")))
         .flex_none()
         .child(button(id, text, kind))
+}
+
+fn section_rule() -> AnyElement {
+    div()
+        .my(px(32.))
+        .h(px(1.))
+        .bg(color("--border-subtle"))
+        .into_any_element()
 }
 
 fn heading(text: &'static str) -> AnyElement {
@@ -475,54 +487,79 @@ impl Root {
             cx,
         )
         .into_any_element();
+        let ru = dc_intl::locale() == "ru";
+        let enabled = state.enabled_count();
+        let total = plugins::DEFS.len();
         let mut overview = vec![
             row(
-                "Enable plugins",
-                "Off turns every plugin off at once. Each plugin keeps its own switch for when this is on again.",
+                if ru { "Включить плагины" } else { "Enable plugins" },
+                if ru {
+                    "Если выключить, перестанут работать все плагины сразу. Переключатель каждого плагина не сбрасывается и снова действует после включения."
+                } else {
+                    "Off turns every plugin off at once. Each plugin keeps its own switch for when this is on again."
+                },
                 master,
             ),
             row(
-                format!(
-                    "{} of {} plugins on",
-                    state.enabled_count(),
-                    plugins::DEFS.len()
-                ),
-                if state.master {
-                    "Turn plugins on and change their settings on the Plugins page."
+                if ru {
+                    format!("Включено {enabled} из {total} плагинов")
                 } else {
-                    "Plugins are off: none of them acts until this switch is on."
+                    format!("{enabled} of {total} plugins on")
                 },
-                pressable("mods-open-plugins", "Plugins", ButtonKind::Secondary).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.settings_nav_clicked(super::Page::Plugins, "plugins");
-                        cx.notify();
-                    }),
-                ),
+                match (state.master, ru) {
+                    (true, true) => "Включать плагины и менять их настройки можно на странице Plugins.",
+                    (true, false) => "Turn plugins on and change their settings on the Plugins page.",
+                    (false, true) => "Плагины выключены: ни один не работает, пока выключен переключатель выше.",
+                    (false, false) => "Plugins are off: none of them acts until this switch is on.",
+                },
+                pressable(
+                    "mods-open-plugins",
+                    if ru { "Плагины" } else { "Plugins" },
+                    ButtonKind::Secondary,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_nav_clicked(super::Page::Plugins, "plugins");
+                    cx.notify();
+                })),
             ),
         ];
         if kept > 0 {
             overview.push(row(
-                format!("{kept} imported plugins are not built in yet"),
-                "They were on in the imported backup. Their settings are kept and apply once they are built in.",
+                if ru {
+                    format!("Импортированных плагинов, которых ещё нет в сборке: {kept}")
+                } else {
+                    format!("{kept} imported plugins are not built in yet")
+                },
+                if ru {
+                    "В резервной копии они были включены. Их настройки сохранены и применятся, когда плагины появятся в сборке."
+                } else {
+                    "They were on in the imported backup. Their settings are kept and apply once they are built in."
+                },
                 div(),
             ));
         }
-        vec![
-            heading("Plugins"),
+        let mut page = self.rustycord_overview(enabled, total, state.master, ru, cx);
+        page.extend([
+            section_rule(),
+            heading(if ru { "Плагины" } else { "Plugins" }),
             div()
                 .flex()
                 .flex_col()
                 .gap(px(24.))
                 .children(overview)
                 .into_any_element(),
-            divider(),
-            heading("Updates"),
-            subtle(
+            section_rule(),
+            heading(if ru { "Обновления" } else { "Updates" }),
+            subtle(if ru {
+                "Плагины встроены в приложение: они написаны нативно, а не вставляются патчем, поэтому обновление Discord \
+                 их не ломает. Обновляются они вместе с приложением, отдельного обновления плагинов нет."
+            } else {
                 "Plugins are part of the app: they are rewritten natively, not patched in, so a Discord update does not break \
-                 them, and they update with the app itself. There is no separate plugin updater.",
-            )
+                 them, and they update with the app itself. There is no separate plugin updater."
+            })
             .into_any_element(),
-        ]
+        ]);
+        page
     }
 
     /// Resets the Plugins list back to the top when opening or re-clicking the Plugins page.

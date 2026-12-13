@@ -40,6 +40,7 @@ pub(super) mod prefs;
 mod preview;
 mod privacy;
 mod render;
+mod rustycord_tab;
 mod scroll_spring;
 mod search;
 mod search_terms;

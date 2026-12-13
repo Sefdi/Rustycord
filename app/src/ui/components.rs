@@ -210,6 +210,26 @@ fn collect_wanted(message: Id, component: &Component, out: &mut Vec<(String, Str
     }
 }
 
+const HEADINGS: [(&str, f32, f32); 3] = [("### ", 16., 22.), ("## ", 20., 27.5), ("# ", 24., 33.)];
+
+fn heading_line(line: &str) -> Option<(Vec<dc_markdown::Span>, f32, f32)> {
+    HEADINGS.into_iter().find_map(|(prefix, size, line_height)| {
+        line.strip_prefix(prefix)
+            .map(|text| (dc_markdown::inline(text), size, line_height))
+    })
+}
+
+fn heading_fits_one_line(spans: &[dc_markdown::Span]) -> bool {
+    let length: usize = spans
+        .iter()
+        .map(|span| match span.kind {
+            dc_markdown::Kind::Emoji { .. } | dc_markdown::Kind::Unicode => 2,
+            _ => span.text.len(),
+        })
+        .sum();
+    length < 36
+}
+
 /// Thumbnail: 85 by 85 (`custom-...` of module 232430's `nj`).
 const THUMBNAIL: f64 = 85.;
 /// The widest a V2 message gets: `min(600px, 100%)` (`container_uEFz2z` with the V2 modifier).
@@ -703,32 +723,31 @@ impl Root {
         };
         let mut parts: Vec<AnyElement> = Vec::new();
         let mut rest = String::new();
+        let mut headings = 0;
         let mut lines = content.lines().peekable();
         while let Some(text_line) = lines.next() {
-            // The markup CSS (`.markup h1/h2/h3`): 24/33, 20/27.5, 16/22 bold, 16 above (none on the first
-            // block of a text display) and 8 below.
-            let heading = [("### ", 16., 22.), ("## ", 20., 27.5), ("# ", 24., 33.)]
-                .into_iter()
-                .find_map(|(prefix, size, line_height)| {
-                    text_line
-                        .strip_prefix(prefix)
-                        .map(|text| (text, size, line_height))
-                });
-            if let Some((heading, size, line_height)) = heading {
+            if let Some((spans, size, line_height)) = heading_line(text_line) {
                 let first = parts.is_empty() && rest.is_empty();
                 if !rest.is_empty() {
                     parts.push(paragraph(&std::mem::take(&mut rest)));
                 }
+                let heading_key = (key.0, key.1 + 15 - headings.min(7));
+                headings += 1;
                 parts.push(
                     div()
-                        .text_size(px(size))
-                        .line_height(px(line_height))
-                        .font_weight(FontWeight(700.))
-                        .text_color(color("--text-strong"))
-                        .when(heading.len() < 36, |this| this.h(px(line_height)))
+                        .when(heading_fits_one_line(&spans), |this| {
+                            this.h(px(line_height))
+                        })
                         .when(!first, |this| this.mt(px(16.)))
                         .when(lines.peek().is_some(), |this| this.mb(px(8.)))
-                        .child(heading.to_owned())
+                        .child(self.embed_inline_block(
+                            &spans,
+                            super::hsla("--text-strong"),
+                            size,
+                            700.,
+                            line_height,
+                            heading_key,
+                        ))
                         .into_any_element(),
                 );
             } else {
@@ -1884,8 +1903,32 @@ fn option_label(select: &Select, value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{humanize_filesize, spoiler_hidden, spoiler_key};
+    use super::{
+        heading_fits_one_line, heading_line, humanize_filesize, spoiler_hidden, spoiler_key,
+    };
     use std::collections::HashSet;
+
+    #[test]
+    fn a_heading_of_a_text_display_parses_its_custom_emoji() {
+        let (spans, size, line_height) =
+            heading_line("## <:vhs_lock_blue:1580309409069015090> Тикет #3309 закрыт")
+                .expect("a level two heading");
+        assert_eq!((size, line_height), (20., 27.5));
+        assert!(matches!(
+            &spans[0].kind,
+            dc_markdown::Kind::Emoji { name, id: 1580309409069015090, animated: false }
+                if name == "vhs_lock_blue"
+        ));
+        assert!(
+            spans
+                .iter()
+                .filter(|span| span.kind == dc_markdown::Kind::Text)
+                .all(|span| !span.text.contains("<:"))
+        );
+        assert!(heading_fits_one_line(&spans));
+        assert!(heading_line("#3309 is not a heading").is_none());
+        assert!(heading_line("plain text").is_none());
+    }
 
     #[test]
     fn a_spoiler_stays_covered_until_its_own_item_is_clicked() {
